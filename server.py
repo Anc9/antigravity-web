@@ -762,24 +762,17 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                         }
                         if thinking:
                             cur_trace.append({"kind": "think", "label": "思考摘要", "detail": thinking[:500]})
-                        flush_trace_into(item)
                         if err_text:
-                            item["warning"] = err_text[:200]
+                            cur_trace.append({"kind": "retry", "label": "执行重试", "detail": err_text[:240]})
+                        flush_trace_into(item)
                         messages.append(item)
                     elif err_text:
-                        cur_trace.append({"kind": "error", "label": "执行重试", "detail": err_text[:200]})
+                        cur_trace.append({"kind": "retry", "label": "执行重试", "detail": err_text[:240]})
                 elif rtype == "ERROR_MESSAGE":
                     err_txt = str(rec.get("error") or "").strip()
                     if err_txt:
-                        messages.append(
-                            {
-                                "id": f"e-{step_idx}",
-                                "role": "error",
-                                "content": err_txt,
-                                "created_at": created,
-                                "step_index": step_idx,
-                            }
-                        )
+                        # API 自动重试/网络抖动报错归入默认折叠轨迹，不再在主对话流弹出刺眼红框
+                        cur_trace.append({"kind": "retry", "label": "网络重试记录", "detail": err_txt[:300]})
     except OSError:
         pass
 

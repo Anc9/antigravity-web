@@ -209,6 +209,11 @@
       else if (/\.(py|js|ts|tsx|jsx|c|h|cpp|css|html|sh|ps1|go|rs)(#|$)/.test(lower)) icoHtml = '<span class="f-ico code">&lt;/&gt;</span>';
       return `<button type="button" class="file-chip" data-file-path="${escHtml(cleanPath)}" title="${escHtml(cleanPath)}">${icoHtml}<span>${display}</span></button>`;
     });
+    // 官方同款无底框行内会话引用链接 conversation://<uuid>（点击切换或复制 ID）
+    s = s.replace(/\[([^\]]+)\]\((conversation:\/\/[^\s)]+)\)/g, (_, label, uri) => {
+      const cid = uri.replace(/^conversation:\/\//, "").trim();
+      return `<button type="button" class="file-chip conv-ref-chip" data-conv-id="${escHtml(cid)}" title="切换到会话：${escHtml(cid)}"><span class="f-ico conv">↗</span><span>${label}</span></button>`;
+    });
     // 网页链接（仅放行 http/https）
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -716,7 +721,33 @@
     const allCodeBlocks = [];
     const rawMsgTexts = [];
 
-    const htmlParts = msgs.map((m) => {
+    // 静默吸收兼容旧后端吐出的 role="error"（如 API 自动重试 EOF）与 warning，彻底消除主对话刺眼红框
+    const normalizedMsgs = [];
+    let pendingErrTraces = [];
+    for (const rawM of msgs) {
+      if (rawM.role === "error") {
+        if (rawM.content) {
+          pendingErrTraces.push({ kind: "retry", label: "网络重试记录", detail: String(rawM.content).slice(0, 300) });
+        }
+        continue;
+      }
+      if (rawM.role === "assistant") {
+        const mergedTrace = [...pendingErrTraces, ...(rawM.trace || [])];
+        if (rawM.warning) {
+          mergedTrace.push({ kind: "retry", label: "执行提示", detail: String(rawM.warning).slice(0, 240) });
+        }
+        pendingErrTraces = [];
+        normalizedMsgs.push({ ...rawM, trace: mergedTrace, warning: "" });
+      } else {
+        pendingErrTraces = [];
+        normalizedMsgs.push(rawM);
+      }
+    }
+    if (pendingErrTraces.length) {
+      normalizedMsgs.push({ id: "err-tail", role: "assistant", content: "", trace: pendingErrTraces });
+    }
+
+    const htmlParts = normalizedMsgs.map((m) => {
       if (m.role === "user") {
         const parsed = parseUserMessage(m.content);
         const rel = m.source === "sending" ? "正在送达..." : formatMsgTime(m.created_at);
@@ -752,9 +783,6 @@
           `<div class="msg-actions-row">${rel ? `<span>${escHtml(rel)}</span>` : ""}${copyBtn}</div>` +
           `</div>`
         );
-      }
-      if (m.role === "error") {
-        return `<div class="msg error"><div class="bubble">⚠️ ${escHtml(m.content)}</div></div>`;
       }
 
       let traceHtml = "";
@@ -793,10 +821,9 @@
         bodyHtml = '<div class="msg-meta">桌面端正在执行中...</div>';
       }
 
-      const warnHtml = m.warning ? `<div class="error-text">注：${escHtml(m.warning)}</div>` : "";
       return (
         `<div class="msg assistant"><div class="assistant-wrap">` +
-        `<div class="assistant-body">${traceHtml}${bodyHtml}${warnHtml}</div>` +
+        `<div class="assistant-body">${traceHtml}${bodyHtml}</div>` +
         `${footHtml}` +
         `</div></div>`
       );
@@ -830,14 +857,24 @@
       });
     });
 
-    msgContainer.querySelectorAll(".file-chip, .user-file-pill").forEach((chip) => {
+    msgContainer.querySelectorAll(".file-chip:not(.conv-ref-chip), .user-file-pill").forEach((chip) => {
       chip.addEventListener("click", async () => {
         const fp = chip.dataset.filePath || "";
         try {
           await navigator.clipboard.writeText(fp);
-          showToast(`已复制路径：${chip.textContent.replace(/^[📄📎🖼️]\s*/, "")}`);
+          showToast(`已复制路径：${chip.textContent.replace(/^[📄📎🖼️▤]\s*/, "")}`);
         } catch {
           showToast(fp);
+        }
+      });
+    });
+
+    msgContainer.querySelectorAll(".conv-ref-chip").forEach((chip) => {
+      chip.addEventListener("click", async () => {
+        const cid = chip.dataset.convId || "";
+        if (cid && /^[0-9a-f-]{36}$/i.test(cid)) {
+          selectConversation(cid);
+          showToast(`已切换到会话 ${cid.slice(0, 8)}`);
         }
       });
     });

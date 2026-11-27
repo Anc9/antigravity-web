@@ -929,6 +929,8 @@ html, body {
   color: var(--muted);
   line-height: 1.55;
   white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .trace-row strong { color: var(--text-2); font-weight: 500; }
 
@@ -999,6 +1001,7 @@ html, body {
 .file-chip .f-ico.json { color: #f59e0b; }
 .file-chip .f-ico.code { color: #6a9fcb; }
 .file-chip .f-ico.doc { color: #87888f; }
+.file-chip .f-ico.conv { color: #8ca5d3; }
 
 .code-block {
   margin: 12px 0;
