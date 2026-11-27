@@ -507,6 +507,7 @@
           );
 
           if (!isCollapsed) {
+            html.push(`<div class="proj-children">`);
             if (!p.items.length) {
               html.push(`<div class="proj-empty-hint">暂无活跃会话</div>`);
             } else {
@@ -518,6 +519,7 @@
                 html.push(`<button type="button" class="proj-more-btn" data-proj-more="${escHtml(p.id)}">${label}</button>`);
               }
             }
+            html.push(`</div>`);
           }
           html.push(`</div>`);
         }
