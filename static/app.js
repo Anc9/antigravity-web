@@ -253,7 +253,7 @@
 
       if (!trim) { i++; continue; }
 
-      const hm = line.match(/^(#{1,4})\s+(.+)$/);
+      const hm = line.match(/^(#{1,6})\s+(.+)$/);
       if (hm) {
         out.push(`<h${hm[1].length}>${renderInline(hm[2])}</h${hm[1].length}>`);
         i++;
@@ -277,20 +277,53 @@
         continue;
       }
 
+      // 递归解析 blockquote（支持内部列表、段落、表格、代码块及 GitHub Alerts）
       if (trim.startsWith(">")) {
         const qLines = [];
         while (i < lines.length && lines[i].trim().startsWith(">")) {
-          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          qLines.push(lines[i].replace(/^\s*>\s?/, ""));
           i++;
         }
-        out.push(`<blockquote>${qLines.map(renderInline).join("<br/>")}</blockquote>`);
+        let alertType = "";
+        let alertLabel = "";
+        if (qLines.length) {
+          const am = qLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
+          if (am) {
+            alertType = am[1].toLowerCase();
+            alertLabel = am[1].toUpperCase();
+            qLines.shift();
+          }
+        }
+        const sub = renderMarkdown(qLines.join("\n"));
+        const subOffset = codeBlocks.length;
+        sub.codeBlocks.forEach((b) => codeBlocks.push(b));
+        const subHtml = sub.html.replace(/data-copy-idx="(\d+)"/g, (_, idx) => `data-copy-idx="${Number(idx) + subOffset}"`);
+        if (alertType) {
+          out.push(`<div class="md-alert ${alertType}"><div class="md-alert-title">${alertLabel}</div>${subHtml}</div>`);
+        } else {
+          out.push(`<blockquote>${subHtml}</blockquote>`);
+        }
         continue;
       }
 
+      // 无序列表（支持缩进子项与 GFM 任务复选框 - [x] / - [ ] / - [/]）
       if (/^\s*[-*•]\s+/.test(line)) {
         const items = [];
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-          items.push(`<li>${renderInline(lines[i].replace(/^\s*[-*•]\s+/, ""))}</li>`);
+          const rawLine = lines[i];
+          const indent = rawLine.match(/^(\s*)/)[1].replace(/\t/g, "  ").length;
+          const level = Math.min(3, Math.floor(indent / 2));
+          const bodyTxt = rawLine.replace(/^\s*[-*•]\s+/, "");
+          const taskM = bodyTxt.match(/^\[(x|X| |\/)\]\s+(.*)$/);
+          const padStyle = level > 0 ? ` style="margin-left:${level * 18}px"` : "";
+          if (taskM) {
+            const flag = taskM[1];
+            const cls = (flag === "x" || flag === "X") ? "done" : (flag === "/" ? "wip" : "");
+            const sym = (flag === "x" || flag === "X") ? "✓" : (flag === "/" ? "·" : "");
+            items.push(`<li class="task-item"${padStyle}><span class="task-box ${cls}">${sym}</span><span>${renderInline(taskM[2])}</span></li>`);
+          } else {
+            items.push(`<li${level > 0 ? ' class="sub-item"' : ""}${padStyle}>${renderInline(bodyTxt)}</li>`);
+          }
           i++;
         }
         out.push(`<ul>${items.join("")}</ul>`);
@@ -300,7 +333,11 @@
       if (/^\s*\d+\.\s+/.test(line)) {
         const items = [];
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push(`<li>${renderInline(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+          const rawLine = lines[i];
+          const indent = rawLine.match(/^(\s*)/)[1].replace(/\t/g, "  ").length;
+          const level = Math.min(3, Math.floor(indent / 2));
+          const padStyle = level > 0 ? ` style="margin-left:${level * 18}px"` : "";
+          items.push(`<li${padStyle}>${renderInline(rawLine.replace(/^\s*\d+\.\s+/, ""))}</li>`);
           i++;
         }
         out.push(`<ol>${items.join("")}</ol>`);
@@ -311,7 +348,7 @@
       while (
         i < lines.length &&
         lines[i].trim() &&
-        !/^(#{1,4}\s|```|@@CODEBLOCK_|>|\s*[-*•]\s|\s*\d+\.\s|[-*_]{3,}$)/.test(lines[i].trim())
+        !/^(#{1,6}\s|```|@@CODEBLOCK_|>|\s*[-*•]\s|\s*\d+\.\s|[-*_]{3,}$)/.test(lines[i].trim())
       ) {
         pLines.push(renderInline(lines[i]));
         i++;
@@ -960,7 +997,10 @@
     }
   }
 
+  let currentArtifactIdx = 0;
+
   function renderArtifactView(idx) {
+    currentArtifactIdx = idx;
     const tabs = $("artifacts-tabs");
     const body = $("artifacts-body");
     tabs.innerHTML = currentArtifacts
@@ -970,7 +1010,62 @@
       b.addEventListener("click", () => renderArtifactView(Number(b.dataset.idx)));
     });
     const art = currentArtifacts[idx];
-    body.innerHTML = art ? renderMarkdown(art.content).html : '<div class="empty-hint">暂无产物</div>';
+    if (!art) {
+      body.innerHTML = '<div class="empty-hint">暂无产物</div>';
+      return;
+    }
+    const rendered = renderMarkdown(art.content);
+    body.innerHTML = rendered.html;
+    body.scrollTop = 0;
+
+    // 绑定产物正文内的代码块复制、文件芯片复制与会话跳转
+    body.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const blk = rendered.codeBlocks[Number(btn.dataset.copyIdx)];
+        try {
+          await navigator.clipboard.writeText(blk ? blk.code : "");
+          btn.textContent = "✓ 已复制";
+          showToast("代码已复制到剪贴板");
+          setTimeout(() => (btn.textContent = "复制代码"), 1600);
+        } catch {
+          showToast("复制失败");
+        }
+      });
+    });
+    body.querySelectorAll(".file-chip:not(.conv-ref-chip)").forEach((chip) => {
+      chip.addEventListener("click", async () => {
+        const fp = chip.dataset.filePath || "";
+        try {
+          await navigator.clipboard.writeText(fp);
+          showToast(`已复制路径：${chip.textContent.replace(/^[📄📎🖼️▤]\s*/, "")}`);
+        } catch {
+          showToast(fp);
+        }
+      });
+    });
+    body.querySelectorAll(".conv-ref-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const cid = chip.dataset.convId || "";
+        if (cid && /^[0-9a-f-]{36}$/i.test(cid)) {
+          $("artifacts-modal").classList.add("hidden");
+          selectConversation(cid);
+          showToast(`已切换到会话 ${cid.slice(0, 8)}`);
+        }
+      });
+    });
+  }
+
+  if ($("copy-artifact-btn")) {
+    $("copy-artifact-btn").addEventListener("click", async () => {
+      const art = currentArtifacts[currentArtifactIdx];
+      if (!art) return;
+      try {
+        await navigator.clipboard.writeText(art.content || "");
+        showToast(`已复制 ${art.name}`);
+      } catch {
+        showToast("复制失败");
+      }
+    });
   }
 
   if ($("artifacts-btn")) {

@@ -11,7 +11,7 @@
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
-  <link rel="stylesheet" href="/static/style.css?v=14" />
+  <link rel="stylesheet" href="/static/style.css?v=15" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -199,7 +199,7 @@
   </div>
 
   <!-- 电脑本地文件浏览器弹窗 -->
-  <div id="fs-modal" class="modal hidden">
+  <div id="fs-modal" class="modal sheet-modal hidden">
     <div class="modal-card modal-wide">
       <div class="modal-header">
         <div>
@@ -218,14 +218,17 @@
   </div>
 
   <!-- 产物文档预览抽屉 -->
-  <div id="artifacts-modal" class="modal hidden">
+  <div id="artifacts-modal" class="modal sheet-modal hidden">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <div>
+        <div class="modal-title-col">
           <h3>会话产物（Artifacts）</h3>
           <p id="artifacts-sub" class="modal-sub">来自本地 brain 目录</p>
         </div>
-        <button id="close-artifacts-btn" class="icon-btn" aria-label="关闭">✕</button>
+        <div class="modal-head-acts">
+          <button type="button" id="copy-artifact-btn" class="btn-ghost sm-btn" title="复制当前产物 Markdown 全文">复制</button>
+          <button id="close-artifacts-btn" class="icon-btn" aria-label="关闭">✕</button>
+        </div>
       </div>
       <div id="artifacts-tabs" class="artifacts-tabs"></div>
       <div id="artifacts-body" class="artifacts-body md"></div>
@@ -278,6 +281,6 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>
