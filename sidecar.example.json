@@ -1,0 +1,13 @@
+{
+  "command": "python",
+  "args": [
+    "<YOUR_HOME>/.gemini/config/sidecars/antigravity-web/server.py"
+  ],
+  "env": {
+    "PYTHONUTF8": "1",
+    "PYTHONUNBUFFERED": "1"
+  },
+  "restart_policy": "always",
+  "display_name": "Antigravity Web",
+  "description": "轻量极速本地 Web 控制台（适配手机 PWA、局域网与自建隧道），实时同步操作 Google Antigravity 2.0 桌面端全部主会话。"
+}

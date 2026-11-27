@@ -1,0 +1,21 @@
+# 本地敏感配置与本机路径文件（严禁提交）
+.env
+.env.*
+!.env.example
+sidecar.json
+
+# 第三方隧道二进制文件
+bin/
+*.exe
+
+# Python 缓存与运行数据
+__pycache__/
+*.py[cod]
+.venv/
+data/
+*.log
+tunnel_url.txt
+
+# 系统临时文件
+.DS_Store
+Thumbs.db
