@@ -136,12 +136,12 @@
     state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2000);
   }
 
-  // --- 主题切换（同步更新 iOS/PWA 状态栏 theme-color） ---
+  // --- 主题切换（状态栏 theme-color 与页面/侧栏基底 100% 严格一致，消除顶部色差） ---
   function syncThemeColor() {
     const attr = document.documentElement.getAttribute("data-theme");
     const isDark = attr ? attr === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
     const meta = $("meta-theme-color");
-    if (meta) meta.setAttribute("content", isDark ? "#0d0f15" : "#ffffff");
+    if (meta) meta.setAttribute("content", isDark ? "#0b0d12" : "#f6f7f9");
   }
   const savedTheme = localStorage.getItem("agy_theme");
   if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
@@ -157,15 +157,145 @@
     showToast(next === "dark" ? "已切换深色主题" : "已切换浅色主题");
   });
 
-  // --- 侧边栏抽屉 ---
+  // --- 侧边栏抽屉（支持点击 + 移动端原生跟手右滑拉出 / 左滑收起） ---
+  const sidebarEl = $("sidebar");
+  const backdropEl = $("drawer-backdrop");
   function setDrawer(open) {
-    $("sidebar").classList.toggle("open", open);
-    $("drawer-backdrop").classList.toggle("hidden", !open);
+    sidebarEl.classList.remove("dragging");
+    backdropEl.classList.remove("dragging");
+    sidebarEl.style.transform = "";
+    backdropEl.style.opacity = "";
+    sidebarEl.classList.toggle("open", open);
+    backdropEl.classList.toggle("hidden", !open);
   }
   $("menu-btn").addEventListener("click", () => setDrawer(true));
-  $("drawer-backdrop").addEventListener("click", () => setDrawer(false));
+  backdropEl.addEventListener("click", () => setDrawer(false));
   const wDrawer = $("welcome-drawer-btn");
   if (wDrawer) wDrawer.addEventListener("click", () => setDrawer(true));
+
+  // 移动端手势：在会话主界面任意位置右滑切换项目/会话列表，打开后左滑关闭
+  (function initDrawerSwipeGesture() {
+    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "img-lightbox", "login-view"];
+    let tracking = false;
+    let mode = ""; // "open" | "close" | ""
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let startTime = 0;
+    let drawerW = 310;
+    let touchTarget = null;
+
+    function hasOpenModal() {
+      return MODAL_IDS.some((id) => {
+        const el = $(id);
+        return el && !el.classList.contains("hidden");
+      });
+    }
+
+    // 检查起点是否处于横向可滚动区域（如宽表格、代码块），避免抢占横向滑动
+    function canTargetScrollHorizontally(target, dirRight) {
+      let el = target;
+      while (el && el !== document.body && el !== document.documentElement) {
+        if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
+          return true;
+        }
+        if (el.scrollWidth > el.clientWidth + 4) {
+          const ox = getComputedStyle(el).overflowX;
+          if (ox === "auto" || ox === "scroll") {
+            if (dirRight && el.scrollLeft > 2) return true;
+            if (!dirRight && el.scrollLeft + el.clientWidth < el.scrollWidth - 2) return true;
+          }
+        }
+        el = el.parentElement;
+      }
+      return false;
+    }
+
+    document.addEventListener("touchstart", (e) => {
+      if (window.innerWidth > 820) return;
+      if (e.touches.length !== 1 || hasOpenModal()) return;
+      const t = e.touches[0];
+      const isOpen = sidebarEl.classList.contains("open");
+      // 普通 Safari 保留极左 18px 给系统返回手势；PWA 独立模式全屏支持
+      const minEdge = isStandalone ? 4 : 18;
+      if (!isOpen && t.clientX < minEdge) return;
+      tracking = true;
+      mode = "";
+      startX = t.clientX;
+      startY = t.clientY;
+      lastX = startX;
+      startTime = Date.now();
+      drawerW = sidebarEl.getBoundingClientRect().width || Math.min(window.innerWidth * 0.85, 336);
+      touchTarget = e.target;
+    }, { passive: true });
+
+    document.addEventListener("touchmove", (e) => {
+      if (!tracking || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      lastX = t.clientX;
+
+      if (!mode) {
+        if (Math.abs(dy) > 14 && Math.abs(dy) >= Math.abs(dx)) {
+          tracking = false;
+          return;
+        }
+        const isOpen = sidebarEl.classList.contains("open");
+        if (!isOpen && dx > 12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          if (canTargetScrollHorizontally(touchTarget, true)) {
+            tracking = false;
+            return;
+          }
+          mode = "open";
+          if (document.activeElement && typeof document.activeElement.blur === "function") {
+            document.activeElement.blur();
+          }
+          sidebarEl.classList.add("dragging");
+          backdropEl.classList.add("dragging");
+          backdropEl.classList.remove("hidden");
+        } else if (isOpen && dx < -12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          mode = "close";
+          sidebarEl.classList.add("dragging");
+          backdropEl.classList.add("dragging");
+        } else {
+          return;
+        }
+      }
+
+      if (e.cancelable) e.preventDefault();
+      let progress = 0;
+      if (mode === "open") {
+        progress = Math.max(0, Math.min(1, dx / drawerW));
+      } else {
+        progress = Math.max(0, Math.min(1, 1 + dx / drawerW));
+      }
+      sidebarEl.style.transform = `translate3d(${(progress - 1) * 100}%, 0, 0)`;
+      backdropEl.style.opacity = String(progress);
+    }, { passive: false });
+
+    function finishGesture() {
+      if (!tracking) return;
+      tracking = false;
+      if (!mode) return;
+      const dx = lastX - startX;
+      const dt = Math.max(1, Date.now() - startTime);
+      const vx = dx / dt; // px / ms
+      let shouldOpen = false;
+      if (mode === "open") {
+        const progress = Math.max(0, Math.min(1, dx / drawerW));
+        shouldOpen = progress > 0.28 || (dx > 36 && vx > 0.32);
+      } else {
+        const progress = Math.max(0, Math.min(1, 1 + dx / drawerW));
+        shouldOpen = !(progress < 0.72 || (dx < -36 && vx < -0.32));
+      }
+      mode = "";
+      setDrawer(shouldOpen);
+    }
+
+    document.addEventListener("touchend", finishGesture, { passive: true });
+    document.addEventListener("touchcancel", finishGesture, { passive: true });
+  })();
 
   // --- 安全 HTML 转义 + 轻量离线语法高亮 ---
   function escHtml(s) {
