@@ -331,6 +331,7 @@
       }
 
       if (/^\s*\d+\.\s+/.test(line)) {
+        const firstNum = Number(line.match(/^\s*(\d+)\./)[1]) || 1;
         const items = [];
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
           const rawLine = lines[i];
@@ -340,7 +341,8 @@
           items.push(`<li${padStyle}>${renderInline(rawLine.replace(/^\s*\d+\.\s+/, ""))}</li>`);
           i++;
         }
-        out.push(`<ol>${items.join("")}</ol>`);
+        const startAttr = firstNum > 1 ? ` start="${firstNum}"` : "";
+        out.push(`<ol${startAttr}>${items.join("")}</ol>`);
         continue;
       }
 
@@ -896,15 +898,16 @@
       });
     });
 
-    msgContainer.querySelectorAll(".file-chip:not(.conv-ref-chip), .user-file-pill").forEach((chip) => {
-      chip.addEventListener("click", async () => {
+    msgContainer.querySelectorAll(".file-chip:not(.conv-ref-chip)").forEach((chip) => {
+      chip.addEventListener("click", () => {
         const fp = chip.dataset.filePath || "";
-        try {
-          await navigator.clipboard.writeText(fp);
-          showToast(`已复制路径：${chip.textContent.replace(/^[📄📎🖼️▤]\s*/, "")}`);
-        } catch {
-          showToast(fp);
-        }
+        if (fp) openLocalFile(fp);
+      });
+    });
+    msgContainer.querySelectorAll(".user-file-pill").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const fp = chip.dataset.filePath || "";
+        if (fp) openLocalFile(fp);
       });
     });
 
@@ -1035,14 +1038,9 @@
       });
     });
     body.querySelectorAll(".file-chip:not(.conv-ref-chip)").forEach((chip) => {
-      chip.addEventListener("click", async () => {
+      chip.addEventListener("click", () => {
         const fp = chip.dataset.filePath || "";
-        try {
-          await navigator.clipboard.writeText(fp);
-          showToast(`已复制路径：${chip.textContent.replace(/^[📄📎🖼️▤]\s*/, "")}`);
-        } catch {
-          showToast(fp);
-        }
+        if (fp) openLocalFile(fp);
       });
     });
     body.querySelectorAll(".conv-ref-chip").forEach((chip) => {
@@ -1314,10 +1312,8 @@
         row.querySelector(".fs-main").addEventListener("click", () => {
           if (entry.is_dir) browsePcDir(entry.path);
           else {
-            state.attachments.push({ name: entry.name, path: entry.path.replace(/\\/g, "/"), isImage: false, kind: "file" });
-            renderAttachments();
             $("fs-modal").classList.add("hidden");
-            showToast(`已引用文件：${entry.name}`);
+            openLocalFile(entry.path);
           }
         });
         row.querySelector(".fs-pick-btn").addEventListener("click", (ev) => {
@@ -1336,6 +1332,210 @@
     } catch (err) {
       list.innerHTML = `<div class="empty-hint">${escHtml(err.message)}</div>`;
     }
+  }
+
+  // --- 远程电脑文件在线阅读器（代码高亮 + 行号定位 + Markdown 渲染/源码切换 + 图片预览） ---
+  let fvState = { data: null, mdAsSource: false };
+
+  function renderFileViewerBody() {
+    const data = fvState.data;
+    const body = $("fv-body");
+    const modeBtn = $("fv-mode-btn");
+    const copyCodeBtn = $("fv-copy-code-btn");
+    if (!data || !body) return;
+
+    if (data.kind === "image") {
+      modeBtn.classList.add("hidden");
+      copyCodeBtn.classList.add("hidden");
+      body.innerHTML =
+        `<div class="fv-img-stage">` +
+        `<img id="fv-preview-img" src="${escHtml(data.raw_url)}" alt="${escHtml(data.name)}" />` +
+        `<div class="msg-meta">${escHtml(data.name)} · ${fmtBytes(data.size)} · 点击图片放大</div>` +
+        `</div>`;
+      const pImg = $("fv-preview-img");
+      if (pImg) {
+        pImg.addEventListener("click", () => {
+          $("lightbox-img").src = data.raw_url;
+          $("img-lightbox").classList.remove("hidden");
+        });
+      }
+      return;
+    }
+
+    if (data.kind === "binary") {
+      modeBtn.classList.add("hidden");
+      copyCodeBtn.classList.add("hidden");
+      body.innerHTML =
+        `<div class="fv-binary-box">` +
+        `<strong>📦 ${escHtml(data.name)}</strong>` +
+        `<p>二进制 / 非纯文本文件（${fmtBytes(data.size)} · ${escHtml(data.mime || "binary")}）</p>` +
+        `<div class="fv-binary-acts">` +
+        `<a class="btn-primary sm" href="${escHtml(data.raw_url)}" target="_blank" rel="noopener">新窗口打开 / 预览</a>` +
+        `<a class="btn-ghost sm-btn" href="${escHtml(data.raw_url)}&download=1">下载到本机</a>` +
+        `</div></div>`;
+      return;
+    }
+
+    copyCodeBtn.classList.remove("hidden");
+    const isMd = data.kind === "markdown";
+    modeBtn.classList.toggle("hidden", !isMd);
+    if (isMd) modeBtn.textContent = fvState.mdAsSource ? "切换渲染预览" : "查看源码/行号";
+
+    const noticeHtml = data.truncated
+      ? `<div class="fv-notice">文件较大（共 ${data.total_lines} 行，${fmtBytes(data.size)}），当前展示第 ${data.view_start}–${data.view_end} 行</div>`
+      : "";
+
+    if (isMd && !fvState.mdAsSource) {
+      const rendered = renderMarkdown(data.content || "");
+      body.innerHTML = `${noticeHtml}<div class="md">${rendered.html}</div>`;
+      body.scrollTop = 0;
+      body.querySelectorAll(".file-chip:not(.conv-ref-chip)").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const fp = chip.dataset.filePath || "";
+          if (fp) openLocalFile(fp);
+        });
+      });
+      body.querySelectorAll(".conv-ref-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const cid = chip.dataset.convId || "";
+          if (cid && /^[0-9a-f-]{36}$/i.test(cid)) {
+            $("file-viewer-modal").classList.add("hidden");
+            selectConversation(cid);
+          }
+        });
+      });
+      return;
+    }
+
+    // 代码 / 源码视图：按行渲染 + 语法高亮 + 目标行号高亮自动居中滚动
+    const lines = String(data.content || "").split("\n");
+    const vStart = data.view_start || 1;
+    const hs = data.highlight_start || 0;
+    const he = data.highlight_end || hs;
+    const rowsHtml = lines.map((lnText, idx) => {
+      const ln = vStart + idx;
+      const isHl = hs > 0 && ln >= hs && ln <= he;
+      const hlHtml = highlightCode(lnText, data.lang || "text");
+      return `<tr class="fv-line${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${hlHtml || " "}</td></tr>`;
+    }).join("");
+
+    body.innerHTML = `${noticeHtml}<div class="fv-code-wrap"><table class="fv-code-table"><tbody>${rowsHtml}</tbody></table></div>`;
+    if (hs > 0) {
+      requestAnimationFrame(() => {
+        const targetRow = body.querySelector(`tr[data-ln="${hs}"]`);
+        if (targetRow) targetRow.scrollIntoView({ block: "center", behavior: "instant" });
+      });
+    } else {
+      body.scrollTop = 0;
+    }
+  }
+
+  async function openLocalFile(rawPathWithLine) {
+    const cleanInput = String(rawPathWithLine || "").trim();
+    if (!cleanInput) return;
+    const lm = cleanInput.match(/#L(\d+)(?:-L?(\d+))?$/i);
+    const startLn = lm ? Number(lm[1]) : 0;
+    const endLn = lm ? Number(lm[2] || lm[1]) : 0;
+    const cleanPath = lm ? cleanInput.slice(0, lm.index) : cleanInput;
+
+    const modal = $("file-viewer-modal");
+    const body = $("fv-body");
+    $("fv-title").textContent = cleanPath.split(/[\\/]/).pop() || cleanPath;
+    $("fv-path").textContent = cleanPath;
+    const badge = $("fv-line-badge");
+    if (startLn > 0) {
+      badge.textContent = endLn > startLn ? `L${startLn}–L${endLn}` : `L${startLn}`;
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+    body.innerHTML = '<div class="empty-hint">正在从电脑读取文件内容...</div>';
+    modal.classList.remove("hidden");
+
+    try {
+      const qs = `path=${encodeURIComponent(cleanPath)}${startLn ? `&start=${startLn}&end=${endLn || startLn}` : ""}`;
+      const res = await fetch(`/api/fs/read?${qs}`, { credentials: "same-origin" });
+      if (res.status === 404) {
+        const errData = await res.json().catch(() => ({}));
+        if ((errData.error || "").includes("接口不存在")) {
+          modal.classList.add("hidden");
+          try { await navigator.clipboard.writeText(cleanPath); } catch {}
+          showToast("请先重启一次 Antigravity Web 以启用文件预览（已复制路径）");
+          return;
+        }
+        throw new Error(errData.error || "文件不存在");
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `读取失败 (${res.status})`);
+
+      if (data.kind === "dir") {
+        modal.classList.add("hidden");
+        $("fs-modal").classList.remove("hidden");
+        browsePcDir(data.path);
+        return;
+      }
+
+      fvState.data = data;
+      fvState.mdAsSource = Boolean(data.kind === "markdown" && startLn > 0);
+      $("fv-title").textContent = data.name || $("fv-title").textContent;
+      $("fv-path").textContent = data.path || cleanPath;
+      renderFileViewerBody();
+    } catch (err) {
+      body.innerHTML = `<div class="empty-hint">读取失败：${escHtml(err.message)}</div>`;
+    }
+  }
+
+  if ($("close-fv-btn")) $("close-fv-btn").addEventListener("click", () => $("file-viewer-modal").classList.add("hidden"));
+  if ($("file-viewer-modal")) {
+    $("file-viewer-modal").addEventListener("click", (e) => {
+      if (e.target === $("file-viewer-modal")) $("file-viewer-modal").classList.add("hidden");
+    });
+  }
+  if ($("fv-mode-btn")) {
+    $("fv-mode-btn").addEventListener("click", () => {
+      fvState.mdAsSource = !fvState.mdAsSource;
+      renderFileViewerBody();
+    });
+  }
+  if ($("fv-open-dir-btn")) {
+    $("fv-open-dir-btn").addEventListener("click", () => {
+      const parentDir = fvState.data && fvState.data.parent;
+      $("file-viewer-modal").classList.add("hidden");
+      $("fs-modal").classList.remove("hidden");
+      browsePcDir(parentDir || "");
+    });
+  }
+  if ($("fv-copy-path-btn")) {
+    $("fv-copy-path-btn").addEventListener("click", async () => {
+      const p = (fvState.data && fvState.data.path) || $("fv-path").textContent || "";
+      try {
+        await navigator.clipboard.writeText(p);
+        showToast("已复制文件完整路径");
+      } catch {
+        showToast(p);
+      }
+    });
+  }
+  if ($("fv-copy-code-btn")) {
+    $("fv-copy-code-btn").addEventListener("click", async () => {
+      const txt = (fvState.data && fvState.data.content) || "";
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("已复制文件内容");
+      } catch {
+        showToast("复制失败");
+      }
+    });
+  }
+  if ($("fv-attach-btn")) {
+    $("fv-attach-btn").addEventListener("click", () => {
+      const d = fvState.data;
+      if (!d || !d.path) return;
+      state.attachments.push({ name: d.name, path: d.path.replace(/\\/g, "/"), isImage: d.kind === "image", kind: "file" });
+      renderAttachments();
+      $("file-viewer-modal").classList.add("hidden");
+      showToast(`已引用到对话：${d.name}`);
+    });
   }
 
   function closePopovers() {
@@ -1369,6 +1569,12 @@
   if ($("act-browse-pc")) {
     $("act-browse-pc").addEventListener("click", () => {
       closePopovers();
+      $("fs-modal").classList.remove("hidden");
+      browsePcDir(state.fsCurrentPath || "");
+    });
+  }
+  if ($("top-fs-btn")) {
+    $("top-fs-btn").addEventListener("click", () => {
       $("fs-modal").classList.remove("hidden");
       browsePcDir(state.fsCurrentPath || "");
     });

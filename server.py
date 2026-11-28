@@ -251,6 +251,157 @@ def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "") -> dict
     return {"path": str(target), "parent": parent, "entries": entries[:200]}
 
 
+_SENSITIVE_NAMES = {
+    ".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts",
+    "credentials.json", "service_account.json", "secrets.json", "secrets.yaml", "secrets.yml",
+}
+_SENSITIVE_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico"}
+_BINARY_EXTS = {
+    ".pdf", ".zip", ".7z", ".rar", ".tar", ".gz", ".exe", ".dll", ".so", ".dylib",
+    ".bin", ".elf", ".hex", ".s19", ".asar", ".db", ".sqlite", ".sqlite3",
+    ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".mp4", ".mp3", ".wav", ".woff2",
+}
+_EXT_LANG_MAP = {
+    ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript", ".jsx": "javascript",
+    ".c": "c", ".h": "c", ".cpp": "cpp", ".hpp": "cpp", ".cc": "cpp",
+    ".json": "json", ".jsonc": "json", ".jsonl": "json",
+    ".html": "html", ".htm": "html", ".css": "css", ".scss": "css",
+    ".sh": "bash", ".bash": "bash", ".ps1": "powershell",
+    ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini",
+    ".go": "go", ".rs": "rust", ".java": "java", ".sql": "sql", ".xml": "xml",
+    ".md": "markdown", ".markdown": "markdown", ".txt": "text", ".log": "text", ".dbc": "text",
+}
+
+
+def _is_sensitive_file(p: Path) -> bool:
+    """拦截远程读取私钥、.env 等高敏凭据文件。"""
+    name = p.name.lower()
+    if name == ".env.example":
+        return False
+    if name in _SENSITIVE_NAMES or name.startswith(".env."):
+        return True
+    if p.suffix.lower() in _SENSITIVE_EXTS:
+        return True
+    return False
+
+
+def _parse_path_and_lines(raw_path: str, start_line: int = 0, end_line: int = 0) -> tuple[str, int, int]:
+    """剥离路径尾部可能携带的 `#L10-L20` 或 `file:///` 前缀并解析高亮行号。"""
+    s = urllib.parse.unquote((raw_path or "").strip())
+    if s.startswith("file:///"):
+        s = s[8:]
+    lm = re.search(r"#L(\d+)(?:-L?(\d+))?$", s, re.IGNORECASE)
+    if lm:
+        if not start_line:
+            start_line = int(lm.group(1))
+        if not end_line:
+            end_line = int(lm.group(2) or lm.group(1))
+        s = s[: lm.start()]
+    return s.strip(), max(0, int(start_line or 0)), max(0, int(end_line or 0))
+
+
+def read_local_file(req_path: str, start_line: int = 0, end_line: int = 0) -> dict[str, Any]:
+    """安全只读预览电脑本地文件（支持代码行号定位、Markdown、图片与目录跳转）。"""
+    clean_path, hs, he = _parse_path_and_lines(req_path, start_line, end_line)
+    if not clean_path:
+        raise ValueError("文件路径不能为空")
+    target = Path(clean_path).expanduser()
+    if not target.exists():
+        raise FileNotFoundError(f"文件或目录不存在：{clean_path}")
+    if target.is_dir():
+        return {"kind": "dir", "name": target.name or str(target), "path": str(target)}
+    if _is_sensitive_file(target):
+        raise PermissionError("出于安全保护，禁止远程预览 .env / 私钥等敏感凭据文件")
+
+    size = target.stat().st_size
+    ext = target.suffix.lower()
+    raw_url = f"/api/fs/raw?path={urllib.parse.quote(str(target))}"
+
+    if ext in _IMAGE_EXTS:
+        return {
+            "kind": "image",
+            "name": target.name,
+            "path": str(target),
+            "parent": str(target.parent),
+            "size": size,
+            "raw_url": raw_url,
+        }
+
+    is_bin = ext in _BINARY_EXTS
+    if not is_bin:
+        try:
+            with open(target, "rb") as fb:
+                probe = fb.read(4096)
+            if b"\x00" in probe:
+                is_bin = True
+        except OSError as exc:
+            raise ValueError(f"无法读取文件：{exc}")
+
+    if is_bin:
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        return {
+            "kind": "binary",
+            "name": target.name,
+            "path": str(target),
+            "parent": str(target.parent),
+            "size": size,
+            "mime": ctype,
+            "raw_url": raw_url,
+        }
+
+    max_bytes = 450 * 1024
+    with open(target, "rb") as fb:
+        raw_bytes = fb.read(max_bytes + 1)
+    byte_truncated = len(raw_bytes) > max_bytes
+    if byte_truncated:
+        raw_bytes = raw_bytes[:max_bytes]
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = raw_bytes.decode("gb18030", errors="replace")
+        except Exception:
+            text = raw_bytes.decode("utf-8", errors="replace")
+
+    all_lines = text.splitlines()
+    total_lines = len(all_lines)
+    truncated = byte_truncated
+
+    if total_lines > 1200:
+        if hs > 0:
+            v_start = max(1, hs - 120)
+            v_end = min(total_lines, max(he or hs, hs) + 380)
+        else:
+            v_start = 1
+            v_end = 800
+        truncated = True
+        view_text = "\n".join(all_lines[v_start - 1 : v_end])
+    else:
+        v_start = 1
+        v_end = total_lines
+        view_text = text
+
+    kind = "markdown" if ext in (".md", ".markdown") else "code"
+    lang = _EXT_LANG_MAP.get(ext, ext.lstrip(".") or "text")
+    return {
+        "kind": kind,
+        "name": target.name,
+        "path": str(target),
+        "parent": str(target.parent),
+        "lang": lang,
+        "size": size,
+        "total_lines": total_lines,
+        "view_start": v_start,
+        "view_end": v_end,
+        "highlight_start": hs,
+        "highlight_end": he or hs,
+        "truncated": truncated,
+        "content": view_text,
+    }
+
+
 def save_uploaded_file(conv_id: str, filename: str, data_b64: str) -> dict[str, Any]:
     """将手机/网页上传的文件保存到该会话的 `.user_uploaded/` 目录（与桌面端路径规范一致）。"""
     if not UUID_RE.match(conv_id):
@@ -1179,6 +1330,51 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                     self._send_json(200, list_local_filesystem(req_p, extra_shortcuts=cfg.get("WEB_EXTRA_SHORTCUTS", "")))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/fs/read":
+                req_p = (qs.get("path") or [""])[0]
+                s_ln = int((qs.get("start") or ["0"])[0] or 0)
+                e_ln = int((qs.get("end") or ["0"])[0] or 0)
+                try:
+                    self._send_json(200, read_local_file(req_p, s_ln, e_ln))
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/fs/raw":
+                req_p = (qs.get("path") or [""])[0]
+                dl = (qs.get("download") or ["0"])[0] in ("1", "true")
+                clean_p, _, _ = _parse_path_and_lines(req_p)
+                target = Path(clean_p).expanduser() if clean_p else None
+                if not target or not target.is_file():
+                    self._send_json(404, {"error": "文件不存在"})
+                    return
+                if _is_sensitive_file(target):
+                    self._send_json(403, {"error": "禁止读取敏感凭据文件"})
+                    return
+                sz = target.stat().st_size
+                if sz > 25 * 1024 * 1024:
+                    self._send_json(413, {"error": "文件超过 25 MB 限制"})
+                    return
+                try:
+                    raw_data = target.read_bytes()
+                    ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw_data)))
+                    self.send_header("Cache-Control", "private, max-age=300")
+                    if dl:
+                        safe_fn = urllib.parse.quote(target.name)
+                        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{safe_fn}")
+                    self.end_headers()
+                    self.wfile.write(raw_data)
+                except OSError as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             self._send_json(404, {"error": "接口不存在"})

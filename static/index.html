@@ -11,7 +11,7 @@
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
-  <link rel="stylesheet" href="/static/style.css?v=16" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -108,6 +108,9 @@
           <button id="artifacts-btn" class="pill-btn hidden" title="查看本会话产物文档">
             <span>产物</span>
             <span id="artifacts-count" class="pill-count">0</span>
+          </button>
+          <button id="top-fs-btn" class="top-ico-btn" title="远程浏览电脑本地文件" aria-label="浏览电脑文件">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
           </button>
           <button id="refresh-chat-btn" class="top-ico-btn" title="立即刷新当前会话" aria-label="刷新会话">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
@@ -235,6 +238,32 @@
     </div>
   </div>
 
+  <!-- 远程电脑文件在线阅读抽屉（支持代码行号定位高亮、Markdown 切换、图片预览） -->
+  <div id="file-viewer-modal" class="modal sheet-modal hidden">
+    <div class="modal-card modal-wide modal-viewer">
+      <div class="modal-header">
+        <div class="modal-title-col">
+          <div class="fv-title-row">
+            <h3 id="fv-title">文件预览</h3>
+            <span id="fv-line-badge" class="fv-badge hidden"></span>
+          </div>
+          <p id="fv-path" class="modal-sub fv-path-sub"></p>
+        </div>
+        <div class="modal-head-acts">
+          <button id="close-fv-btn" class="icon-btn" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <div class="fv-toolbar">
+        <button type="button" id="fv-mode-btn" class="btn-ghost sm-btn hidden">切换源码</button>
+        <button type="button" id="fv-open-dir-btn" class="btn-ghost sm-btn" title="在电脑文件浏览器中打开所在目录">📁 所在目录</button>
+        <button type="button" id="fv-copy-path-btn" class="btn-ghost sm-btn">复制路径</button>
+        <button type="button" id="fv-copy-code-btn" class="btn-ghost sm-btn hidden">复制内容</button>
+        <button type="button" id="fv-attach-btn" class="btn-primary sm" title="将该文件添加到聊天输入框引用">引用到对话</button>
+      </div>
+      <div id="fv-body" class="fv-body"></div>
+    </div>
+  </div>
+
   <!-- 新建会话弹窗 -->
   <div id="new-modal" class="modal hidden">
     <div class="modal-card">
@@ -281,6 +310,6 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

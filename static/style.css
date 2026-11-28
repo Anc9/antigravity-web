@@ -176,10 +176,10 @@ html, body {
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
 
-/* Toast 轻提示（避开 iOS 灵动岛安全区） */
+/* Toast 轻提示（浮于顶栏下方，绝不遮挡会话标题） */
 .toast {
   position: fixed;
-  top: calc(10px + env(safe-area-inset-top));
+  top: calc(56px + env(safe-area-inset-top));
   left: 50%;
   transform: translateX(-50%);
   background: var(--surface);
@@ -190,7 +190,11 @@ html, body {
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 500;
-  z-index: 120;
+  max-width: min(88vw, 420px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  z-index: 160;
   backdrop-filter: blur(12px);
   animation: toastIn 0.18s ease;
 }
@@ -1597,6 +1601,131 @@ html.kb-open .composer-wrap {
   font-size: 14.5px;
   line-height: 1.72;
 }
+
+/* 远程电脑文件在线阅读器样式 */
+.modal-card.modal-viewer { max-width: 920px; }
+.fv-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fv-title-row h3 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fv-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.fv-path-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+.fv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  padding: 8px 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+.fv-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 0 24px;
+}
+.fv-notice {
+  margin-bottom: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+}
+.fv-code-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 12px;
+  background: var(--code-bg);
+  border: 1px solid var(--border-strong);
+  padding: 10px 0;
+}
+.fv-code-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--code-text);
+}
+.fv-line td {
+  padding: 0 12px 0 0;
+  vertical-align: top;
+}
+.fv-line .fv-ln {
+  user-select: none;
+  text-align: right;
+  padding: 0 12px 0 10px;
+  min-width: 46px;
+  color: rgba(148, 163, 184, 0.55);
+  border-right: 1px solid rgba(255, 255, 255, 0.06);
+}
+.fv-line .fv-src {
+  padding-left: 12px;
+  white-space: pre;
+}
+.fv-line.hl {
+  background: rgba(59, 130, 246, 0.22);
+}
+.fv-line.hl .fv-ln {
+  color: #93c5fd;
+  font-weight: 700;
+  border-left: 3px solid #60a5fa;
+  padding-left: 7px;
+}
+.fv-img-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 4px;
+}
+.fv-img-stage img {
+  max-width: 100%;
+  max-height: 68vh;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  cursor: zoom-in;
+  box-shadow: var(--shadow-md);
+}
+.fv-binary-box {
+  padding: 28px 16px;
+  text-align: center;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.fv-binary-box p { margin: 6px 0 16px; color: var(--muted); font-size: 13px; }
+.fv-binary-acts { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
 
 /* ================= 通用按钮与弹窗 ================= */
 .btn-primary {
