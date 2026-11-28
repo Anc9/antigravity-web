@@ -155,7 +155,7 @@
     const attr = document.documentElement.getAttribute("data-theme");
     const isDark = attr ? attr === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
     const meta = $("meta-theme-color");
-    if (meta) meta.setAttribute("content", isDark ? "#0b0d12" : "#f6f7f9");
+    if (meta) meta.setAttribute("content", isDark ? "#0b0d12" : "#ffffff");
   }
   const savedTheme = localStorage.getItem("agy_theme");
   if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
@@ -393,15 +393,22 @@
   function renderInline(text) {
     let s = escHtml(text);
     s = s.replace(/`([^`\n]+)`/g, '<code class="inline">$1</code>');
-    // 行内文件链接（按扩展名自动配彩标，点击打开远程文件阅读器）
+    // 行内文件链接（官方风格无框纯内联链接 + 按语言自动配彩色微标）
     s = s.replace(/\[([^\]]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, label, uri) => {
       const cleanPath = safeDecodeFileUri(uri);
       const lineMatch = cleanPath.match(/#(L\d+(?:-L\d+)?)$/);
       const display = lineMatch ? `${label} (${lineMatch[1]})` : label;
-      const lower = cleanPath.toLowerCase();
+      const baseOnly = cleanPath.replace(/#.*$/, "");
+      const lower = baseOnly.toLowerCase();
       let icoHtml = '<span class="f-ico doc">▤</span>';
-      if (/\.(json|jsonc|jsonl)(#|$)/.test(lower)) icoHtml = '<span class="f-ico json">{}</span>';
-      else if (/\.(py|js|ts|tsx|jsx|c|h|cpp|css|html|sh|ps1|go|rs)(#|$)/.test(lower)) icoHtml = '<span class="f-ico code">&lt;/&gt;</span>';
+      if (/\.py$/.test(lower)) icoHtml = '<span class="f-ico py">Py</span>';
+      else if (/\.(js|mjs|cjs|jsx)$/.test(lower)) icoHtml = '<span class="f-ico js">JS</span>';
+      else if (/\.(ts|tsx)$/.test(lower)) icoHtml = '<span class="f-ico ts">TS</span>';
+      else if (/\.(css|scss|less)$/.test(lower)) icoHtml = '<span class="f-ico css">#</span>';
+      else if (/\.(html|htm|xml|svg)$/.test(lower)) icoHtml = '<span class="f-ico html">&lt;&gt;</span>';
+      else if (/\.(json|jsonc|jsonl|yaml|yml)$/.test(lower)) icoHtml = '<span class="f-ico json">{}</span>';
+      else if (/\.(c|h|cpp|hpp|go|rs|java|sh|ps1)$/.test(lower)) icoHtml = '<span class="f-ico code">&lt;/&gt;</span>';
+      else if (!/\.[a-z0-9]{1,8}$/i.test(baseOnly)) icoHtml = '<span class="f-ico dir"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></span>';
       return `<button type="button" class="file-chip" data-file-path="${escHtml(cleanPath)}" title="${escHtml(cleanPath)}">${icoHtml}<span>${display}</span></button>`;
     });
     // 行内会话引用链接 conversation://<uuid>
@@ -989,7 +996,7 @@
   const rawMsgMap = new Map();
 
   const SEND_ARROW_SVG =
-    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>';
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>';
   const RUNNING_STOP_SVG =
     '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.6"/></svg>';
 
@@ -1204,9 +1211,8 @@
       `<span class="fc-left">` +
       `<span class="fc-count">${fc.count} 个文件已修改</span>` +
       `${statsHtml}` +
-      `<span class="fc-chevron">${CHEVRON_RIGHT_SVG}</span>` +
       `</span>` +
-      `<button type="button" class="fc-review-btn" data-first-path="${escHtml(firstPath)}" data-file-count="${fc.count}">查看</button>` +
+      `<span class="fc-chevron">${CHEVRON_RIGHT_SVG}</span>` +
       `</summary>` +
       `<div class="fc-list">${rowsHtml}</div>` +
       `</details>`
@@ -1367,7 +1373,8 @@
   function syncStepsCard(steps, isRunning) {
     const clean = Array.isArray(steps) ? steps : [];
     const sig = clean.map((s) => `${s.status}:${s.title}`).join("|") + `|${isRunning ? 1 : 0}`;
-    if (!clean.length) {
+    // 任务空闲完成后自动收起底部独立步骤卡，避免在回复下方与输入框之间堆叠多层卡片
+    if (!clean.length || !isRunning) {
       if (state.stepsCardEl) {
         state.stepsCardEl.remove();
         state.stepsCardEl = null;
@@ -2843,25 +2850,31 @@
   if ($("attach-btn")) {
     $("attach-btn").addEventListener("click", (e) => {
       e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
       const willOpen = $("attach-menu").classList.contains("hidden");
       closePopovers();
       if (willOpen) $("attach-menu").classList.remove("hidden");
     });
   }
   if ($("act-upload-file")) {
-    $("act-upload-file").addEventListener("click", () => {
+    $("act-upload-file").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
       closePopovers();
       $("file-upload-input").click();
     });
   }
   if ($("file-upload-input")) {
+    $("file-upload-input").addEventListener("click", (e) => e.stopPropagation());
     $("file-upload-input").addEventListener("change", (e) => {
       uploadBrowserFiles(e.target.files);
       e.target.value = "";
     });
   }
   if ($("act-browse-pc")) {
-    $("act-browse-pc").addEventListener("click", () => {
+    $("act-browse-pc").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
       closePopovers();
       $("fs-modal").classList.remove("hidden");
       browsePcDir(state.fsCurrentPath || "");
@@ -2892,6 +2905,7 @@
   if ($("model-picker-btn")) {
     $("model-picker-btn").addEventListener("click", (e) => {
       e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
       const willOpen = $("model-menu").classList.contains("hidden");
       closePopovers();
       if (willOpen) {
@@ -2919,9 +2933,9 @@
     promptInput.style.height = Math.min(promptInput.scrollHeight, 132) + "px";
     syncSendReady();
   });
-  // 点击输入卡片空白处直接聚焦拉起键盘（扩大手机端点击热区）
+  // 仅点击输入卡片顶部空白处聚焦拉起键盘（严格排除工具栏、按钮、文件输入与浮层）
   $("composer").addEventListener("click", (e) => {
-    if (!e.target.closest("button, .popover-menu, .attachments-bar, textarea")) {
+    if (!e.target.closest("button, input, .composer-bar, .popover-anchor, .popover-menu, .attachments-bar, textarea")) {
       promptInput.focus();
     }
   });

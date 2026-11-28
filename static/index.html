@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <meta id="meta-theme-color" name="theme-color" content="#f6f7f9" />
+  <meta id="meta-theme-color" name="theme-color" content="#ffffff" />
   <title>Antigravity 极速控制台</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
-  <script>(function(){try{var t=localStorage.getItem("agy_theme"),d=t?t==="dark":matchMedia("(prefers-color-scheme: dark)").matches;if(t)document.documentElement.setAttribute("data-theme",t);var m=document.getElementById("meta-theme-color");if(m)m.setAttribute("content",d?"#0b0d12":"#f6f7f9");}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=26" />
+  <script>(function(){try{var t=localStorage.getItem("agy_theme"),d=t?t==="dark":matchMedia("(prefers-color-scheme: dark)").matches;if(t)document.documentElement.setAttribute("data-theme",t);var m=document.getElementById("meta-theme-color");if(m)m.setAttribute("content",d?"#0b0d12":"#ffffff");}catch(e){}})();</script>
+  <link rel="stylesheet" href="/static/style.css?v=27" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -145,17 +145,17 @@
         </button>
       </div>
 
-      <!-- 官方 Antigravity 2.0 Cool Obsidian 同心圆角双层嵌套槽框 Composer -->
+      <!-- 官方 Antigravity 2.0 同心圆角双层嵌套悬浮 Composer -->
       <footer class="composer-wrap">
         <div id="send-banner" class="send-banner hidden"></div>
+        <!-- 隐藏的本地/手机文件选择器（置于表单外，彻底杜绝点击冒泡触发输入框聚焦唤起输入法） -->
+        <input id="file-upload-input" type="file" multiple class="hidden" />
         <div class="composer-tray">
           <form id="composer" class="composer-card">
-            <!-- 隐藏的本地/手机文件选择器 -->
-            <input id="file-upload-input" type="file" multiple class="hidden" />
             <!-- 已添加附件预览区 -->
             <div id="attachments-bar" class="attachments-bar hidden"></div>
 
-            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="问点什么，点击 + 上传图片或引用电脑文件..."></textarea>
+            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="问点什么，点击 + 传图或引用文件"></textarea>
             <div class="composer-bar">
               <div class="composer-tools">
                 <!-- + 极简无框附件按钮 -->
@@ -193,7 +193,7 @@
               </div>
 
               <button id="send-btn" type="submit" class="send-btn" title="发送消息" aria-label="发送">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
               </button>
             </div>
           </form>
@@ -312,6 +312,6 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=26"></script>
+  <script src="/static/app.js?v=27"></script>
 </body>
 </html>
