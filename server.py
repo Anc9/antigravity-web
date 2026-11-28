@@ -13,6 +13,7 @@ Google Antigravity 2.0 移动端极速 Web 控制台 Sidecar 后端。
 
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import hmac
@@ -24,7 +25,9 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
+import stat
 import string
 import subprocess
 import threading
@@ -32,7 +35,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -181,102 +184,207 @@ def _discover_project_folders() -> list[tuple[str, Path]]:
     return found
 
 
-def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "") -> dict[str, Any]:
-    """只读浏览本机目录，方便手机端像桌面端 `@` 一样引用电脑本地文件或文件夹。"""
-    raw = (req_path or "").strip()
-    if not raw:
-        shortcuts: list[dict[str, Any]] = []
-        seen_paths: set[str] = set()
+def _is_unc_or_device_path(raw: str) -> bool:
+    """拦截 Windows UNC 网络路径、设备路径及空字节，防止站外访问与凭据泄露。"""
+    s = (raw or "").strip()
+    if not s or "\x00" in s:
+        return True
+    if s.startswith(("\\\\", "//")):
+        return True
+    if os.name == "nt" and re.match(r"^[a-zA-Z]:[^\\/]", s):
+        # 拒绝驱动器相对路径（如 C:foo），避免依赖进程当前目录
+        return True
+    return False
 
-        def _add(name: str, path_obj: Path, kind: str = "shortcut") -> None:
+
+def _get_allowed_fs_roots(extra_shortcuts: str = "") -> list[tuple[str, Path]]:
+    """
+    返回显式授权的只读文件系统根目录列表（严格收口，默认绝不暴露整机磁盘或用户主目录）：
+    1. Antigravity 桌面端已配置的项目目录；
+    2. 用户在 .env 中通过 WEB_EXTRA_SHORTCUTS / WEB_ALLOWED_ROOTS 显式添加的目录；
+    3. 会话产物目录 BRAIN_DIR（用于点击打开 Artifact 与会话上传图片）。
+    """
+    roots: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+
+    def _push(label: str, path_obj: Path) -> None:
+        try:
             if not path_obj.is_dir():
                 return
-            key = str(path_obj.resolve()).lower()
-            if key in seen_paths:
-                return
-            seen_paths.add(key)
-            shortcuts.append({"name": name, "path": str(path_obj), "is_dir": True, "size": 0, "kind": kind})
+            resolved = path_obj.resolve(strict=True)
+        except OSError:
+            return
+        key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append((label, resolved))
 
-        # 1. 自动识别用户在 Antigravity 中配置的项目目录
-        for name, lp in _discover_project_folders():
-            _add(name, lp, "shortcut")
+    for name, lp in _discover_project_folders():
+        _push(name, lp)
 
-        # 2. 用户在 .env 中通过 WEB_EXTRA_SHORTCUTS 自定义的快捷路径（分号分隔）
-        for part in (extra_shortcuts or "").split(";"):
-            part = part.strip()
-            if not part:
+    for part in (extra_shortcuts or "").split(";"):
+        part = part.strip()
+        if not part or _is_unc_or_device_path(part):
+            continue
+        lp = Path(part).expanduser()
+        _push(lp.name or str(lp), lp)
+
+    if BRAIN_DIR.is_dir():
+        _push("会话产物 (brain)", BRAIN_DIR)
+
+    return roots
+
+
+def _resolve_authorized_path(
+    raw_path: str,
+    extra_shortcuts: str = "",
+    *,
+    must_be_file: bool = False,
+    must_be_dir: bool = False,
+) -> Path:
+    """将请求路径解析为真实规范路径，并严格验证其位于显式授权根目录内且非敏感文件。"""
+    s = (raw_path or "").strip()
+    if not s or _is_unc_or_device_path(s):
+        raise PermissionError("拒绝访问非法路径或网络/设备路径")
+    candidate = Path(s).expanduser()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"文件或目录不存在：{s}")
+    except OSError as exc:
+        raise ValueError(f"路径不可访问：{exc}")
+
+    roots = _get_allowed_fs_roots(extra_shortcuts)
+    in_root = False
+    for _, root in roots:
+        try:
+            if resolved.is_relative_to(root):
+                in_root = True
+                break
+        except ValueError:
+            continue
+    if not in_root:
+        raise PermissionError("目标路径不在已授权的项目目录范围内（如需访问可在 .env 的 WEB_EXTRA_SHORTCUTS 中显式授权）")
+
+    # 限制 brain 内部系统日志不可经文件接口泄露
+    try:
+        brain_resolved = BRAIN_DIR.resolve()
+        if resolved.is_relative_to(brain_resolved):
+            rel_parts = [p.lower() for p in resolved.relative_to(brain_resolved).parts]
+            if ".system_generated" in rel_parts:
+                raise PermissionError("禁止通过文件接口直接访问内部系统日志目录")
+    except OSError:
+        pass
+
+    if must_be_dir and not resolved.is_dir():
+        raise ValueError(f"目标不是目录：{s}")
+    if must_be_file:
+        try:
+            st = resolved.stat()
+        except OSError as exc:
+            raise FileNotFoundError(f"文件不可访问：{exc}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("目标不是普通文件")
+        if _is_sensitive_file(resolved):
+            raise PermissionError("出于安全保护，禁止远程读取 .env / 私钥 / 凭据等敏感文件")
+
+    return resolved
+
+
+def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "") -> dict[str, Any]:
+    """只读浏览已授权项目目录，严禁越权遍历整机磁盘或跨根符号链接。"""
+    raw = (req_path or "").strip()
+    roots = _get_allowed_fs_roots(extra_shortcuts)
+
+    if not raw:
+        shortcuts: list[dict[str, Any]] = []
+        brain_key = str(BRAIN_DIR.resolve()).lower() if BRAIN_DIR.is_dir() else ""
+        for name, root in roots:
+            rkey = str(root).lower() if os.name == "nt" else str(root)
+            if brain_key and rkey == brain_key:
+                # 会话产物目录仅用于点击会话内链接直达，不在顶层文件浏览器刷屏
                 continue
-            lp = Path(part).expanduser()
-            _add(lp.name or str(lp), lp, "shortcut")
-
-        # 3. 通用系统快捷目录
-        for name, lp in [
-            ("桌面", Path.home() / "Desktop"),
-            ("文档", Path.home() / "Documents"),
-            ("下载", Path.home() / "Downloads"),
-            ("用户目录", Path.home()),
-        ]:
-            _add(name, lp, "shortcut")
-
-        # 4. 跨平台根磁盘/根目录
-        if os.name == "nt":
-            for letter in string.ascii_uppercase:
-                drv = Path(f"{letter}:\\")
-                if drv.exists():
-                    shortcuts.append({"name": f"本地磁盘 ({letter}:)", "path": str(drv), "is_dir": True, "size": 0, "kind": "drive"})
-        else:
-            shortcuts.append({"name": "根目录 (/)", "path": "/", "is_dir": True, "size": 0, "kind": "drive"})
+            shortcuts.append({"name": name, "path": str(root), "is_dir": True, "size": 0, "kind": "shortcut"})
         return {"path": "", "parent": "", "entries": shortcuts}
 
-    target = Path(raw).expanduser()
-    if not target.exists() or not target.is_dir():
-        raise ValueError(f"目录不存在：{raw}")
+    target = _resolve_authorized_path(raw, extra_shortcuts, must_be_dir=True)
 
-    parent = str(target.parent) if target.parent != target else ""
-    skip_names = {".git", "__pycache__", "node_modules", "$recycle.bin", "system volume information"}
+    # 仅当父目录也在授权根内时提供 parent，到达授权根顶部后返回 "" 回到快捷入口首页
+    parent = ""
+    if target.parent != target:
+        for _, root in roots:
+            try:
+                if target.parent.is_relative_to(root):
+                    parent = str(target.parent)
+                    break
+            except ValueError:
+                continue
+
+    skip_names = {".git", "__pycache__", "node_modules", "$recycle.bin", "system volume information", ".system_generated"}
     entries: list[dict[str, Any]] = []
     try:
         for child in target.iterdir():
             if child.name.lower() in skip_names:
                 continue
             try:
-                is_dir = child.is_dir()
-                size = 0 if is_dir else child.stat().st_size
+                child_resolved = child.resolve(strict=True)
+            except OSError:
+                continue
+            # 拦截指向授权根之外的符号链接/联接点
+            if not any(child_resolved.is_relative_to(root) for _, root in roots):
+                continue
+            if child_resolved.is_file() and _is_sensitive_file(child_resolved):
+                continue
+            try:
+                is_dir = child_resolved.is_dir()
+                size = 0 if is_dir else child_resolved.stat().st_size
             except OSError:
                 continue
             entries.append(
                 {
                     "name": child.name,
-                    "path": str(child),
+                    "path": str(child_resolved),
                     "is_dir": is_dir,
                     "size": size,
                     "kind": "dir" if is_dir else "file",
                 }
             )
     except PermissionError:
-        raise ValueError("无权访问该目录")
+        raise PermissionError("无权访问该目录")
 
     entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
-    return {"path": str(target), "parent": parent, "entries": entries[:200]}
+    return {"path": str(target), "parent": parent, "entries": entries[:200], "total": len(entries)}
 
 
 _SENSITIVE_NAMES = {
-    ".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts",
+    ".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts", ".netrc", "_netrc",
     "credentials.json", "service_account.json", "secrets.json", "secrets.yaml", "secrets.yml",
+    "auth.json", "sessions.json", "generated_token.txt", "config.json", "mcp_config.json",
+    "sidecar.json", "web.log",
 }
-_SENSITIVE_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx"}
-_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico"}
+_SENSITIVE_EXTS = {".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".token", ".secret"}
+# 仅放行安全栅格图片做同源内嵌预览（坚决排除 .svg 防止同源脚本执行）
+_SAFE_INLINE_IMAGE_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+_IMAGE_EXTS = set(_SAFE_INLINE_IMAGE_MIME.keys())
 _BINARY_EXTS = {
     ".pdf", ".zip", ".7z", ".rar", ".tar", ".gz", ".exe", ".dll", ".so", ".dylib",
     ".bin", ".elf", ".hex", ".s19", ".asar", ".db", ".sqlite", ".sqlite3",
-    ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".mp4", ".mp3", ".wav", ".woff2",
+    ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt", ".mp4", ".mp3", ".wav", ".woff2", ".ico",
 }
 _EXT_LANG_MAP = {
     ".py": "python", ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
     ".ts": "typescript", ".tsx": "typescript", ".jsx": "javascript",
     ".c": "c", ".h": "c", ".cpp": "cpp", ".hpp": "cpp", ".cc": "cpp",
     ".json": "json", ".jsonc": "json", ".jsonl": "json",
-    ".html": "html", ".htm": "html", ".css": "css", ".scss": "css",
+    ".html": "html", ".htm": "html", ".css": "css", ".scss": "css", ".svg": "xml",
     ".sh": "bash", ".bash": "bash", ".ps1": "powershell",
     ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini",
     ".go": "go", ".rs": "rust", ".java": "java", ".sql": "sql", ".xml": "xml",
@@ -285,12 +393,30 @@ _EXT_LANG_MAP = {
 }
 
 
+def _sniff_safe_raster_mime(ext: str, head: bytes) -> Optional[str]:
+    """根据扩展名与文件魔数双重校验安全栅格图片，拒绝伪造扩展名的主动内容。"""
+    mime = _SAFE_INLINE_IMAGE_MIME.get(ext.lower())
+    if not mime or not head:
+        return None
+    if ext == ".png" and head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return mime
+    if ext in (".jpg", ".jpeg") and head.startswith(b"\xff\xd8\xff"):
+        return mime
+    if ext == ".gif" and (head.startswith(b"GIF87a") or head.startswith(b"GIF89a")):
+        return mime
+    if ext == ".webp" and len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return mime
+    if ext == ".bmp" and head.startswith(b"BM"):
+        return mime
+    return None
+
+
 def _is_sensitive_file(p: Path) -> bool:
-    """拦截远程读取私钥、.env 等高敏凭据文件。"""
+    """拦截远程读取私钥、.env、凭据与服务配置等高敏文件（校验解析后的真实文件名）。"""
     name = p.name.lower()
-    if name == ".env.example":
+    if name in (".env.example", "sidecar.example.json"):
         return False
-    if name in _SENSITIVE_NAMES or name.startswith(".env."):
+    if name in _SENSITIVE_NAMES or name.startswith(".env.") or name.startswith("id_rsa") or name.startswith("id_ed25519"):
         return True
     if p.suffix.lower() in _SENSITIVE_EXTS:
         return True
@@ -298,10 +424,17 @@ def _is_sensitive_file(p: Path) -> bool:
 
 
 def _parse_path_and_lines(raw_path: str, start_line: int = 0, end_line: int = 0) -> tuple[str, int, int]:
-    """剥离路径尾部可能携带的 `#L10-L20` 或 `file:///` 前缀并解析高亮行号。"""
-    s = urllib.parse.unquote((raw_path or "").strip())
-    if s.startswith("file:///"):
-        s = s[8:]
+    """剥离路径尾部可能携带的 `#L10-L20` 或 `file:///` 前缀并解析高亮行号（避免二次解码损伤含 % 的文件名）。"""
+    s = (raw_path or "").strip()
+    if s.startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        s_path = urllib.parse.unquote(parsed.path or "")
+        if os.name == "nt" and len(s_path) >= 3 and s_path[0] == "/" and s_path[2] == ":":
+            s_path = s_path[1:]
+        if parsed.fragment:
+            s = f"{s_path}#{parsed.fragment}"
+        else:
+            s = s_path
     lm = re.search(r"#L(\d+)(?:-L?(\d+))?$", s, re.IGNORECASE)
     if lm:
         if not start_line:
@@ -313,18 +446,23 @@ def _parse_path_and_lines(raw_path: str, start_line: int = 0, end_line: int = 0)
 
 
 def _extract_diff_files(all_lines: list[str]) -> list[dict[str, Any]]:
-    """快速扫描 Unified/SVN Patch，提取每个改动文件的起止行号与 +N/-M 增删统计。"""
+    """快速扫描 Unified/SVN Patch，支持含空格与 Git 引号路径，提取文件起止行与增删统计。"""
     files: list[dict[str, Any]] = []
     cur: Optional[dict[str, Any]] = None
     total = len(all_lines)
+    git_diff_re = re.compile(r'^diff --git (?:"a/(.+?)"|a/(.+?)) (?:"b/(.+?)"|b/(.+?))\s*$')
     for idx, ln in enumerate(all_lines, start=1):
         new_path = ""
         if ln.startswith("Index: "):
             new_path = ln[7:].strip()
         elif ln.startswith("diff --git "):
-            parts = ln.split()
-            if len(parts) >= 4:
-                new_path = parts[3].removeprefix("b/")
+            gm = git_diff_re.match(ln)
+            if gm:
+                new_path = (gm.group(3) or gm.group(4) or "").strip()
+            else:
+                parts = ln.split(" b/", 1)
+                if len(parts) == 2:
+                    new_path = parts[1].strip()
         if new_path:
             if cur is not None:
                 cur["end_line"] = idx - 1
@@ -348,32 +486,33 @@ def read_local_file(
     end_line: int = 0,
     offset: int = 0,
     limit: int = 0,
+    extra_shortcuts: str = "",
 ) -> dict[str, Any]:
-    """安全只读预览电脑本地文件（支持代码行号定位、大文件分页续载、Patch 按文件导航、Markdown 与图片）。"""
+    """安全只读预览已授权根目录内的本地文件（支持行号定位、分页续载、Patch 导航、Markdown 与安全栅格图）。"""
     clean_path, hs, he = _parse_path_and_lines(req_path, start_line, end_line)
     if not clean_path:
         raise ValueError("文件路径不能为空")
-    target = Path(clean_path).expanduser()
-    if not target.exists():
-        raise FileNotFoundError(f"文件或目录不存在：{clean_path}")
+    target = _resolve_authorized_path(clean_path, extra_shortcuts)
     if target.is_dir():
         return {"kind": "dir", "name": target.name or str(target), "path": str(target)}
-    if _is_sensitive_file(target):
-        raise PermissionError("出于安全保护，禁止远程预览 .env / 私钥等敏感凭据文件")
+    target = _resolve_authorized_path(clean_path, extra_shortcuts, must_be_file=True)
 
     size = target.stat().st_size
     ext = target.suffix.lower()
     raw_url = f"/api/fs/raw?path={urllib.parse.quote(str(target))}"
 
     if ext in _IMAGE_EXTS:
-        return {
-            "kind": "image",
-            "name": target.name,
-            "path": str(target),
-            "parent": str(target.parent),
-            "size": size,
-            "raw_url": raw_url,
-        }
+        with open(target, "rb") as fb:
+            head = fb.read(32)
+        if _sniff_safe_raster_mime(ext, head):
+            return {
+                "kind": "image",
+                "name": target.name,
+                "path": str(target),
+                "parent": str(target.parent),
+                "size": size,
+                "raw_url": raw_url,
+            }
 
     is_bin = ext in _BINARY_EXTS
     if not is_bin:
@@ -418,7 +557,8 @@ def read_local_file(
     diff_files = _extract_diff_files(all_lines) if lang == "diff" else []
 
     if offset > 0:
-        lim = min(max(limit or 1500, 100), 8000)
+        # 严格尊重请求行数（最低 1 行），避免向前续读被强补到 100 行导致客户端拼接重复
+        lim = min(max(limit or 1500, 1), 8000)
         v_start = max(1, min(offset, max(1, total_lines)))
         v_end = min(total_lines, v_start + lim - 1)
         view_text = "\n".join(all_lines[v_start - 1 : v_end])
@@ -451,6 +591,7 @@ def read_local_file(
         "highlight_start": hs,
         "highlight_end": he or hs,
         "truncated": truncated,
+        "byte_truncated": byte_truncated,
         "has_more_before": v_start > 1,
         "has_more_after": v_end < total_lines,
         "diff_files": diff_files,
@@ -458,45 +599,118 @@ def read_local_file(
     }
 
 
+MAX_CONV_UPLOAD_QUOTA = 200 * 1024 * 1024  # 单会话累计上传配额 200 MB
+
+
 def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[str, Any]:
-    """将原生字节流直接保存到该会话的 `.user_uploaded/` 目录（零 Base64 膨胀）。"""
+    """将原生字节流安全、独占且原子地写入真实会话的 `.user_uploaded/` 目录。"""
     if not UUID_RE.match(conv_id):
         raise ValueError("非法会话 ID")
     if not raw_bytes:
         raise ValueError("文件内容为空")
     if len(raw_bytes) > 20 * 1024 * 1024:
         raise ValueError("单个文件不能超过 20 MB")
+
+    brain_root = BRAIN_DIR.resolve()
+    conv_dir = BRAIN_DIR / conv_id
+    if not conv_dir.is_dir() or conv_dir.is_symlink():
+        raise ValueError("目标会话不存在，禁止创建孤立上传目录")
+    conv_resolved = conv_dir.resolve(strict=True)
+    if not conv_resolved.is_relative_to(brain_root):
+        raise PermissionError("非法会话目录路径")
+
+    up_dir = conv_resolved / ".user_uploaded"
+    if up_dir.exists() and up_dir.is_symlink():
+        raise PermissionError("上传目录存在非法符号链接")
+    up_dir.mkdir(exist_ok=True)
+    up_resolved = up_dir.resolve(strict=True)
+    if not up_resolved.is_relative_to(conv_resolved):
+        raise PermissionError("上传目录路径越界")
+
+    # 校验单会话累计上传配额
+    used_bytes = 0
+    for existing in up_resolved.iterdir():
+        try:
+            if existing.is_file() and not existing.is_symlink():
+                used_bytes += existing.stat().st_size
+        except OSError:
+            continue
+    if used_bytes + len(raw_bytes) > MAX_CONV_UPLOAD_QUOTA:
+        raise ValueError("当前会话上传附件累计超过 200 MB 配额上限")
+
     safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", Path(filename or "upload.bin").name).strip(" .") or "upload.bin"
-    up_dir = BRAIN_DIR / conv_id / ".user_uploaded"
-    up_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = safe_name[:120]
     ts_ms = int(time.time() * 1000)
-    dest = up_dir / f"web_{ts_ms}_{safe_name}"
-    dest.write_bytes(raw_bytes)
+    rand_tag = secrets.token_hex(3)
+    final_name = f"web_{ts_ms}_{rand_tag}_{safe_name}"
+    dest = up_resolved / final_name
+    tmp_path = up_resolved / f".tmp_{secrets.token_hex(8)}"
+
+    # 独占创建临时文件写入后原子替换
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+        os.replace(str(tmp_path), str(dest))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
     ext = dest.suffix.lower()
+    is_img = bool(_sniff_safe_raster_mime(ext, raw_bytes[:32]))
     return {
         "name": safe_name,
+        "stored_name": final_name,
         "path": str(dest).replace("\\", "/"),
         "size": len(raw_bytes),
-        "is_image": ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"),
+        "is_image": is_img,
     }
 
 
 def save_uploaded_file(conv_id: str, filename: str, data_b64: str) -> dict[str, Any]:
-    """兼容旧版 Base64 JSON 上传接口，复用原生字节落盘逻辑。"""
-    raw_bytes = base64.b64decode(data_b64, validate=False)
+    """兼容旧版 Base64 JSON 上传接口，启用严格 Base64 校验并复用原生字节落盘逻辑。"""
+    try:
+        raw_bytes = base64.b64decode(data_b64, validate=True)
+    except Exception:
+        raise ValueError("Base64 编码格式无效")
     return save_uploaded_bytes(conv_id, filename, raw_bytes)
 
 
+def _write_restricted_text(path: Path, text: str) -> None:
+    """以受限权限写入敏感文本文件（POSIX 下强制 0600）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(str(tmp), str(path))
+        if os.name != "nt":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def load_config() -> dict[str, str]:
-    """读取 `.env` 并允许环境变量覆盖；若未配置访问口令则自动生成一次性安全口令。"""
+    """读取 `.env` 并允许环境变量覆盖；默认仅监听 127.0.0.1，禁止弱口令与口令落入日志。"""
     cfg = {
-        "WEB_HOST": "0.0.0.0",
+        "WEB_HOST": "127.0.0.1",
         "WEB_PORT": "18788",
         "WEB_ACCESS_TOKEN": "",
         "WEB_ENABLE_TUNNEL": "false",
         "CLOUDFLARE_TUNNEL_TOKEN": "",
-        "WEB_NOTIFY_FEISHU": "false",
         "WEB_EXTRA_SHORTCUTS": "",
+        "WEB_ALLOWED_ROOTS": "",
         "WEB_LOG_LEVEL": "INFO",
     }
     if ENV_FILE.exists():
@@ -509,10 +723,20 @@ def load_config() -> dict[str, str]:
     for k in list(cfg.keys()):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
+    # 合并 WEB_ALLOWED_ROOTS 与 WEB_EXTRA_SHORTCUTS
+    combined_roots = ";".join(x for x in (cfg.get("WEB_ALLOWED_ROOTS", ""), cfg.get("WEB_EXTRA_SHORTCUTS", "")) if x.strip())
+    cfg["WEB_EXTRA_SHORTCUTS"] = combined_roots
+
     tok = cfg.get("WEB_ACCESS_TOKEN", "").strip()
-    if not tok or tok in ("change-me", "change-me-to-a-strong-token", "your-access-token"):
-        cfg["WEB_ACCESS_TOKEN"] = "agy-" + secrets.token_urlsafe(12)
+    weak_placeholders = {"", "change-me", "change-me-to-a-strong-token", "your-access-token", "password", "123456", "admin"}
+    if tok.lower() in weak_placeholders or len(tok) < 10:
+        gen_tok = "agy-" + secrets.token_urlsafe(18)
+        cfg["WEB_ACCESS_TOKEN"] = gen_tok
         cfg["_TOKEN_AUTO_GENERATED"] = "1"
+        try:
+            _write_restricted_text(DATA_DIR / "generated_token.txt", gen_tok + "\n")
+        except OSError:
+            pass
     return cfg
 
 
@@ -534,7 +758,7 @@ def setup_logger(level: str = "INFO") -> logging.Logger:
 
 def get_agentapi_cmd() -> Optional[list[str]]:
     exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
-    if exe:
+    if exe and Path(exe).is_file():
         return [exe, "agentapi"]
     w = shutil.which("agentapi")
     if w:
@@ -783,8 +1007,8 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
         for child in BRAIN_DIR.iterdir():
             if not child.is_dir() or not UUID_RE.match(child.name):
                 continue
-            tpath = child / ".system_generated" / "logs" / "transcript.jsonl"
-            if not tpath.is_file():
+            tpath = resolve_transcript(child.name)
+            if tpath is None:
                 continue
             try:
                 mtime = tpath.stat().st_mtime
@@ -894,15 +1118,16 @@ def _get_conv_run_state(
     return run_state or "RUN_STATE_IDLE"
 
 
-def compute_conv_version(conv_id: str, tpath: Optional[Path], run_state: str) -> str:
-    """生成包含日志文件 mtime/size 与实时运行态的复合版本号，避免状态变化被缓存跳过。"""
+def compute_conv_version(conv_id: str, tpath: Optional[Path], run_state: str, title: str = "") -> str:
+    """生成包含日志文件 mtime/size、实时运行态与标题摘要的复合版本号，避免状态或标题变化被跳过。"""
+    t_hash = hashlib.blake2b(title.encode("utf-8"), digest_size=4).hexdigest() if title else "0"
     if tpath is not None:
         try:
             st = tpath.stat()
-            return f"{int(st.st_mtime_ns)}:{st.st_size}:{run_state}"
+            return f"{int(st.st_mtime_ns)}:{st.st_size}:{run_state}:{t_hash}"
         except OSError:
             pass
-    return f"0:0:{run_state}"
+    return f"0:0:{run_state}:{t_hash}"
 
 
 def _short_basename(raw_path: str) -> str:
@@ -1176,25 +1401,24 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                     "live_phase": "thinking",
                     "trace": [],
                     "trace_title": "正在思考与生成回复",
-                    "started_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "created_at": "",
                     "step_index": 999999,
                 }
             )
+        final_title = title or f"会话 {conv_id[:8]}"
         return {
             "id": conv_id,
-            "title": title or f"会话 {conv_id[:8]}",
+            "title": final_title,
             "run_state": run_state,
             "current_model": "",
             "current_model_label": resolve_model_label(""),
-            "version": compute_conv_version(conv_id, None, run_state),
+            "version": compute_conv_version(conv_id, None, run_state, final_title),
             "messages": msgs_empty,
             "active_steps": [],
             "live_focus": "",
             "total_messages": len(msgs_empty),
         }
-
-    version = compute_conv_version(conv_id, tpath, run_state)
 
     messages: list[dict[str, Any]] = []
     cur_trace: list[dict[str, Any]] = []
@@ -1437,9 +1661,13 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
             }
         )
 
+    final_title = title or f"会话 {conv_id[:8]}"
+    # 读取文件完成后再计算版本号，降低读取与写入并发导致的版本错配
+    version = compute_conv_version(conv_id, tpath, run_state, final_title)
+
     return {
         "id": conv_id,
-        "title": title or f"会话 {conv_id[:8]}",
+        "title": final_title,
         "run_state": run_state,
         "current_model": last_model,
         "current_model_label": resolve_model_label(last_model),
@@ -1556,84 +1784,261 @@ def create_new_conv(prompt: str, model: str, title: str, logger: logging.Logger,
     return ""
 
 
-def make_session_cookie_value(token: str) -> str:
-    return hmac.new(token.encode("utf-8"), b"antigravity-web-session-v1", hashlib.sha256).hexdigest()
+def _const_eq(a: str, b: str) -> bool:
+    """字节级常量时间字符串比较，避免非 ASCII 字符触发 hmac.compare_digest 异常。"""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def make_handler(cfg: dict[str, str], logger: logging.Logger):
+class SessionStore:
+    """服务端可撤销随机会话存储（30 天过期、独立 CSRF token、退出即服务端吊销）。"""
+
+    SESSION_TTL = 30 * 86400
+    MAX_SESSIONS = 32
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if not self._path.is_file():
+                return
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                now = time.time()
+                self._sessions = {
+                    k: v
+                    for k, v in data.items()
+                    if isinstance(v, dict) and float(v.get("expires_at", 0)) > now and v.get("csrf")
+                }
+        except Exception:
+            self._sessions = {}
+
+    def _save_locked(self) -> None:
+        try:
+            _write_restricted_text(self._path, json.dumps(self._sessions, ensure_ascii=False))
+        except OSError:
+            pass
+
+    def create(self) -> tuple[str, str]:
+        now = time.time()
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        with self._lock:
+            self._sessions = {k: v for k, v in self._sessions.items() if float(v.get("expires_at", 0)) > now}
+            if len(self._sessions) >= self.MAX_SESSIONS:
+                oldest = sorted(self._sessions.items(), key=lambda kv: float(kv[1].get("created_at", 0)))
+                for k, _ in oldest[: len(self._sessions) - self.MAX_SESSIONS + 1]:
+                    self._sessions.pop(k, None)
+            self._sessions[sid] = {
+                "csrf": csrf,
+                "created_at": now,
+                "expires_at": now + self.SESSION_TTL,
+            }
+            self._save_locked()
+        return sid, csrf
+
+    def get(self, sid: str) -> Optional[dict[str, Any]]:
+        if not sid or len(sid) < 20:
+            return None
+        now = time.time()
+        with self._lock:
+            rec = self._sessions.get(sid)
+            if not rec:
+                return None
+            if float(rec.get("expires_at", 0)) <= now:
+                self._sessions.pop(sid, None)
+                self._save_locked()
+                return None
+            return dict(rec)
+
+    def revoke(self, sid: str) -> None:
+        if not sid:
+            return
+        with self._lock:
+            if sid in self._sessions:
+                self._sessions.pop(sid, None)
+                self._save_locked()
+
+
+_STATIC_ALLOWED_FILES = {
+    "index.html",
+    "style.css",
+    "app.js",
+    "manifest.json",
+    "icon.png",
+    "apple-touch-icon.png",
+    "icon.svg",
+}
+
+
+def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionStore):
     access_token = cfg["WEB_ACCESS_TOKEN"]
-    expected_cookie = make_session_cookie_value(access_token)
+    extra_shortcuts = cfg.get("WEB_EXTRA_SHORTCUTS", "")
+    enable_tunnel = cfg.get("WEB_ENABLE_TUNNEL", "false").lower() in ("1", "true", "yes")
+    has_named_tunnel = bool(cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip())
+    # Cloudflare Quick Tunnel 不支持 SSE，服务端显式声明能力避免客户端无效重连
+    sse_supported = (not enable_tunnel) or has_named_tunnel
+
     fail_lock = threading.Lock()
     login_failures: dict[str, list[float]] = {}
+    max_tracked_ips = 2000
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(30.0)
+            except OSError:
+                pass
+
+        def _is_https_request(self) -> bool:
+            xfp = self.headers.get("X-Forwarded-Proto", "").strip().lower()
+            if xfp == "https":
+                return True
+            cfv = self.headers.get("CF-Visitor", "").strip().lower()
+            if '"https"' in cfv:
+                return True
+            return False
+
         def _client_ip(self) -> str:
-            for hdr in ("CF-Connecting-IP", "X-Forwarded-For"):
-                v = self.headers.get(hdr, "").strip()
-                if v:
-                    return v.split(",")[0].strip()
-            return self.client_address[0] if self.client_address else "unknown"
+            peer = self.client_address[0] if self.client_address else "unknown"
+            # 仅当来自本机回环反代（如 cloudflared / nginx）时信任代理转发头
+            if peer in ("127.0.0.1", "::1"):
+                for hdr in ("CF-Connecting-IP", "X-Forwarded-For"):
+                    v = self.headers.get(hdr, "").strip()
+                    if v:
+                        return v.split(",")[0].strip()[:64]
+            return peer
 
-        def _check_rate_limited(self, ip: str) -> bool:
+        def _check_or_record_fail(self, ip: str, record: bool = False) -> bool:
+            """原子检查（并可选记录）认证失败限流，带全局容量上限防内存耗尽。"""
             now = time.time()
             with fail_lock:
+                if len(login_failures) > max_tracked_ips:
+                    expired = [k for k, v in login_failures.items() if not v or (now - v[-1]) >= 300]
+                    for k in expired:
+                        login_failures.pop(k, None)
+                    if len(login_failures) > max_tracked_ips:
+                        login_failures.clear()
                 recent = [t for t in login_failures.get(ip, []) if now - t < 300]
-                login_failures[ip] = recent
+                if record:
+                    recent.append(now)
+                if recent:
+                    login_failures[ip] = recent
+                else:
+                    login_failures.pop(ip, None)
                 return len(recent) >= 5
-
-        def _record_login_fail(self, ip: str) -> None:
-            now = time.time()
-            with fail_lock:
-                recent = [t for t in login_failures.get(ip, []) if now - t < 300]
-                recent.append(now)
-                login_failures[ip] = recent
 
         def _clear_login_fail(self, ip: str) -> None:
             with fail_lock:
                 login_failures.pop(ip, None)
 
         def log_message(self, format: str, *args: Any) -> None:
-            logger.debug("HTTP %s - " + format, self.address_string(), *args)
+            # 脱敏访问日志：仅记录路径（剥离 query 参数）与状态码，严禁把任何参数写入日志
+            raw_path = getattr(self, "path", "")
+            clean_path = urllib.parse.urlparse(raw_path).path if raw_path else "-"
+            status = args[1] if len(args) >= 2 else "-"
+            logger.debug("HTTP %s %s %s -> %s", self._client_ip(), getattr(self, "command", "-"), clean_path, status)
 
-        def _is_authenticated(self, parsed_qs: dict[str, list[str]]) -> tuple[bool, bool]:
-            """返回 `(已认证, 是否刚通过 URL token 认证需下发 Cookie)`。"""
-            # 1. Cookie
+        def _cookie_header(self, sid: str, max_age: int) -> str:
+            sec = "; Secure" if self._is_https_request() else ""
+            return f"agy_session={sid}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{sec}"
+
+        def _authenticate(self) -> tuple[bool, str, str, str]:
+            """
+            校验认证状态，返回 `(authed, method, sid, csrf_token)`：
+            - 仅支持服务端随机会话 Cookie 与 Authorization Bearer；
+            - 彻底移除 URL query token，避免主口令进入 URL、历史和代理日志；
+            - 对错误 Bearer 同样触发原子限流。
+            """
             raw_cookie = self.headers.get("Cookie", "")
             if raw_cookie:
                 ck = http.cookies.SimpleCookie()
                 try:
                     ck.load(raw_cookie)
-                    if "agy_session" in ck and hmac.compare_digest(ck["agy_session"].value, expected_cookie):
-                        return (True, False)
+                    if "agy_session" in ck:
+                        sid = ck["agy_session"].value
+                        rec = sessions.get(sid)
+                        if rec:
+                            return (True, "cookie", sid, str(rec.get("csrf") or ""))
                 except Exception:
                     pass
-            # 2. Header Bearer
-            auth = self.headers.get("Authorization", "")
-            if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), access_token):
-                return (True, False)
-            # 3. URL token（方便扫码一次登录）
-            q_tok = (parsed_qs.get("token") or [""])[0].strip()
-            if q_tok and hmac.compare_digest(q_tok, access_token):
-                return (True, True)
-            return (False, False)
 
-        def _send_json(self, code: int, obj: Any, extra_headers: Optional[dict[str, str]] = None) -> None:
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer "):
+                ip = self._client_ip()
+                if self._check_or_record_fail(ip, record=False):
+                    return (False, "rate_limited", "", "")
+                if _const_eq(auth[7:].strip(), access_token):
+                    self._clear_login_fail(ip)
+                    return (True, "bearer", "", "")
+                self._check_or_record_fail(ip, record=True)
+            return (False, "", "", "")
+
+        def _verify_csrf_and_origin(self, auth_method: str, expected_csrf: str) -> Optional[str]:
+            """对 Cookie 认证的写请求强制校验 Origin 与会话绑定 CSRF token。"""
+            if auth_method != "cookie":
+                return None
+            origin = self.headers.get("Origin", "").strip()
+            host = self.headers.get("Host", "").strip().lower()
+            if origin and host:
+                try:
+                    o_parsed = urllib.parse.urlparse(origin)
+                    o_host = (o_parsed.netloc or "").lower()
+                    if o_host != host:
+                        return "跨源写请求被拒绝（Origin 不匹配）"
+                except Exception:
+                    return "非法 Origin 头"
+            req_csrf = self.headers.get("X-CSRF-Token", "").strip()
+            if not expected_csrf or not req_csrf or not _const_eq(req_csrf, expected_csrf):
+                return "CSRF 校验失败，请刷新页面后重试"
+            return None
+
+        def _add_common_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+
+        def _send_json(
+            self,
+            code: int,
+            obj: Any,
+            extra_headers: Optional[dict[str, str]] = None,
+            close_conn: bool = False,
+        ) -> None:
+            if close_conn:
+                self.close_connection = True
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
+            self._add_common_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if close_conn:
+                self.send_header("Connection", "close")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_static(self, rel_name: str, set_cookie: bool = False) -> None:
-            target = (STATIC_DIR / rel_name.lstrip("/")).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+        def _send_static(self, rel_name: str) -> None:
+            clean = rel_name.lstrip("/")
+            if clean not in _STATIC_ALLOWED_FILES:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            static_root = STATIC_DIR.resolve()
+            try:
+                target = (static_root / clean).resolve(strict=True)
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            if not target.is_relative_to(static_root) or not target.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
             data = target.read_bytes()
@@ -1649,23 +2054,101 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
             elif target.suffix == ".svg":
                 ctype = "image/svg+xml"
             self.send_response(HTTPStatus.OK)
+            self._add_common_security_headers()
             self.send_header("Content-Type", ctype or "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
-            if set_cookie:
-                self.send_header(
-                    "Set-Cookie",
-                    f"agy_session={expected_cookie}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
-                )
             self.end_headers()
             self.wfile.write(data)
 
+        def _send_file_safe(self, target: Path, force_download: bool = False, max_size: int = 25 * 1024 * 1024) -> None:
+            """
+            安全流式发送文件，彻底阻断同源 HTML/SVG 主动内容 XSS：
+            - 仅通过魔数校验的安全栅格图片在非下载模式下可同源内嵌；
+            - 其余任何类型一律强制 application/octet-stream + attachment + nosniff + sandbox CSP。
+            """
+            try:
+                st = target.stat()
+            except OSError:
+                self._send_json(404, {"error": "文件不存在"})
+                return
+            if not stat.S_ISREG(st.st_mode):
+                self._send_json(404, {"error": "文件不存在"})
+                return
+            sz = st.st_size
+            if sz > max_size:
+                self._send_json(413, {"error": f"文件超过 {max_size // (1024 * 1024)} MB 限制"})
+                return
+            try:
+                with open(target, "rb") as fb:
+                    head = fb.read(32)
+                    fb.seek(0)
+                    safe_img_mime = None if force_download else _sniff_safe_raster_mime(target.suffix.lower(), head)
+                    self.send_response(200)
+                    self._add_common_security_headers()
+                    self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(sz))
+                    if safe_img_mime:
+                        self.send_header("Content-Type", safe_img_mime)
+                    else:
+                        safe_fn = urllib.parse.quote(target.name)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{safe_fn}")
+                    self.end_headers()
+                    rem = sz
+                    while rem > 0:
+                        chunk = fb.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        rem -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except OSError:
+                self.close_connection = True
+
+        def _read_exact_body(self, max_bytes: int) -> bytes:
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                raise ValueError("非法 Content-Length")
+            if length < 0:
+                raise ValueError("非法 Content-Length")
+            if length > max_bytes:
+                raise OverflowError("请求体超过大小限制")
+            if length == 0:
+                return b""
+            buf = bytearray()
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    raise EOFError("客户端提前断开，请求体不完整")
+                buf.extend(chunk)
+                remaining -= len(chunk)
+            return bytes(buf)
+
         def _read_json_body(self, max_bytes: int = 28 * 1024 * 1024) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            if length <= 0 or length > max_bytes:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype and ctype != "application/json":
+                raise TypeError("仅接受 application/json 请求体")
+            raw_bytes = self._read_exact_body(max_bytes)
+            if not raw_bytes.strip():
                 return {}
-            raw = self.rfile.read(length).decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {}
+            obj = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            if not isinstance(obj, dict):
+                raise ValueError("JSON 请求体必须为对象")
+            return obj
+
+        def _parse_int_qs(self, qs: dict[str, list[str]], key: str, default: int = 0) -> int:
+            raw = (qs.get(key) or [""])[0].strip()
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                return default
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -1674,18 +2157,6 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
 
             # 静态外壳文件允许直接加载（API 数据严格校验认证）
             if path == "/" or path == "/index.html":
-                authed, from_url = self._is_authenticated(qs)
-                if from_url:
-                    # 扫码带 token 访问时，写 Cookie 并重定向去掉地址栏 token
-                    self.send_response(HTTPStatus.FOUND)
-                    self.send_header(
-                        "Set-Cookie",
-                        f"agy_session={expected_cookie}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax",
-                    )
-                    self.send_header("Location", "/")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
                 self._send_static("index.html")
                 return
 
@@ -1703,29 +2174,37 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 return
 
             if path == "/api/health":
-                self._send_json(200, {"ok": True, "hostname": socket.gethostname()})
+                # 匿名健康探针仅返回存活信号，不暴露主机名等环境信息
+                self._send_json(200, {"ok": True})
                 return
 
-            authed, _ = self._is_authenticated(qs)
+            authed, auth_method, _sid, csrf_token = self._authenticate()
             if path == "/api/auth/status":
+                if not authed:
+                    self._send_json(200, {"authenticated": False})
+                    return
                 self._send_json(
                     200,
                     {
-                        "authenticated": authed,
+                        "authenticated": True,
+                        "csrf_token": csrf_token,
                         "hostname": socket.gethostname(),
                         "agentapi_ready": bool(get_agentapi_cmd()),
-                        "ls_ready": bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS")),
+                        "ls_ready": bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")),
+                        "sse_supported": sse_supported,
                     },
                 )
                 return
 
             if not authed:
-                self._send_json(401, {"error": "未登录或口令无效"})
+                code = 429 if auth_method == "rate_limited" else 401
+                msg = "口令错误次数过多，请 5 分钟后再试" if code == 429 else "未登录或口令无效"
+                self._send_json(code, {"error": msg})
                 return
 
             if path == "/api/conversations":
                 q = (qs.get("q") or [""])[0]
-                limit = int((qs.get("limit") or ["100"])[0])
+                limit = self._parse_int_qs(qs, "limit", 100)
                 inc_arch = (qs.get("include_archived") or ["0"])[0] in ("1", "true", "yes")
                 items = list_conversations(limit=max(1, min(limit, 200)), search=q, include_archived=inc_arch)
                 self._send_json(
@@ -1745,17 +2224,32 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 if not UUID_RE.match(cid):
                     self._send_json(400, {"error": "非法会话 ID"})
                     return
+                if not sse_supported:
+                    self._send_json(501, {"error": "当前隧道模式不支持 SSE，请使用自适应轮询"})
+                    return
+
+                # 仅在锁内做名额判定，绝不在持锁期间写网络响应
+                acquired = False
                 with _SSE_LOCK:
-                    if _SSE_ACTIVE_COUNT >= MAX_SSE_CONNECTIONS:
-                        self._send_json(429, {"error": "实时通道连接已满，请降级短轮询"})
-                        return
-                    _SSE_ACTIVE_COUNT += 1
+                    if _SSE_ACTIVE_COUNT < MAX_SSE_CONNECTIONS:
+                        _SSE_ACTIVE_COUNT += 1
+                        acquired = True
+                if not acquired:
+                    self._send_json(429, {"error": "实时通道连接已满，请降级短轮询"}, close_conn=True)
+                    return
+
+                self.close_connection = True
                 try:
+                    try:
+                        self.connection.settimeout(12.0)
+                    except OSError:
+                        pass
                     last_ver = (qs.get("version") or [""])[0]
                     self.send_response(HTTPStatus.OK)
+                    self._add_common_security_headers()
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache, no-transform")
-                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Connection", "close")
                     self.send_header("X-Accel-Buffering", "no")
                     self.end_headers()
                     self.wfile.write(b": connected\n\n")
@@ -1765,8 +2259,9 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                     last_ping = started
                     last_state_check = 0.0
                     cached_run_state = ""
+                    cached_title = ""
 
-                    # 最长保活 4 分钟后优雅断开，由浏览器 EventSource 自动带最新 version 无缝重连
+                    # 最长保活 4 分钟后主动结束连接定界，由前端带最新 version 自动重连
                     while (time.monotonic() - started) < 240.0:
                         now_mono = time.monotonic()
                         tpath = resolve_transcript(cid)
@@ -1774,11 +2269,12 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                             cached_run_state = _get_conv_run_state(cid, tpath, ttl=0.8)
                             last_state_check = now_mono
 
-                        cur_ver = compute_conv_version(cid, tpath, cached_run_state)
+                        cur_ver = compute_conv_version(cid, tpath, cached_run_state, cached_title)
                         if cur_ver != last_ver:
                             data = parse_conversation_messages(cid)
                             last_ver = str(data.get("version") or cur_ver)
                             cached_run_state = str(data.get("run_state") or cached_run_state)
+                            cached_title = str(data.get("title") or cached_title)
                             last_state_check = now_mono
                             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
                             self.wfile.write(b"event: update\ndata: " + body + b"\n\n")
@@ -1789,9 +2285,8 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                             self.wfile.flush()
                             last_ping = now_mono
 
-                        # 文件落盘毫秒级监听：运行中 220ms，空闲时 450ms，纯 os.stat 几乎零 CPU
                         time.sleep(0.22 if cached_run_state == "RUN_STATE_RUNNING" else 0.45)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
                     pass
                 finally:
                     with _SSE_LOCK:
@@ -1808,7 +2303,11 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 tpath = resolve_transcript(cid)
                 if since_ver:
                     run_state = _get_conv_run_state(cid, tpath, ttl=0.8)
-                    cur_ver = compute_conv_version(cid, tpath, run_state)
+                    ls_item = call_ls_service("GetConversation", {"conversationId": cid}, timeout=2) or {}
+                    ann = ls_item.get("annotations") or {}
+                    st_ls = ls_item.get("state") or {}
+                    cur_title = (ann.get("title") or "").strip() or (st_ls.get("summary") or "").strip()
+                    cur_ver = compute_conv_version(cid, tpath, run_state, cur_title)
                     if cur_ver == since_ver:
                         self._send_json(200, {"unchanged": True, "version": cur_ver})
                         return
@@ -1824,13 +2323,16 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                     return
                 cdir = BRAIN_DIR / cid
                 artifacts: list[dict[str, Any]] = []
-                if cdir.is_dir():
+                if cdir.is_dir() and not cdir.is_symlink():
                     for p in sorted(cdir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True):
-                        if p.name.startswith("."):
+                        if p.name.startswith(".") or p.is_symlink():
                             continue
                         try:
-                            txt = p.read_text(encoding="utf-8", errors="replace")
-                            artifacts.append({"name": p.name, "size": len(txt), "content": txt[:40000]})
+                            with open(p, "rb") as fb:
+                                raw_b = fb.read(160 * 1024 + 1)
+                            truncated = len(raw_b) > 160 * 1024
+                            txt = raw_b[: 160 * 1024].decode("utf-8", errors="replace")
+                            artifacts.append({"name": p.name, "size": p.stat().st_size, "truncated": truncated, "content": txt[:40000]})
                         except OSError:
                             continue
                 self._send_json(200, {"artifacts": artifacts})
@@ -1840,25 +2342,29 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
             if m_up_get:
                 cid = m_up_get.group(1)
                 fname = urllib.parse.unquote(m_up_get.group(2))
-                if not UUID_RE.match(cid) or not fname or "/" in fname or "\\" in fname or ".." in fname:
+                if not UUID_RE.match(cid) or not fname or "/" in fname or "\\" in fname or ".." in fname or "\x00" in fname:
                     self._send_json(400, {"error": "非法文件路径"})
                     return
-                up_dir = (BRAIN_DIR / cid / ".user_uploaded").resolve()
-                target = (up_dir / fname).resolve()
-                if target.parent != up_dir or not target.is_file():
+                brain_root = BRAIN_DIR.resolve()
+                conv_dir = BRAIN_DIR / cid
+                if not conv_dir.is_dir() or conv_dir.is_symlink():
+                    self._send_json(404, {"error": "附件不存在"})
+                    return
+                up_dir = conv_dir / ".user_uploaded"
+                if not up_dir.is_dir() or up_dir.is_symlink():
                     self._send_json(404, {"error": "附件不存在"})
                     return
                 try:
-                    raw_data = target.read_bytes()
-                    ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-                    self.send_response(200)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(raw_data)))
-                    self.send_header("Cache-Control", "private, max-age=86400")
-                    self.end_headers()
-                    self.wfile.write(raw_data)
-                except OSError as exc:
-                    self._send_json(500, {"error": str(exc)})
+                    up_resolved = up_dir.resolve(strict=True)
+                    target = (up_resolved / fname).resolve(strict=True)
+                except OSError:
+                    self._send_json(404, {"error": "附件不存在"})
+                    return
+                if not up_resolved.is_relative_to(brain_root) or target.parent != up_resolved or not target.is_file():
+                    self._send_json(404, {"error": "附件不存在"})
+                    return
+                dl = (qs.get("download") or ["0"])[0] in ("1", "true")
+                self._send_file_safe(target, force_download=dl, max_size=25 * 1024 * 1024)
                 return
 
             if path == "/api/models":
@@ -1868,19 +2374,24 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
             if path == "/api/fs/list":
                 req_p = (qs.get("path") or [""])[0]
                 try:
-                    self._send_json(200, list_local_filesystem(req_p, extra_shortcuts=cfg.get("WEB_EXTRA_SHORTCUTS", "")))
+                    self._send_json(200, list_local_filesystem(req_p, extra_shortcuts=extra_shortcuts))
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/fs/read":
                 req_p = (qs.get("path") or [""])[0]
-                s_ln = int((qs.get("start") or ["0"])[0] or 0)
-                e_ln = int((qs.get("end") or ["0"])[0] or 0)
-                offset = int((qs.get("offset") or ["0"])[0] or 0)
-                limit = int((qs.get("limit") or ["0"])[0] or 0)
+                s_ln = self._parse_int_qs(qs, "start", 0)
+                e_ln = self._parse_int_qs(qs, "end", 0)
+                offset = self._parse_int_qs(qs, "offset", 0)
+                limit = self._parse_int_qs(qs, "limit", 0)
                 try:
-                    self._send_json(200, read_local_file(req_p, s_ln, e_ln, offset=offset, limit=limit))
+                    self._send_json(
+                        200,
+                        read_local_file(req_p, s_ln, e_ln, offset=offset, limit=limit, extra_shortcuts=extra_shortcuts),
+                    )
                 except FileNotFoundError as exc:
                     self._send_json(404, {"error": str(exc)})
                 except PermissionError as exc:
@@ -1893,31 +2404,18 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 req_p = (qs.get("path") or [""])[0]
                 dl = (qs.get("download") or ["0"])[0] in ("1", "true")
                 clean_p, _, _ = _parse_path_and_lines(req_p)
-                target = Path(clean_p).expanduser() if clean_p else None
-                if not target or not target.is_file():
+                try:
+                    target = _resolve_authorized_path(clean_p, extra_shortcuts, must_be_file=True)
+                except FileNotFoundError:
                     self._send_json(404, {"error": "文件不存在"})
                     return
-                if _is_sensitive_file(target):
-                    self._send_json(403, {"error": "禁止读取敏感凭据文件"})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
                     return
-                sz = target.stat().st_size
-                if sz > 25 * 1024 * 1024:
-                    self._send_json(413, {"error": "文件超过 25 MB 限制"})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
                     return
-                try:
-                    raw_data = target.read_bytes()
-                    ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-                    self.send_response(200)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(raw_data)))
-                    self.send_header("Cache-Control", "private, max-age=300")
-                    if dl:
-                        safe_fn = urllib.parse.quote(target.name)
-                        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{safe_fn}")
-                    self.end_headers()
-                    self.wfile.write(raw_data)
-                except OSError as exc:
-                    self._send_json(500, {"error": str(exc)})
+                self._send_file_safe(target, force_download=dl, max_size=25 * 1024 * 1024)
                 return
 
             self._send_json(404, {"error": "接口不存在"})
@@ -1929,44 +2427,59 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
 
             if path == "/api/auth/login":
                 ip = self._client_ip()
-                if self._check_rate_limited(ip):
-                    self._send_json(429, {"error": "口令错误次数过多，请 5 分钟后再试"})
+                if self._check_or_record_fail(ip, record=False):
+                    self._send_json(429, {"error": "口令错误次数过多，请 5 分钟后再试"}, close_conn=True)
                     return
                 try:
-                    body = self._read_json_body()
+                    body = self._read_json_body(max_bytes=16 * 1024)
+                except TypeError as exc:
+                    self._send_json(415, {"error": str(exc)}, close_conn=True)
+                    return
+                except OverflowError:
+                    self._send_json(413, {"error": "请求体过大"}, close_conn=True)
+                    return
                 except Exception:
-                    self._send_json(400, {"error": "JSON 格式错误"})
+                    self._send_json(400, {"error": "JSON 格式错误"}, close_conn=True)
                     return
                 tok = str(body.get("token") or "").strip()
-                if not hmac.compare_digest(tok, access_token):
-                    self._record_login_fail(ip)
-                    logger.warning("公网/局域网登录口令校验失败 ip=%s", ip)
+                if not _const_eq(tok, access_token):
+                    self._check_or_record_fail(ip, record=True)
+                    logger.warning("登录口令校验失败 ip=%s", ip)
                     self._send_json(401, {"error": "访问口令不正确"})
                     return
                 self._clear_login_fail(ip)
+                sid, csrf = sessions.create()
                 self._send_json(
                     200,
-                    {"ok": True},
-                    extra_headers={
-                        "Set-Cookie": f"agy_session={expected_cookie}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax"
-                    },
+                    {"ok": True, "csrf_token": csrf},
+                    extra_headers={"Set-Cookie": self._cookie_header(sid, SessionStore.SESSION_TTL)},
                 )
+                return
+
+            authed, auth_method, sid, csrf_token = self._authenticate()
+            if not authed:
+                code = 429 if auth_method == "rate_limited" else 401
+                msg = "口令错误次数过多，请 5 分钟后再试" if code == 429 else "未登录或口令已失效"
+                self._send_json(code, {"error": msg}, close_conn=True)
+                return
+
+            # Cookie 写请求强制校验 Origin 与会话 CSRF token（覆盖退出登录与全部写接口）
+            csrf_err = self._verify_csrf_and_origin(auth_method, csrf_token)
+            if csrf_err:
+                self._send_json(403, {"error": csrf_err}, close_conn=True)
                 return
 
             if path == "/api/auth/logout":
+                if sid:
+                    sessions.revoke(sid)
                 self._send_json(
                     200,
                     {"ok": True},
-                    extra_headers={"Set-Cookie": "agy_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"},
+                    extra_headers={"Set-Cookie": self._cookie_header("", 0)},
                 )
                 return
 
-            authed, _ = self._is_authenticated(qs)
-            if not authed:
-                self._send_json(401, {"error": "未登录或口令已失效"})
-                return
-
-            # 原生二进制极速直传（避免 Base64 33% 膨胀与大 JSON 序列化，显著提速移动端传图）
+            # 原生二进制极速直传（避免 Base64 33% 膨胀，严格读满精确字节数）
             m_up_raw = re.fullmatch(r"/api/conversations/([^/]+)/upload-raw", path)
             if m_up_raw:
                 cid = m_up_raw.group(1)
@@ -1974,27 +2487,38 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                     (qs.get("filename") or [self.headers.get("X-Filename") or "upload.bin"])[0]
                 )
                 try:
-                    clen = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    clen = 0
-                if clen <= 0:
+                    raw_bytes = self._read_exact_body(20 * 1024 * 1024)
+                except OverflowError:
+                    self._send_json(413, {"error": "单个文件不能超过 20 MB"}, close_conn=True)
+                    return
+                except EOFError:
+                    self._send_json(400, {"error": "上传中断，文件不完整"}, close_conn=True)
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)}, close_conn=True)
+                    return
+                if not raw_bytes:
                     self._send_json(400, {"error": "文件内容为空"})
                     return
-                if clen > 20 * 1024 * 1024:
-                    self._send_json(413, {"error": "单个文件不能超过 20 MB"})
-                    return
                 try:
-                    raw_bytes = self.rfile.read(clen)
                     saved = save_uploaded_bytes(cid, fname, raw_bytes)
                     self._send_json(200, {"ok": True, "file": saved})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             try:
                 body = self._read_json_body()
+            except TypeError as exc:
+                self._send_json(415, {"error": str(exc)}, close_conn=True)
+                return
+            except OverflowError:
+                self._send_json(413, {"error": "请求体超过上限"}, close_conn=True)
+                return
             except Exception:
-                self._send_json(400, {"error": "请求体 JSON 错误"})
+                self._send_json(400, {"error": "请求体 JSON 错误"}, close_conn=True)
                 return
 
             if path == "/api/conversations":
@@ -2009,7 +2533,8 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                     cid = create_new_conv(prompt, model, title, logger, project_id=project_id)
                     self._send_json(200, {"ok": True, "conversation_id": cid})
                 except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
+                    logger.warning("创建会话失败: %s", exc)
+                    self._send_json(500, {"error": "创建桌面端会话失败，请稍后重试"})
                 return
 
             m_upd = re.fullmatch(r"/api/conversations/([^/]+)/update", path)
@@ -2030,7 +2555,7 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 res = call_ls_service(
                     "UpdateConversation",
                     {"conversationId": cid, "annotations": ann_patch},
-                    timeout=8.0,
+                    timeout=8,
                 )
                 if res is None:
                     self._send_json(502, {"error": "桌面端 ConversationService 不可用"})
@@ -2048,8 +2573,11 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 try:
                     send_message_to_conv(cid, prompt, logger)
                     self._send_json(200, {"ok": True})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
                 except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
+                    logger.warning("发送消息失败 conv=%s: %s", cid[:8], exc)
+                    self._send_json(500, {"error": "发送消息到桌面端失败，请稍后重试"})
                 return
 
             m_up = re.fullmatch(r"/api/conversations/([^/]+)/upload", path)
@@ -2063,25 +2591,10 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 try:
                     saved = save_uploaded_file(cid, fname, data_b64)
                     self._send_json(200, {"ok": True, "file": saved})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
-                return
-
-            m_upd = re.fullmatch(r"/api/conversations/([^/]+)/update", path)
-            if m_upd:
-                cid = m_upd.group(1)
-                if not UUID_RE.match(cid):
-                    self._send_json(400, {"error": "非法会话 ID"})
-                    return
-                ann: dict[str, Any] = {}
-                for k in ("title", "pinned", "archived", "starred"):
-                    if k in body:
-                        ann[k] = body[k]
-                res = call_ls_service("UpdateConversation", {"conversationId": cid, "annotations": ann})
-                if res is None:
-                    self._send_json(400, {"error": "当前进程未获得 Language Server 管理权限，暂不支持修改元数据"})
-                    return
-                self._send_json(200, {"ok": True, "conversation": res})
                 return
 
             self._send_json(404, {"error": "接口不存在"})
@@ -2099,123 +2612,116 @@ def _find_cloudflared() -> Optional[str]:
     return shutil.which("cloudflared")
 
 
-def _notify_feishu_tunnel_url(public_url: str, access_token: str, logger: logging.Logger) -> None:
-    """可选：若启用 WEB_NOTIFY_FEISHU=true 且本机配置了 Feishu Bridge，则推送临时隧道链接。"""
-    try:
-        fb_env = GEMINI_HOME / "config" / "sidecars" / "feishu-bridge" / ".env"
-        fb_state = GEMINI_HOME / "antigravity" / "sidecar_data" / "feishu-bridge" / "data" / "state.json"
-        if not fb_env.is_file() or not fb_state.is_file():
+class CloudflaredManager:
+    """显式托管 cloudflared 子进程生命周期：支持环境变量传 token、退出优雅回收、杜绝孤儿进程。"""
+
+    def __init__(self, cfg: dict[str, str], port: int, logger: logging.Logger) -> None:
+        self._cfg = cfg
+        self._port = port
+        self._logger = logger
+        self._stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self._url_file = DATA_DIR / "tunnel_url.txt"
+
+    def _terminate_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
             return
-        env_map: dict[str, str] = {}
-        for line in fb_env.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if s and not s.startswith("#") and "=" in s:
-                k, v = s.split("=", 1)
-                env_map[k.strip()] = v.strip().strip('"').strip("'")
-        app_id = env_map.get("FEISHU_APP_ID", "")
-        app_secret = env_map.get("FEISHU_APP_SECRET", "")
-        st = json.loads(fb_state.read_text(encoding="utf-8"))
-        chat_ids = list((st.get("chat_to_conv") or {}).keys())
-        if not app_id or not app_secret or not chat_ids:
-            return
-        chat_id = chat_ids[0]
-        tok_req = urllib.request.Request(
-            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-            data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json; charset=utf-8"},
-        )
-        with urllib.request.urlopen(tok_req, timeout=8) as r:
-            tok = json.loads(r.read().decode("utf-8")).get("tenant_access_token", "")
-        if not tok:
-            return
-        quick_link = f"{public_url}/?token={urllib.parse.quote(access_token)}"
-        card = {
-            "config": {"wide_screen_mode": True},
-            "header": {"title": {"tag": "plain_text", "content": "Antigravity Web 临时公网地址已就绪"}, "template": "green"},
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": (
-                        f"本地 **Antigravity 极速控制台** 已通过 Cloudflare Tunnel 上线：\n\n"
-                        f"👉 [点击免密直达控制台]({quick_link})\n\n"
-                        f"- 公网地址：`{public_url}`"
-                    ),
-                }
-            ],
-        }
-        msg_req = urllib.request.Request(
-            "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
-            data=json.dumps(
-                {"receive_id": chat_id, "msg_type": "interactive", "content": json.dumps(card, ensure_ascii=False)},
-                ensure_ascii=False,
-            ).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {tok}"},
-        )
-        with urllib.request.urlopen(msg_req, timeout=8):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        except OSError:
             pass
-        logger.info("已将最新 Cloudflare Tunnel 链接推送到飞书 %s", chat_id)
-    except Exception as exc:
-        logger.debug("推送隧道链接到飞书跳过: %s", exc)
 
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+        self._terminate_proc(proc)
+        try:
+            if self._url_file.exists():
+                self._url_file.unlink()
+        except OSError:
+            pass
 
-def start_cloudflared_thread(cfg: dict[str, str], port: int, logger: logging.Logger) -> Optional[threading.Thread]:
-    """可选：在后台线程中托管 cloudflared 隧道（自动断线重连并记录当前公网 URL）。"""
-    if cfg.get("WEB_ENABLE_TUNNEL", "false").lower() not in ("1", "true", "yes"):
-        return None
-    cf_bin = _find_cloudflared()
-    if not cf_bin:
-        logger.warning("未找到 cloudflared 可执行文件，跳过公网隧道启动")
-        return None
+    def start(self) -> None:
+        if self._cfg.get("WEB_ENABLE_TUNNEL", "false").lower() not in ("1", "true", "yes"):
+            return
+        cf_bin = _find_cloudflared()
+        if not cf_bin:
+            self._logger.warning("未找到 cloudflared 可执行文件，跳过公网隧道启动")
+            return
 
-    named_token = cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
-    notify_feishu = cfg.get("WEB_NOTIFY_FEISHU", "false").lower() in ("1", "true", "yes")
-    url_file = DATA_DIR / "tunnel_url.txt"
+        named_token = self._cfg.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
 
-    def _runner() -> None:
-        while True:
-            cmd = (
-                [cf_bin, "tunnel", "--no-autoupdate", "run", "--token", named_token]
-                if named_token
-                else [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
-            )
-            logger.info("正在启动 cloudflared 隧道 (%s)...", "Named Tunnel" if named_token else "Quick Tunnel")
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                announced = False
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    s = line.strip()
-                    if not s:
-                        continue
-                    m = TRY_CF_URL_RE.search(s)
-                    if m and not announced:
-                        pub_url = m.group(0)
-                        announced = True
-                        DATA_DIR.mkdir(parents=True, exist_ok=True)
-                        url_file.write_text(pub_url + "\n", encoding="utf-8")
-                        logger.info("Cloudflare Quick Tunnel 已就绪: %s", pub_url)
-                        if notify_feishu:
-                            _notify_feishu_tunnel_url(pub_url, cfg["WEB_ACCESS_TOKEN"], logger)
-                    elif "Registered tunnel connection" in s:
-                        logger.info("cloudflared: %s", s)
-                rc = proc.wait()
-                logger.warning("cloudflared 退出 (rc=%s)，5 秒后自动重连...", rc)
-            except Exception as exc:
-                logger.warning("cloudflared 异常: %s，5 秒后重试...", exc)
-            time.sleep(5)
+        def _runner() -> None:
+            while not self._stop_event.is_set():
+                # 最小化子进程环境：剥离 Antigravity LS 凭据，并通过 TUNNEL_TOKEN 环境变量安全传入隧道令牌
+                child_env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith("ANTIGRAVITY_") and not k.startswith("WEB_ACCESS_")
+                }
+                if named_token:
+                    cmd = [cf_bin, "tunnel", "--no-autoupdate", "run"]
+                    child_env["TUNNEL_TOKEN"] = named_token
+                else:
+                    cmd = [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self._port}"]
 
-    t = threading.Thread(target=_runner, daemon=True)
-    t.start()
-    return t
+                self._logger.info("正在启动 cloudflared 隧道 (%s)...", "Named Tunnel" if named_token else "Quick Tunnel")
+                proc: Optional[subprocess.Popen] = None
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=child_env,
+                    )
+                    with self._proc_lock:
+                        self._proc = proc
+                    announced = False
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        if self._stop_event.is_set():
+                            break
+                        s = line.strip()
+                        if not s:
+                            continue
+                        m = TRY_CF_URL_RE.search(s)
+                        if m and not announced:
+                            pub_url = m.group(0)
+                            announced = True
+                            DATA_DIR.mkdir(parents=True, exist_ok=True)
+                            self._url_file.write_text(pub_url + "\n", encoding="utf-8")
+                            self._logger.info("Cloudflare Quick Tunnel 已就绪: %s", pub_url)
+                        elif "Registered tunnel connection" in s:
+                            self._logger.info("cloudflared: %s", s)
+                    rc = proc.wait(timeout=3.0) if proc.poll() is None else proc.returncode
+                    if not self._stop_event.is_set():
+                        self._logger.warning("cloudflared 退出 (rc=%s)，5 秒后自动重连...", rc)
+                except Exception as exc:
+                    if not self._stop_event.is_set():
+                        self._logger.warning("cloudflared 异常: %s，5 秒后重试...", exc)
+                finally:
+                    self._terminate_proc(proc)
+                    with self._proc_lock:
+                        if self._proc is proc:
+                            self._proc = None
+                if self._stop_event.wait(5.0):
+                    break
+
+        self._thread = threading.Thread(target=_runner, daemon=True)
+        self._thread.start()
 
 
 def main() -> None:
@@ -2223,14 +2729,30 @@ def main() -> None:
     logger = setup_logger(cfg.get("WEB_LOG_LEVEL", "INFO"))
     if cfg.get("_TOKEN_AUTO_GENERATED") == "1":
         logger.warning(
-            "未在 .env 中配置 WEB_ACCESS_TOKEN，本次已自动生成临时访问口令: %s（请在 .env 中设置固定强口令）",
-            cfg["WEB_ACCESS_TOKEN"],
+            "未在 .env 中配置有效强口令（至少 10 位），本次已自动生成临时访问口令并写入受限文件: %s（请尽快在 .env 中设置固定强口令）",
+            DATA_DIR / "generated_token.txt",
         )
+    sessions = SessionStore(DATA_DIR / "sessions.json")
     host = cfg["WEB_HOST"]
     port = int(cfg["WEB_PORT"])
-    server = ThreadingHTTPServer((host, port), make_handler(cfg, logger))
+    server = ThreadingHTTPServer((host, port), make_handler(cfg, logger, sessions))
     server.daemon_threads = True
-    start_cloudflared_thread(cfg, port, logger)
+
+    cf_mgr = CloudflaredManager(cfg, port, logger)
+    atexit.register(cf_mgr.stop)
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        cf_mgr.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
+    cf_mgr.start()
     logger.info(
         "Antigravity Web 控制台已启动: http://%s:%s (agentapi=%s, ls=%s)",
         host,
@@ -2243,6 +2765,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        cf_mgr.stop()
         server.server_close()
 
 
