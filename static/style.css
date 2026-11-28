@@ -1238,7 +1238,17 @@ html, body {
   z-index: 15;
 }
 html.kb-open .composer-wrap {
-  padding-bottom: 8px;
+  padding-top: 2px;
+  padding-bottom: 4px;
+}
+html.kb-open .composer-tray {
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.2);
+}
+html.kb-open .composer-card {
+  padding: 9px 9px 6px 13px;
+}
+html.kb-open .composer-bar {
+  margin-top: 5px;
 }
 .send-banner {
   max-width: var(--content-max);
@@ -1456,56 +1466,159 @@ html.kb-open .composer-wrap {
 .menu-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .menu-item small { font-size: 11px; color: var(--muted); font-weight: 400; }
 
-/* 电脑本地文件浏览器弹窗 */
+/* 电脑本地文件浏览器弹窗（满屏 flex 撑满 + iOS 分组卡片 + 定制彩色图标） */
+.fs-breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-top: 5px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+.fs-crumb {
+  border: none;
+  background: var(--surface-2);
+  color: var(--text-2);
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+.fs-crumb:hover { background: var(--surface-hover); color: var(--text); }
+.fs-crumb.cur { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.fs-crumb-sep { color: var(--muted-2); font-size: 11px; flex-shrink: 0; }
+
 .fs-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 0 8px;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 10px 0;
   border-bottom: 1px solid var(--border);
 }
 .sm-btn { padding: 5px 10px; font-size: 12px; }
 .fs-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  max-height: 56vh;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 10px 0 14px;
 }
+.fs-card {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.fs-sec-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 10px 4px 6px;
+}
+.fs-sec-label:first-child { padding-top: 2px; }
 .fs-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 9px;
+  gap: 10px;
+  padding: 10px 12px;
   cursor: pointer;
-  border: 1px solid transparent;
+  transition: background 0.12s;
 }
-.fs-row:hover { background: var(--surface-2); border-color: var(--border); }
+.fs-row + .fs-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 54px;
+  right: 12px;
+  height: 1px;
+  background: var(--border);
+}
+.fs-row:active { background: var(--surface-2); }
+@media (hover: hover) and (pointer: fine) {
+  .fs-row:hover { background: var(--surface-2); }
+}
 .fs-main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 11px;
   min-width: 0;
   flex: 1;
-  font-size: 13.5px;
 }
-.fs-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fs-size { font-size: 11px; color: var(--muted); flex-shrink: 0; }
-.fs-pick-btn {
-  border: 1px solid var(--border-strong);
-  background: var(--surface-2);
-  color: var(--accent);
-  border-radius: 7px;
-  padding: 3px 8px;
-  font-size: 11.5px;
-  cursor: pointer;
+.fs-ico-box {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
 }
-.fs-pick-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+.fs-ico-box.dir { background: rgba(59, 130, 246, 0.13); color: #3b82f6; }
+.fs-ico-box.drive { background: rgba(99, 102, 241, 0.13); color: #6366f1; }
+.fs-ico-box.code { background: rgba(14, 165, 233, 0.13); color: #0ea5e9; }
+.fs-ico-box.doc { background: rgba(245, 158, 11, 0.13); color: #d97706; }
+.fs-ico-box.diff { background: rgba(34, 197, 94, 0.13); color: #16a34a; }
+.fs-ico-box.img { background: rgba(168, 85, 247, 0.13); color: #a855f7; }
+.fs-ico-box.file { background: var(--surface-2); color: var(--muted); }
+.fs-text-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.fs-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+.fs-meta {
+  font-size: 11.5px;
+  color: var(--muted-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 2px;
+}
+.fs-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.fs-pick-btn {
+  border: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.12s, transform 0.12s;
+}
+.fs-pick-btn:active { transform: scale(0.95); }
+.fs-chevron {
+  color: var(--muted-2);
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.65;
+}
 /* 官方同款 28x28px 沉稳圆形发送按钮（输入有内容时高亮） */
 .send-btn {
   width: 28px;
@@ -1946,7 +2059,7 @@ html.kb-open .composer-wrap {
   .messages { padding: 18px 16px 20px; gap: 22px; }
   .assistant-wrap { padding: 0 8px; }
   .composer-wrap { padding: 4px 11px calc(max(12px, env(safe-area-inset-bottom) - 10px)); }
-  html.kb-open .composer-wrap { padding-bottom: 8px; }
+  html.kb-open .composer-wrap { padding-top: 2px; padding-bottom: 4px; }
   .field-row { grid-template-columns: 1fr; }
   /* 手机端产物/文件浏览弹窗改为高屏效底部全宽抽屉 */
   .modal.sheet-modal {

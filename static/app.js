@@ -65,8 +65,10 @@
       baseViewportH = Math.max(baseViewportH, innerH, rawVvH);
     }
 
-    // 仅在键盘显著压缩可视区（>110px）时判定为虚拟键盘弹出
-    const kbOpen = (baseViewportH - rawVvH) > 110;
+    // 键盘缩减 >110px 或移动端输入框聚焦时立即切换 kb-open，消除输入法与输入框之间的多余空隙
+    const activeEl = document.activeElement;
+    const mobileFocused = window.innerWidth <= 820 && activeEl && activeEl.id === "prompt-input";
+    const kbOpen = (baseViewportH - rawVvH) > 110 || Boolean(mobileFocused);
     document.documentElement.classList.toggle("kb-open", kbOpen);
 
     const safe = readSafeInsets();
@@ -1293,6 +1295,62 @@
     return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   }
 
+  const FS_SVG = {
+    dir: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+    drive: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>',
+    code: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+    doc: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/></svg>',
+    diff: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>',
+    img: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>',
+    file: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  };
+
+  function classifyFsEntry(entry) {
+    if (entry.kind === "drive") return { cls: "drive", ico: FS_SVG.drive, meta: entry.path || "本地磁盘" };
+    if (entry.is_dir) return { cls: "dir", ico: FS_SVG.dir, meta: entry.kind === "shortcut" ? entry.path : "文件夹" };
+    const name = String(entry.name || "");
+    const ext = (name.includes(".") ? name.split(".").pop() : "").toLowerCase();
+    const sz = fmtBytes(entry.size);
+    const meta = [ext ? ext.toUpperCase() : "文件", sz].filter(Boolean).join(" · ");
+    if (["patch", "diff"].includes(ext)) return { cls: "diff", ico: FS_SVG.diff, meta };
+    if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico"].includes(ext)) return { cls: "img", ico: FS_SVG.img, meta };
+    if (["md", "markdown", "txt", "pdf", "doc", "docx", "xls", "xlsx", "csv", "log"].includes(ext)) return { cls: "doc", ico: FS_SVG.doc, meta };
+    if (["py", "js", "ts", "tsx", "jsx", "c", "h", "cpp", "hpp", "json", "jsonc", "html", "css", "sh", "ps1", "yaml", "yml", "toml", "go", "rs", "java", "sql", "dbc"].includes(ext)) {
+      return { cls: "code", ico: FS_SVG.code, meta };
+    }
+    return { cls: "file", ico: FS_SVG.file, meta };
+  }
+
+  function renderFsBreadcrumbs(curPath) {
+    const box = $("fs-breadcrumbs");
+    if (!box) return;
+    if (!curPath) {
+      box.innerHTML = '<span class="fs-crumb cur">常用工作区与磁盘</span>';
+      return;
+    }
+    const isWin = /^[a-zA-Z]:[\\/]/.test(curPath);
+    const parts = curPath.replace(/\\/g, "/").split("/").filter(Boolean);
+    const crumbs = ['<button type="button" class="fs-crumb" data-crumb-path="">常用</button>'];
+    let acc = isWin ? "" : "/";
+    parts.forEach((seg, idx) => {
+      if (isWin) {
+        acc = idx === 0 ? `${seg}\\` : `${acc}${acc.endsWith("\\") ? "" : "\\"}${seg}`;
+      } else {
+        acc = idx === 0 ? `/${seg}` : `${acc}/${seg}`;
+      }
+      const isLast = idx === parts.length - 1;
+      crumbs.push('<span class="fs-crumb-sep">›</span>');
+      crumbs.push(
+        `<button type="button" class="fs-crumb${isLast ? " cur" : ""}" data-crumb-path="${escHtml(acc)}">${escHtml(seg)}</button>`
+      );
+    });
+    box.innerHTML = crumbs.join("");
+    box.scrollLeft = box.scrollWidth;
+    box.querySelectorAll("[data-crumb-path]").forEach((btn) => {
+      btn.addEventListener("click", () => browsePcDir(btn.dataset.crumbPath || ""));
+    });
+  }
+
   async function browsePcDir(targetPath = "") {
     const list = $("fs-list");
     list.innerHTML = '<div class="empty-hint">读取电脑目录中...</div>';
@@ -1300,7 +1358,7 @@
       const data = await api(`/api/fs/list?path=${encodeURIComponent(targetPath)}`);
       state.fsCurrentPath = data.path || "";
       state.fsParentPath = data.parent || "";
-      $("fs-path-label").textContent = state.fsCurrentPath || "常用工作区与磁盘";
+      renderFsBreadcrumbs(state.fsCurrentPath);
       $("fs-up-btn").disabled = !state.fsCurrentPath;
       $("fs-select-cur-btn").disabled = !state.fsCurrentPath;
 
@@ -1309,17 +1367,38 @@
         list.innerHTML = '<div class="empty-hint">该目录为空</div>';
         return;
       }
-      list.innerHTML = entries
-        .map((e, i) => {
-          const ico = e.is_dir ? "📁" : "📄";
-          const sz = e.is_dir ? "" : `<span class="fs-size">${fmtBytes(e.size)}</span>`;
-          return (
-            `<div class="fs-row" data-idx="${i}">` +
-            `<div class="fs-main"><span>${ico}</span><span class="fs-name">${escHtml(e.name)}</span>${sz}</div>` +
-            `<button type="button" class="fs-pick-btn" data-pick-idx="${i}">引用</button></div>`
-          );
-        })
-        .join("");
+
+      const buildRows = (arr) => arr.map(({ entry, idx }) => {
+        const info = classifyFsEntry(entry);
+        const chev = entry.is_dir ? `<span class="fs-chevron">${CHEVRON_RIGHT_SVG}</span>` : "";
+        return (
+          `<div class="fs-row" data-idx="${idx}">` +
+          `<div class="fs-main">` +
+          `<span class="fs-ico-box ${info.cls}">${info.ico}</span>` +
+          `<div class="fs-text-col"><span class="fs-name">${escHtml(entry.name)}</span>` +
+          `<span class="fs-meta">${escHtml(info.meta)}</span></div></div>` +
+          `<div class="fs-right"><button type="button" class="fs-pick-btn" data-pick-idx="${idx}">引用</button>${chev}</div>` +
+          `</div>`
+        );
+      }).join("");
+
+      if (!state.fsCurrentPath) {
+        // 根目录分「快捷工作区」和「本地磁盘」两张分组卡片
+        const shortcuts = [];
+        const drives = [];
+        entries.forEach((entry, idx) => {
+          if (entry.kind === "drive") drives.push({ entry, idx });
+          else shortcuts.push({ entry, idx });
+        });
+        const blocks = [];
+        if (shortcuts.length) blocks.push(`<div class="fs-sec-label">项目与常用目录</div><div class="fs-card">${buildRows(shortcuts)}</div>`);
+        if (drives.length) blocks.push(`<div class="fs-sec-label">本地磁盘</div><div class="fs-card">${buildRows(drives)}</div>`);
+        list.innerHTML = blocks.join("");
+      } else {
+        const indexed = entries.map((entry, idx) => ({ entry, idx }));
+        list.innerHTML = `<div class="fs-card">${buildRows(indexed)}</div>`;
+      }
+      list.scrollTop = 0;
 
       list.querySelectorAll(".fs-row").forEach((row) => {
         const entry = entries[Number(row.dataset.idx)];
@@ -1659,6 +1738,10 @@
       e.preventDefault();
       uploadBrowserFiles(items);
     }
+  });
+  promptInput.addEventListener("focus", () => {
+    syncViewportHeight();
+    setTimeout(syncViewportHeight, 120);
   });
   promptInput.addEventListener("input", () => {
     promptInput.style.height = "auto";

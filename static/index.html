@@ -11,7 +11,7 @@
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
-  <link rel="stylesheet" href="/static/style.css?v=18" />
+  <link rel="stylesheet" href="/static/style.css?v=19" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -154,7 +154,7 @@
             <!-- 已添加附件预览区 -->
             <div id="attachments-bar" class="attachments-bar hidden"></div>
 
-            <textarea id="prompt-input" rows="1" placeholder="问点什么，点击 + 上传图片或引用电脑文件..."></textarea>
+            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="问点什么，点击 + 上传图片或引用电脑文件..."></textarea>
             <div class="composer-bar">
               <div class="composer-tools">
                 <!-- + 极简无框附件按钮 -->
@@ -201,20 +201,20 @@
     </main>
   </div>
 
-  <!-- 电脑本地文件浏览器弹窗 -->
+  <!-- 电脑本地文件浏览器弹窗（iOS 风格满屏卡片列表 + 可点击面包屑） -->
   <div id="fs-modal" class="modal sheet-modal hidden">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <div>
+        <div class="modal-title-col">
           <h3>浏览电脑本地文件</h3>
-          <p id="fs-path-label" class="modal-sub">常用位置与磁盘</p>
+          <div id="fs-breadcrumbs" class="fs-breadcrumbs">常用位置与磁盘</div>
         </div>
         <button id="close-fs-btn" class="icon-btn" aria-label="关闭">✕</button>
       </div>
       <div class="fs-toolbar">
-        <button type="button" id="fs-root-btn" class="btn-ghost sm-btn">常用</button>
-        <button type="button" id="fs-up-btn" class="btn-ghost sm-btn" disabled>↑ 上一级</button>
-        <button type="button" id="fs-select-cur-btn" class="btn-primary sm" disabled>引用当前目录</button>
+        <button type="button" id="fs-root-btn" class="fv-tbtn">常用位置</button>
+        <button type="button" id="fs-up-btn" class="fv-tbtn" disabled>↑ 上一级</button>
+        <button type="button" id="fs-select-cur-btn" class="fv-tbtn primary" disabled>引用当前目录</button>
       </div>
       <div id="fs-list" class="fs-list"></div>
     </div>
@@ -311,6 +311,6 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>
