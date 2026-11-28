@@ -24,6 +24,7 @@
     localPreviewMap: new Map(), // path -> 本地 Blob URL
     fsCurrentPath: "",
     fsParentPath: "",
+    fsSort: localStorage.getItem("agy_fs_sort") || "mtime",
     agentapiReady: false,
     optimisticMsgs: [],
     pollTimer: null,
@@ -2324,13 +2325,43 @@
     file: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>',
   };
 
+  function formatFsTime(mtimeSec) {
+    const sec = Number(mtimeSec || 0);
+    if (!sec || sec <= 0) return "";
+    const d = new Date(sec * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const today0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const yest0 = today0 - 86400000;
+    const t = d.getTime();
+    if (t >= today0) return `今天 ${hm}`;
+    if (t >= yest0) return `昨天 ${hm}`;
+    if (d.getFullYear() === now.getFullYear()) return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function updateFsSortBtn() {
+    const btn = $("fs-sort-btn");
+    if (!btn) return;
+    const isTime = state.fsSort !== "name";
+    btn.textContent = isTime ? "按时间 ↓" : "按名称 A-Z";
+    btn.classList.toggle("active", isTime);
+  }
+
   function classifyFsEntry(entry) {
+    const tStr = formatFsTime(entry.mtime);
     if (entry.kind === "drive") return { cls: "drive", ico: FS_SVG.drive, meta: entry.path || "本地磁盘" };
-    if (entry.is_dir) return { cls: "dir", ico: FS_SVG.dir, meta: entry.kind === "shortcut" ? entry.path : "文件夹" };
+    if (entry.is_dir) {
+      const base = entry.kind === "shortcut" ? entry.path : "文件夹";
+      const meta = entry.kind === "shortcut" ? base : [base, tStr].filter(Boolean).join(" · ");
+      return { cls: "dir", ico: FS_SVG.dir, meta };
+    }
     const name = String(entry.name || "");
     const ext = (name.includes(".") ? name.split(".").pop() : "").toLowerCase();
     const sz = fmtBytes(entry.size);
-    const meta = [ext ? ext.toUpperCase() : "文件", sz].filter(Boolean).join(" · ");
+    const meta = [ext ? ext.toUpperCase() : "文件", sz, tStr].filter(Boolean).join(" · ");
     if (["patch", "diff"].includes(ext)) return { cls: "diff", ico: FS_SVG.diff, meta };
     if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico"].includes(ext)) return { cls: "img", ico: FS_SVG.img, meta };
     if (["md", "markdown", "txt", "pdf", "doc", "docx", "xls", "xlsx", "csv", "log"].includes(ext)) return { cls: "doc", ico: FS_SVG.doc, meta };
@@ -2372,14 +2403,17 @@
 
   async function browsePcDir(targetPath = "") {
     const list = $("fs-list");
+    updateFsSortBtn();
     list.innerHTML = '<div class="empty-hint">读取电脑目录中...</div>';
     try {
-      const data = await api(`/api/fs/list?path=${encodeURIComponent(targetPath)}`);
+      const sortParam = state.fsSort === "name" ? "name" : "mtime";
+      const data = await api(`/api/fs/list?path=${encodeURIComponent(targetPath)}&sort=${sortParam}`);
       state.fsCurrentPath = data.path || "";
       state.fsParentPath = data.parent || "";
       renderFsBreadcrumbs(state.fsCurrentPath);
       $("fs-up-btn").disabled = !state.fsCurrentPath;
       $("fs-select-cur-btn").disabled = !state.fsCurrentPath;
+      if ($("fs-sort-btn")) $("fs-sort-btn").disabled = !state.fsCurrentPath;
 
       const entries = data.entries || [];
       if (!entries.length) {
@@ -2892,6 +2926,15 @@
   if ($("fs-modal")) $("fs-modal").addEventListener("click", (e) => { if (e.target === $("fs-modal")) $("fs-modal").classList.add("hidden"); });
   if ($("fs-root-btn")) $("fs-root-btn").addEventListener("click", () => browsePcDir(""));
   if ($("fs-up-btn")) $("fs-up-btn").addEventListener("click", () => browsePcDir(state.fsParentPath));
+  if ($("fs-sort-btn")) {
+    $("fs-sort-btn").addEventListener("click", () => {
+      state.fsSort = state.fsSort === "name" ? "mtime" : "name";
+      localStorage.setItem("agy_fs_sort", state.fsSort);
+      updateFsSortBtn();
+      if (state.fsCurrentPath) browsePcDir(state.fsCurrentPath);
+    });
+    updateFsSortBtn();
+  }
   if ($("fs-select-cur-btn")) {
     $("fs-select-cur-btn").addEventListener("click", () => {
       if (!state.fsCurrentPath) return;

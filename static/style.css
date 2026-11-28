@@ -1890,9 +1890,14 @@ html.kb-open .composer-bar {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
   padding: 10px 0;
   border-bottom: 1px solid var(--border);
 }
+.fs-sort-btn { margin-left: auto; }
 .sm-btn { padding: 5px 10px; font-size: 12px; }
 .fs-list {
   flex: 1;

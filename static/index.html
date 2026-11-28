@@ -12,7 +12,7 @@
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
   <script>(function(){try{var t=localStorage.getItem("agy_theme"),d=t?t==="dark":matchMedia("(prefers-color-scheme: dark)").matches;if(t)document.documentElement.setAttribute("data-theme",t);var m=document.getElementById("meta-theme-color");if(m)m.setAttribute("content",d?"#0b0d12":"#ffffff");}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=28" />
+  <link rel="stylesheet" href="/static/style.css?v=29" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -216,6 +216,7 @@
         <button type="button" id="fs-root-btn" class="fv-tbtn">常用位置</button>
         <button type="button" id="fs-up-btn" class="fv-tbtn" disabled>↑ 上一级</button>
         <button type="button" id="fs-select-cur-btn" class="fv-tbtn primary" disabled>引用当前目录</button>
+        <button type="button" id="fs-sort-btn" class="fv-tbtn fs-sort-btn" title="切换排序方式">按时间 ↓</button>
       </div>
       <div id="fs-list" class="fs-list"></div>
     </div>
@@ -312,6 +313,6 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=28"></script>
+  <script src="/static/app.js?v=29"></script>
 </body>
 </html>

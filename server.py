@@ -330,9 +330,10 @@ def _resolve_authorized_path(
     return resolved
 
 
-def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "") -> dict[str, Any]:
-    """只读浏览已授权项目目录，严禁越权遍历整机磁盘或跨根符号链接。"""
+def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "", sort_by: str = "mtime") -> dict[str, Any]:
+    """只读浏览已授权项目目录，支持按修改时间(mtime)或名称(name)排序，严禁越权遍历。"""
     raw = (req_path or "").strip()
+    sort_mode = "name" if (sort_by or "").strip().lower() == "name" else "mtime"
     roots = _get_allowed_fs_roots(extra_shortcuts)
 
     if not raw:
@@ -343,8 +344,12 @@ def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "") -> dict
             if brain_key and rkey == brain_key:
                 # 会话产物目录仅用于点击会话内链接直达，不在顶层文件浏览器刷屏
                 continue
-            shortcuts.append({"name": name, "path": str(root), "is_dir": True, "size": 0, "kind": "shortcut"})
-        return {"path": "", "parent": "", "entries": shortcuts}
+            try:
+                r_mtime = float(root.stat().st_mtime)
+            except OSError:
+                r_mtime = 0.0
+            shortcuts.append({"name": name, "path": str(root), "is_dir": True, "size": 0, "mtime": r_mtime, "kind": "shortcut"})
+        return {"path": "", "parent": "", "entries": shortcuts, "sort": sort_mode}
 
     target = _resolve_authorized_path(raw, extra_shortcuts, must_be_dir=True)
 
@@ -372,27 +377,32 @@ def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "") -> dict
             # 拦截指向授权根之外的符号链接/联接点
             if not any(child_resolved.is_relative_to(root) for _, root in roots):
                 continue
-            if child_resolved.is_file() and _is_sensitive_file(child_resolved):
-                continue
             try:
-                is_dir = child_resolved.is_dir()
-                size = 0 if is_dir else child_resolved.stat().st_size
+                st = child_resolved.stat()
             except OSError:
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if not is_dir and _is_sensitive_file(child_resolved):
                 continue
             entries.append(
                 {
                     "name": child.name,
                     "path": str(child_resolved),
                     "is_dir": is_dir,
-                    "size": size,
+                    "size": 0 if is_dir else int(st.st_size),
+                    "mtime": float(st.st_mtime),
                     "kind": "dir" if is_dir else "file",
                 }
             )
     except PermissionError:
         raise PermissionError("无权访问该目录")
 
-    entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
-    return {"path": str(target), "parent": parent, "entries": entries[:200], "total": len(entries)}
+    if sort_mode == "mtime":
+        # 按最新修改时间全局倒序（最新下载/修改的文件与文件夹直达最顶部）
+        entries.sort(key=lambda x: (-float(x["mtime"]), x["name"].lower()))
+    else:
+        entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
+    return {"path": str(target), "parent": parent, "entries": entries[:200], "total": len(entries), "sort": sort_mode}
 
 
 _SENSITIVE_NAMES = {
@@ -2824,8 +2834,9 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
 
             if path == "/api/fs/list":
                 req_p = (qs.get("path") or [""])[0]
+                sort_by = (qs.get("sort") or ["mtime"])[0]
                 try:
-                    self._send_json(200, list_local_filesystem(req_p, extra_shortcuts=extra_shortcuts))
+                    self._send_json(200, list_local_filesystem(req_p, extra_shortcuts=extra_shortcuts, sort_by=sort_by))
                 except PermissionError as exc:
                     self._send_json(403, {"error": str(exc)})
                 except Exception as exc:
