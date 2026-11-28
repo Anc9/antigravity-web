@@ -167,7 +167,21 @@
     let s = escHtml(code);
     if (!s) return s;
 
-    // 保护字符串与注释，避免内部被关键字正则污染
+    // Diff / Patch 专属单行着色（不再走通用关键字替换）
+    if (l === "diff" || l === "patch") {
+      return s
+        .split("\n")
+        .map((ln) => {
+          if (/^(Index:|diff --git |===+|--- |\+\+\+ )/.test(ln)) return `<span class="tok-diff-file">${ln}</span>`;
+          if (/^@@\s.*@@/.test(ln)) return `<span class="tok-diff-hunk">${ln}</span>`;
+          if (ln.startsWith("+")) return `<span class="tok-diff-add">${ln}</span>`;
+          if (ln.startsWith("-")) return `<span class="tok-diff-del">${ln}</span>`;
+          return ln;
+        })
+        .join("\n");
+    }
+
+    // 所有高亮 Token 均通过唯一占位符 stash 保护，严防二次正则替换污染 HTML 属性（如 class="..."）
     const tokens = [];
     const stash = (cls, text) => {
       const id = tokens.length;
@@ -175,22 +189,22 @@
       return `\u0000T${id}\u0000`;
     };
 
-    // 注释
+    // 1. 注释
     if (["py", "python", "sh", "bash", "ps1", "powershell", "yaml", "yml", "toml", "ini"].includes(l)) {
       s = s.replace(/(^|\s)(#[^\n]*)/g, (_, pre, c) => pre + stash("tok-com", c));
     } else if (["js", "ts", "javascript", "typescript", "c", "h", "cpp", "hpp", "go", "rust", "java", "css", "jsonc"].includes(l)) {
       s = s.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g, (c) => stash("tok-com", c));
     }
-    // 字符串
+    // 2. 字符串
     s = s.replace(/(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|'(?:\\.|[^'\n])*?')/g, (m) => stash("tok-str", m));
-    // 数字与十六进制
-    s = s.replace(/\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
-    // 关键字
-    const kwRe = /\b(def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|yield|pass|break|continue|True|False|None|const|let|var|function|export|default|new|typeof|switch|case|struct|enum|typedef|static|void|int|uint8_t|uint16_t|uint32_t|float|double|bool|true|false|null|undefined|foreach|param|echo|cd|curl|git|python)\b/g;
-    s = s.replace(kwRe, '<span class="tok-kw">$1</span>');
-    // 函数调用名
-    s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()/g, '<span class="tok-fn">$1</span>');
-    // 还原
+    // 3. 数字与十六进制（同样 stash 保护，绝不再被后续正则触碰）
+    s = s.replace(/\b(0x[0-9a-fA-F]+[uUlL]*|\d+(?:\.\d+)?[uUlLfF]*)\b/g, (m) => stash("tok-num", m));
+    // 4. 关键字
+    const kwRe = /\b(def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|yield|pass|break|continue|True|False|None|const|let|var|function|export|default|new|typeof|switch|case|struct|enum|typedef|static|void|int|uint8_t|uint16_t|uint32_t|float|double|bool|true|false|null|undefined|foreach|param|echo|cd|curl|git|python|#define|#include|#if|#ifdef|#ifndef|#endif|#else)\b/g;
+    s = s.replace(kwRe, (m) => stash("tok-kw", m));
+    // 5. 函数调用名
+    s = s.replace(/\b([A-Za-z_][A-Za-z0-9_]*)(?=\s*\()/g, (m) => stash("tok-fn", m));
+    // 6. 统一还原全部已保护的 HTML Token
     s = s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
     return s;
   }
@@ -1334,18 +1348,29 @@
     }
   }
 
-  // --- 远程电脑文件在线阅读器（代码高亮 + 行号定位 + Markdown 渲染/源码切换 + 图片预览） ---
-  let fvState = { data: null, mdAsSource: false };
+  // --- 远程电脑文件在线阅读器（代码高亮 + 专业 Diff 视图 + 自动换行 + 行号定位 + Markdown 切换 + 图片预览） ---
+  let fvState = { data: null, mdAsSource: false, wrap: window.innerWidth <= 820 };
+
+  function classifyDiffLine(lnText) {
+    if (/^(Index:|diff --git |--- |\+\+\+ )/.test(lnText)) return "diff-file";
+    if (/^={10,}$/.test(lnText.trim())) return "diff-meta";
+    if (/^@@\s.*@@/.test(lnText)) return "diff-hunk";
+    if (lnText.startsWith("+")) return "diff-add";
+    if (lnText.startsWith("-")) return "diff-del";
+    return "";
+  }
 
   function renderFileViewerBody() {
     const data = fvState.data;
     const body = $("fv-body");
     const modeBtn = $("fv-mode-btn");
+    const wrapBtn = $("fv-wrap-btn");
     const copyCodeBtn = $("fv-copy-code-btn");
     if (!data || !body) return;
 
     if (data.kind === "image") {
       modeBtn.classList.add("hidden");
+      if (wrapBtn) wrapBtn.classList.add("hidden");
       copyCodeBtn.classList.add("hidden");
       body.innerHTML =
         `<div class="fv-img-stage">` +
@@ -1364,6 +1389,7 @@
 
     if (data.kind === "binary") {
       modeBtn.classList.add("hidden");
+      if (wrapBtn) wrapBtn.classList.add("hidden");
       copyCodeBtn.classList.add("hidden");
       body.innerHTML =
         `<div class="fv-binary-box">` +
@@ -1379,13 +1405,20 @@
     copyCodeBtn.classList.remove("hidden");
     const isMd = data.kind === "markdown";
     modeBtn.classList.toggle("hidden", !isMd);
-    if (isMd) modeBtn.textContent = fvState.mdAsSource ? "切换渲染预览" : "查看源码/行号";
+    if (isMd) modeBtn.textContent = fvState.mdAsSource ? "渲染预览" : "看源码";
+
+    const showCode = !isMd || fvState.mdAsSource;
+    if (wrapBtn) {
+      wrapBtn.classList.toggle("hidden", !showCode);
+      wrapBtn.classList.toggle("active", fvState.wrap);
+      wrapBtn.textContent = fvState.wrap ? "✓ 自动换行" : "自动换行";
+    }
 
     const noticeHtml = data.truncated
       ? `<div class="fv-notice">文件较大（共 ${data.total_lines} 行，${fmtBytes(data.size)}），当前展示第 ${data.view_start}–${data.view_end} 行</div>`
       : "";
 
-    if (isMd && !fvState.mdAsSource) {
+    if (!showCode) {
       const rendered = renderMarkdown(data.content || "");
       body.innerHTML = `${noticeHtml}<div class="md">${rendered.html}</div>`;
       body.scrollTop = 0;
@@ -1407,7 +1440,8 @@
       return;
     }
 
-    // 代码 / 源码视图：按行渲染 + 语法高亮 + 目标行号高亮自动居中滚动
+    // 代码 / Patch Diff 视图：按行渲染 + 专业 Diff 红绿配色或语法高亮 + 目标行号居中定位
+    const isDiff = data.lang === "diff" || /\.(patch|diff)$/i.test(data.name || "");
     const lines = String(data.content || "").split("\n");
     const vStart = data.view_start || 1;
     const hs = data.highlight_start || 0;
@@ -1415,11 +1449,15 @@
     const rowsHtml = lines.map((lnText, idx) => {
       const ln = vStart + idx;
       const isHl = hs > 0 && ln >= hs && ln <= he;
+      if (isDiff) {
+        const dCls = classifyDiffLine(lnText);
+        return `<tr class="fv-line${dCls ? " " + dCls : ""}${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${escHtml(lnText) || " "}</td></tr>`;
+      }
       const hlHtml = highlightCode(lnText, data.lang || "text");
       return `<tr class="fv-line${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${hlHtml || " "}</td></tr>`;
     }).join("");
 
-    body.innerHTML = `${noticeHtml}<div class="fv-code-wrap"><table class="fv-code-table"><tbody>${rowsHtml}</tbody></table></div>`;
+    body.innerHTML = `${noticeHtml}<div class="fv-code-wrap${fvState.wrap ? " wrap" : ""}"><table class="fv-code-table"><tbody>${rowsHtml}</tbody></table></div>`;
     if (hs > 0) {
       requestAnimationFrame(() => {
         const targetRow = body.querySelector(`tr[data-ln="${hs}"]`);
@@ -1494,6 +1532,12 @@
   if ($("fv-mode-btn")) {
     $("fv-mode-btn").addEventListener("click", () => {
       fvState.mdAsSource = !fvState.mdAsSource;
+      renderFileViewerBody();
+    });
+  }
+  if ($("fv-wrap-btn")) {
+    $("fv-wrap-btn").addEventListener("click", () => {
+      fvState.wrap = !fvState.wrap;
       renderFileViewerBody();
     });
   }

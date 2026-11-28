@@ -11,7 +11,7 @@
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
-  <link rel="stylesheet" href="/static/style.css?v=17" />
+  <link rel="stylesheet" href="/static/style.css?v=18" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -94,8 +94,8 @@
     <!-- 右侧对话主区 -->
     <main class="main-pane">
       <header class="topbar">
-        <button id="menu-btn" class="top-ico-btn mobile-only" aria-label="展开会话列表" title="会话列表">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></svg>
+        <button id="menu-btn" class="top-ico-btn mobile-only" aria-label="展开左侧会话栏" title="会话列表">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3.5"/><path d="M9 3v18"/><path d="M5.7 8.5h1M5.7 12h1"/></svg>
         </button>
         <div class="topbar-title-wrap">
           <div class="topbar-title-line">
@@ -254,11 +254,12 @@
         </div>
       </div>
       <div class="fv-toolbar">
-        <button type="button" id="fv-mode-btn" class="btn-ghost sm-btn hidden">切换源码</button>
-        <button type="button" id="fv-open-dir-btn" class="btn-ghost sm-btn" title="在电脑文件浏览器中打开所在目录">📁 所在目录</button>
-        <button type="button" id="fv-copy-path-btn" class="btn-ghost sm-btn">复制路径</button>
-        <button type="button" id="fv-copy-code-btn" class="btn-ghost sm-btn hidden">复制内容</button>
-        <button type="button" id="fv-attach-btn" class="btn-primary sm" title="将该文件添加到聊天输入框引用">引用到对话</button>
+        <button type="button" id="fv-mode-btn" class="fv-tbtn hidden">源码</button>
+        <button type="button" id="fv-wrap-btn" class="fv-tbtn hidden" title="切换自动换行">自动换行</button>
+        <button type="button" id="fv-open-dir-btn" class="fv-tbtn" title="打开文件所在目录">所在目录</button>
+        <button type="button" id="fv-copy-path-btn" class="fv-tbtn">复制路径</button>
+        <button type="button" id="fv-copy-code-btn" class="fv-tbtn hidden">复制内容</button>
+        <button type="button" id="fv-attach-btn" class="fv-tbtn primary" title="将该文件添加到聊天输入框引用">引用</button>
       </div>
       <div id="fv-body" class="fv-body"></div>
     </div>
@@ -310,6 +311,6 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

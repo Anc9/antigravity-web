@@ -1636,72 +1636,133 @@ html.kb-open .composer-wrap {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
   flex-shrink: 0;
   padding: 8px 0 10px;
   border-bottom: 1px solid var(--border);
+}
+.fv-tbtn {
+  flex-shrink: 0;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.fv-tbtn:hover { background: var(--surface-hover); color: var(--text); }
+.fv-tbtn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.fv-tbtn.primary {
+  background: var(--accent-grad);
+  border-color: transparent;
+  color: #fff;
 }
 .fv-body {
   flex: 1;
   min-height: 0;
   min-width: 0;
   width: 100%;
+  display: flex;
+  flex-direction: column;
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
-  padding: 12px 0 24px;
+  padding: 10px 0 6px;
 }
 .fv-notice {
-  margin-bottom: 10px;
-  padding: 7px 11px;
+  flex-shrink: 0;
+  margin-bottom: 8px;
+  padding: 6px 11px;
   border-radius: 9px;
   background: var(--surface-2);
   color: var(--muted);
   font-size: 12px;
 }
 .fv-code-wrap {
+  flex: 1;
+  min-height: 180px;
   width: 100%;
-  overflow-x: auto;
+  overflow: auto;
   -webkit-overflow-scrolling: touch;
   border-radius: 12px;
   background: var(--code-bg);
   border: 1px solid var(--border-strong);
-  padding: 10px 0;
+  padding: 8px 0;
 }
 .fv-code-table {
   width: max-content;
   min-width: 100%;
   border-collapse: collapse;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.62;
+  font-size: 12px;
+  line-height: 1.58;
   color: var(--code-text);
+}
+.fv-code-wrap.wrap .fv-code-table {
+  width: 100%;
+  table-layout: fixed;
 }
 .fv-line td {
   padding: 0 12px 0 0;
   vertical-align: top;
 }
 .fv-line .fv-ln {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--code-bg);
   user-select: none;
   text-align: right;
-  padding: 0 12px 0 10px;
-  min-width: 46px;
+  padding: 0 10px 0 8px;
+  width: 44px;
+  min-width: 44px;
   color: rgba(148, 163, 184, 0.55);
-  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
 }
 .fv-line .fv-src {
-  padding-left: 12px;
+  padding-left: 10px;
   white-space: pre;
+}
+.fv-code-wrap.wrap .fv-line .fv-src {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .fv-line.hl {
   background: rgba(59, 130, 246, 0.22);
 }
 .fv-line.hl .fv-ln {
+  background: #17243c;
   color: #93c5fd;
   font-weight: 700;
   border-left: 3px solid #60a5fa;
-  padding-left: 7px;
+  padding-left: 5px;
 }
+/* GitHub / VS Code 风格 Unified Diff 专属配色 */
+.fv-line.diff-add { background: rgba(46, 160, 67, 0.18); color: #aff5b4; }
+.fv-line.diff-add .fv-ln { background: #102418; color: #7ee787; }
+.fv-line.diff-del { background: rgba(248, 81, 73, 0.18); color: #ffdcd7; }
+.fv-line.diff-del .fv-ln { background: #291316; color: #ffa198; }
+.fv-line.diff-hunk { background: rgba(56, 139, 253, 0.16); color: #79c0ff; font-weight: 600; }
+.fv-line.diff-hunk .fv-ln { background: #111f33; color: #79c0ff; }
+.fv-line.diff-file { background: rgba(255, 255, 255, 0.06); color: #f0f6fc; font-weight: 600; }
+.fv-line.diff-file .fv-ln { background: #181b22; color: #94a3b8; }
+.fv-line.diff-meta { color: #8b949e; }
+.tok-diff-add { color: #7ee787; }
+.tok-diff-del { color: #ffa198; }
+.tok-diff-hunk { color: #79c0ff; font-weight: 600; }
+.tok-diff-file { color: #f0f6fc; font-weight: 600; }
 .fv-img-stage {
   display: flex;
   flex-direction: column;

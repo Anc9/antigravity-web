@@ -272,6 +272,7 @@ _EXT_LANG_MAP = {
     ".yaml": "yaml", ".yml": "yaml", ".toml": "toml", ".ini": "ini",
     ".go": "go", ".rs": "rust", ".java": "java", ".sql": "sql", ".xml": "xml",
     ".md": "markdown", ".markdown": "markdown", ".txt": "text", ".log": "text", ".dbc": "text",
+    ".patch": "diff", ".diff": "diff",
 }
 
 
