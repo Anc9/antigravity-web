@@ -141,7 +141,7 @@
     const attr = document.documentElement.getAttribute("data-theme");
     const isDark = attr ? attr === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
     const meta = $("meta-theme-color");
-    if (meta) meta.setAttribute("content", isDark ? "#070708" : "#ffffff");
+    if (meta) meta.setAttribute("content", isDark ? "#0d0f15" : "#ffffff");
   }
   const savedTheme = localStorage.getItem("agy_theme");
   if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
@@ -925,13 +925,13 @@
     if (m.trace && m.trace.length) {
       const isOpen = state.openTraceIds.has(m.id);
       const titleText = m.trace_title || (livePending ? "正在执行任务" : `思考与工具调用 · ${m.trace.length} 步`);
-      const countBadge = m.trace.length > 1 ? `<span class="trace-count-badge">(${m.trace.length})</span>` : "";
+      const countBadge = m.trace.length > 1 ? `<span class="trace-count-badge">${m.trace.length}</span>` : "";
       const elapsedHtml = livePending && m.started_at
         ? `<span class="live-elapsed" data-started-at="${escHtml(m.started_at)}">${escHtml(formatElapsed(m.started_at))}</span>`
         : "";
       const summary = livePending
         ? `<span class="spinner"></span><span>${escHtml(titleText)}</span>${countBadge}${elapsedHtml}`
-        : `<span>${escHtml(titleText)}</span>${countBadge}`;
+        : `<span class="trace-done-ic">✓</span><span>${escHtml(titleText)}</span>${countBadge}`;
       const rows = m.trace
         .map((t) => {
           const labelNode = t.file
@@ -1510,32 +1510,182 @@
         const icon = a.isImage && a.previewUrl
           ? `<img class="att-thumb" src="${a.previewUrl}" alt="" />`
           : `<span>${a.kind === "dir" ? "📁" : "📄"}</span>`;
+        const statusHtml = a.uploading
+          ? `<span class="spinner"></span><span class="att-status">${escHtml(a.statusText || "上传中")}</span>`
+          : "";
         return (
-          `<span class="att-chip" title="${escHtml(a.path)}">${icon}` +
-          `<span class="att-name">${escHtml(a.name)}</span>` +
+          `<span class="att-chip${a.uploading ? " uploading" : ""}" title="${escHtml(a.path || a.name)}">${icon}` +
+          `<span class="att-name">${escHtml(a.name)}</span>${statusHtml}` +
           `<button type="button" class="att-del" data-att-idx="${idx}" aria-label="移除">✕</button></span>`
         );
       })
       .join("");
     bar.querySelectorAll(".att-del").forEach((b) => {
       b.addEventListener("click", () => {
-        state.attachments.splice(Number(b.dataset.attIdx), 1);
+        const idx = Number(b.dataset.attIdx);
+        const [removed] = state.attachments.splice(idx, 1);
+        if (removed) removed.cancelled = true;
         renderAttachments();
       });
     });
   }
 
-  function fileToBase64(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const res = String(reader.result || "");
-        const comma = res.indexOf(",");
-        resolve(comma >= 0 ? res.slice(comma + 1) : res);
-      };
-      reader.onerror = () => reject(new Error("读取文件失败"));
-      reader.readAsDataURL(file);
+  function canvasToBlob(canvas, mime, quality) {
+    return new Promise((resolve) => {
+      try {
+        canvas.toBlob((blob) => resolve(blob || null), mime, quality);
+      } catch {
+        resolve(null);
+      }
     });
+  }
+
+  function decodeImageSource(file) {
+    if (typeof createImageBitmap === "function") {
+      return createImageBitmap(file).then((bmp) => ({
+        src: bmp,
+        width: bmp.width,
+        height: bmp.height,
+        cleanup: () => { try { bmp.close(); } catch {} },
+      }));
+    }
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        resolve({
+          src: img,
+          width: img.naturalWidth || img.width,
+          height: img.naturalHeight || img.height,
+          cleanup: () => URL.revokeObjectURL(url),
+        });
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        reject(new Error("图片解码失败"));
+      };
+      img.src = url;
+    });
+  }
+
+  // 前端智能极速压缩：将手机 1~8MB Retina 截屏/照片等比压缩至 <=1440px 高清 JPEG/WebP（通常缩小 6~10 倍）
+  async function compressImageForUpload(file) {
+    const isCompressible =
+      /^image\/(png|jpe?g|webp|bmp|heic|heif)$/i.test(file.type || "") ||
+      /\.(png|jpe?g|webp|bmp|heic|heif)$/i.test(file.name || "");
+    if (!isCompressible) {
+      return { blob: file, filename: file.name, compressed: false };
+    }
+    // 已经很小（< 220 KB）直接跳过重编码，毫秒直传
+    if (file.size < 220 * 1024) {
+      return { blob: file, filename: file.name, compressed: false };
+    }
+    let decoded = null;
+    try {
+      decoded = await decodeImageSource(file);
+      const maxEdge = 1440;
+      const scale = Math.min(1, maxEdge / Math.max(decoded.width || 1, decoded.height || 1));
+      const dstW = Math.max(1, Math.round(decoded.width * scale));
+      const dstH = Math.max(1, Math.round(decoded.height * scale));
+      if (scale === 1 && file.size < 320 * 1024) {
+        return { blob: file, filename: file.name, compressed: false };
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx) return { blob: file, filename: file.name, compressed: false };
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, dstW, dstH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(decoded.src, 0, 0, dstW, dstH);
+
+      // 同时尝试 JPEG 0.84 与 WebP 0.82，严格挑选真实目标格式且体积更小的产物（规避部分 Safari 静默回退 PNG）
+      const [jpgBlob, webpBlob] = await Promise.all([
+        canvasToBlob(canvas, "image/jpeg", 0.84),
+        canvasToBlob(canvas, "image/webp", 0.82),
+      ]);
+      let best = null;
+      let ext = "";
+      if (webpBlob && webpBlob.type === "image/webp") {
+        best = webpBlob;
+        ext = ".webp";
+      }
+      if (jpgBlob && jpgBlob.type === "image/jpeg" && (!best || jpgBlob.size < best.size * 1.05)) {
+        best = jpgBlob;
+        ext = ".jpg";
+      }
+      if (!best || best.size >= file.size * 0.92) {
+        return { blob: file, filename: file.name, compressed: false };
+      }
+      const base = (file.name || "image").replace(/\.[^.]+$/, "");
+      return { blob: best, filename: `${base}${ext}`, compressed: true };
+    } catch {
+      return { blob: file, filename: file.name, compressed: false };
+    } finally {
+      if (decoded && decoded.cleanup) decoded.cleanup();
+    }
+  }
+
+  async function uploadSingleAttachment(file, targetConvId) {
+    const isImg = /^image\//i.test(file.type || "") || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name || "");
+    const localPreview = isImg ? URL.createObjectURL(file) : "";
+    // 0ms 瞬间挂上缩略图占位与状态，彻底消除“以为没点上而重复上传”
+    const item = {
+      name: file.name,
+      path: "",
+      isImage: isImg,
+      previewUrl: localPreview,
+      kind: "uploaded",
+      uploading: true,
+      statusText: isImg && file.size >= 220 * 1024 ? "压缩中" : "上传中",
+      cancelled: false,
+    };
+    state.attachments.push(item);
+    renderAttachments();
+
+    try {
+      const origSize = file.size;
+      const prepared = await compressImageForUpload(file);
+      if (item.cancelled) return;
+      if (prepared.blob.size > 20 * 1024 * 1024) {
+        throw new Error("单个文件不能超过 20MB 限制");
+      }
+      item.name = prepared.filename;
+      item.statusText = `上传中 ${fmtBytes(prepared.blob.size)}`;
+      renderAttachments();
+
+      const uploadUrl = `/api/conversations/${encodeURIComponent(targetConvId)}/upload-raw?filename=${encodeURIComponent(prepared.filename)}`;
+      const res = await fetch(uploadUrl, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": prepared.blob.type || "application/octet-stream" },
+        body: prepared.blob,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (item.cancelled) return;
+
+      const f = data.file;
+      item.name = f.name;
+      item.path = f.path;
+      item.isImage = !!f.is_image;
+      item.uploading = false;
+      item.statusText = "";
+      renderAttachments();
+
+      if (prepared.compressed && origSize > prepared.blob.size) {
+        showToast(`已极速上传 ${f.name}（${fmtBytes(origSize)} → ${fmtBytes(prepared.blob.size)}）`);
+      } else {
+        showToast(`已上传 ${f.name}`);
+      }
+    } catch (err) {
+      const idx = state.attachments.indexOf(item);
+      if (idx >= 0) state.attachments.splice(idx, 1);
+      renderAttachments();
+      showToast(`上传失败：${err.message}`);
+    }
   }
 
   async function uploadBrowserFiles(fileList) {
@@ -1544,32 +1694,16 @@
       showToast("请先选择一个会话再上传附件");
       return;
     }
-    for (const file of Array.from(fileList)) {
-      if (file.size > 20 * 1024 * 1024) {
-        showToast(`${file.name} 超过 20MB 限制`);
-        continue;
+    const targetConvId = state.activeId;
+    const files = Array.from(fileList).filter((file) => {
+      if (file.size > 35 * 1024 * 1024) {
+        showToast(`${file.name} 超过 35MB 上限`);
+        return false;
       }
-      showToast(`正在上传 ${file.name}...`);
-      try {
-        const b64 = await fileToBase64(file);
-        const res = await api(`/api/conversations/${encodeURIComponent(state.activeId)}/upload`, {
-          method: "POST",
-          body: JSON.stringify({ filename: file.name, data_base64: b64 }),
-        });
-        const f = res.file;
-        state.attachments.push({
-          name: f.name,
-          path: f.path,
-          isImage: !!f.is_image,
-          previewUrl: f.is_image ? URL.createObjectURL(file) : "",
-          kind: "uploaded",
-        });
-        renderAttachments();
-        showToast(`已上传 ${f.name}`);
-      } catch (err) {
-        showToast("上传失败：" + err.message);
-      }
-    }
+      return true;
+    });
+    // 多图/多文件并行压缩并原生二进制并发上传
+    await Promise.all(files.map((file) => uploadSingleAttachment(file, targetConvId)));
   }
 
   function fmtBytes(n) {
@@ -2186,6 +2320,10 @@
     e.preventDefault();
     const rawText = promptInput.value.trim();
     if ((!rawText && !state.attachments.length) || !state.activeId) return;
+    if (state.attachments.some((a) => a.uploading)) {
+      showToast("附件正在极速上传中，请稍候 1 秒...");
+      return;
+    }
 
     let finalPrompt = rawText;
     if (state.attachments.length) {

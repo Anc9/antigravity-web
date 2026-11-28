@@ -458,11 +458,12 @@ def read_local_file(
     }
 
 
-def save_uploaded_file(conv_id: str, filename: str, data_b64: str) -> dict[str, Any]:
-    """将手机/网页上传的文件保存到该会话的 `.user_uploaded/` 目录（与桌面端路径规范一致）。"""
+def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+    """将原生字节流直接保存到该会话的 `.user_uploaded/` 目录（零 Base64 膨胀）。"""
     if not UUID_RE.match(conv_id):
         raise ValueError("非法会话 ID")
-    raw_bytes = base64.b64decode(data_b64, validate=False)
+    if not raw_bytes:
+        raise ValueError("文件内容为空")
     if len(raw_bytes) > 20 * 1024 * 1024:
         raise ValueError("单个文件不能超过 20 MB")
     safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", Path(filename or "upload.bin").name).strip(" .") or "upload.bin"
@@ -478,6 +479,12 @@ def save_uploaded_file(conv_id: str, filename: str, data_b64: str) -> dict[str, 
         "size": len(raw_bytes),
         "is_image": ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"),
     }
+
+
+def save_uploaded_file(conv_id: str, filename: str, data_b64: str) -> dict[str, Any]:
+    """兼容旧版 Base64 JSON 上传接口，复用原生字节落盘逻辑。"""
+    raw_bytes = base64.b64decode(data_b64, validate=False)
+    return save_uploaded_bytes(conv_id, filename, raw_bytes)
 
 
 def load_config() -> dict[str, str]:
@@ -1957,6 +1964,31 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
             authed, _ = self._is_authenticated(qs)
             if not authed:
                 self._send_json(401, {"error": "未登录或口令已失效"})
+                return
+
+            # 原生二进制极速直传（避免 Base64 33% 膨胀与大 JSON 序列化，显著提速移动端传图）
+            m_up_raw = re.fullmatch(r"/api/conversations/([^/]+)/upload-raw", path)
+            if m_up_raw:
+                cid = m_up_raw.group(1)
+                fname = urllib.parse.unquote(
+                    (qs.get("filename") or [self.headers.get("X-Filename") or "upload.bin"])[0]
+                )
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    clen = 0
+                if clen <= 0:
+                    self._send_json(400, {"error": "文件内容为空"})
+                    return
+                if clen > 20 * 1024 * 1024:
+                    self._send_json(413, {"error": "单个文件不能超过 20 MB"})
+                    return
+                try:
+                    raw_bytes = self.rfile.read(clen)
+                    saved = save_uploaded_bytes(cid, fname, raw_bytes)
+                    self._send_json(200, {"ok": True, "file": saved})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
 
             try:
