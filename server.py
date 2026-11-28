@@ -64,6 +64,15 @@ MSG_TAG_RE = re.compile(
 _META_CACHE_LOCK = threading.Lock()
 _META_CACHE: dict[str, tuple[float, str, Optional[bool]]] = {}
 
+# 会话实时运行状态短缓存（conv_id -> (ts, run_state)），避免高频 SSE/轮询压垮 LS
+_RUN_STATE_LOCK = threading.Lock()
+_RUN_STATE_CACHE: dict[str, tuple[float, str]] = {}
+
+# 活跃 SSE 连接计数保护
+_SSE_LOCK = threading.Lock()
+_SSE_ACTIVE_COUNT = 0
+MAX_SSE_CONNECTIONS = 24
+
 # 模型列表缓存（ts, list[{"id", "label"}]）
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
@@ -845,42 +854,370 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
     return result
 
 
+def _get_conv_run_state(
+    conv_id: str,
+    tpath: Optional[Path],
+    ls_item: Optional[dict[str, Any]] = None,
+    ttl: float = 0.8,
+) -> str:
+    """获取会话实时运行状态（带短 TTL 缓存，支持高频 SSE / 轮询）。"""
+    now = time.time()
+    run_state = ""
+    if ls_item is not None:
+        run_state = str((ls_item.get("state") or {}).get("runState") or "")
+        if run_state:
+            with _RUN_STATE_LOCK:
+                _RUN_STATE_CACHE[conv_id] = (now, run_state)
+    else:
+        with _RUN_STATE_LOCK:
+            cached = _RUN_STATE_CACHE.get(conv_id)
+        if cached and (now - cached[0]) < ttl:
+            run_state = cached[1]
+        else:
+            fetched = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=2) or {}
+            run_state = str((fetched.get("state") or {}).get("runState") or "")
+            with _RUN_STATE_LOCK:
+                _RUN_STATE_CACHE[conv_id] = (now, run_state)
+
+    if not run_state and tpath is not None:
+        try:
+            run_state = "RUN_STATE_RUNNING" if (now - tpath.stat().st_mtime < 5.0) else "RUN_STATE_IDLE"
+        except OSError:
+            run_state = "RUN_STATE_IDLE"
+    return run_state or "RUN_STATE_IDLE"
+
+
+def compute_conv_version(conv_id: str, tpath: Optional[Path], run_state: str) -> str:
+    """生成包含日志文件 mtime/size 与实时运行态的复合版本号，避免状态变化被缓存跳过。"""
+    if tpath is not None:
+        try:
+            st = tpath.stat()
+            return f"{int(st.st_mtime_ns)}:{st.st_size}:{run_state}"
+        except OSError:
+            pass
+    return f"0:0:{run_state}"
+
+
+def _short_basename(raw_path: str) -> str:
+    """提取路径末尾文件名（兼容 Windows/POSIX 分隔符）。"""
+    p = str(raw_path or "").strip().strip('"').strip("'")
+    if not p:
+        return ""
+    norm = p.replace("\\", "/").rstrip("/")
+    return norm.rsplit("/", 1)[-1] or norm
+
+
+def _parse_tc_args(tc: dict[str, Any]) -> dict[str, Any]:
+    raw = tc.get("arguments")
+    if raw is None:
+        raw = tc.get("args")
+    if raw is None:
+        raw = tc.get("input")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _format_tool_call(tc: dict[str, Any], created: str) -> Optional[dict[str, Any]]:
+    """将底层工具调用语义化为与桌面端一致的可读动作对象。"""
+    name = str(tc.get("name") or tc.get("tool") or "").strip()
+    if not name:
+        return None
+    args = _parse_tc_args(tc)
+
+    # 桌面端内置焦点/步骤工具：不作为噪音工具名刷屏，转为实时焦点与步骤清单
+    if name == "update_focus":
+        focus = str(args.get("focus") or "").strip()
+        return {"kind": "focus", "focus": focus} if focus else None
+
+    if name == "update_steps":
+        raw_steps = args.get("steps")
+        if isinstance(raw_steps, list):
+            clean_steps: list[dict[str, str]] = []
+            for s in raw_steps[:12]:
+                if isinstance(s, dict) and s.get("title"):
+                    clean_steps.append(
+                        {
+                            "title": str(s.get("title") or "").strip(),
+                            "status": str(s.get("status") or "pending").strip(),
+                        }
+                    )
+            if clean_steps:
+                return {"kind": "steps", "steps": clean_steps}
+        return None
+
+    tool_summary = str(args.get("toolSummary") or "").strip()
+
+    if name == "read_file":
+        fpath = str(args.get("Path") or args.get("path") or "").strip()
+        base = _short_basename(fpath) or "文件"
+        s_ln = args.get("StartLine")
+        e_ln = args.get("EndLine")
+        detail = f"L{s_ln}-L{e_ln}" if (s_ln and e_ln) else (f"L{s_ln}+" if s_ln else "")
+        return {
+            "kind": "tool",
+            "action": "read",
+            "label": f"读取 {base}",
+            "detail": detail,
+            "file": fpath,
+            "created_at": created,
+        }
+
+    if name in ("edit_file", "write_file"):
+        fpath = str(args.get("Path") or args.get("path") or "").strip()
+        base = _short_basename(fpath) or "文件"
+        verb = "编辑" if name == "edit_file" else "写入"
+        return {
+            "kind": "tool",
+            "action": "edit",
+            "label": f"{verb} {base}",
+            "detail": "",
+            "file": fpath,
+            "created_at": created,
+        }
+
+    if name.endswith("apply_edits"):
+        edits = args.get("edits") if isinstance(args.get("edits"), list) else []
+        cwd = str(args.get("cwd") or "").strip()
+        files: list[str] = []
+        full_paths: list[str] = []
+        for ed in edits:
+            if isinstance(ed, dict) and ed.get("path"):
+                ep = str(ed["path"]).strip()
+                files.append(_short_basename(ep))
+                if cwd and not (ep.startswith("/") or (len(ep) > 2 and ep[1] == ":")):
+                    full_paths.append(str(Path(cwd) / ep))
+                else:
+                    full_paths.append(ep)
+        label_files = ", ".join(files[:3]) + (f" 等 {len(files)} 个文件" if len(files) > 3 else "")
+        return {
+            "kind": "tool",
+            "action": "edit",
+            "label": f"编辑 {label_files}" if label_files else (tool_summary or "批量编辑文件"),
+            "detail": tool_summary if label_files else "",
+            "file": full_paths[0] if len(full_paths) == 1 else "",
+            "created_at": created,
+        }
+
+    if name.endswith("quick_outline") or name.endswith("read_slices"):
+        paths = args.get("paths") or args.get("outlines") or []
+        cnt = len(paths) if isinstance(paths, list) else 0
+        label = f"浏览代码结构（{cnt} 个文件）" if cnt else (tool_summary or "浏览代码结构")
+        detail = ", ".join(_short_basename(str(x)) for x in paths[:4]) if isinstance(paths, list) and paths else ""
+        return {
+            "kind": "tool",
+            "action": "read",
+            "label": label,
+            "detail": detail,
+            "created_at": created,
+        }
+
+    if name.endswith("batch_search"):
+        queries = args.get("queries") if isinstance(args.get("queries"), list) else []
+        pats = [str(q.get("pattern") or "")[:24] for q in queries[:2] if isinstance(q, dict) and q.get("pattern")]
+        label = f"检索代码 · {tool_summary}" if tool_summary else (f"检索代码 · {', '.join(pats)}" if pats else "检索代码")
+        return {
+            "kind": "tool",
+            "action": "search",
+            "label": label,
+            "detail": ", ".join(pats) if tool_summary and pats else "",
+            "created_at": created,
+        }
+
+    if name == "run_command":
+        cmd = str(args.get("CommandLine") or "").strip()
+        first_line = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
+        label = f"运行命令 · {tool_summary}" if tool_summary else f"运行命令 · {first_line[:44]}"
+        return {
+            "kind": "tool",
+            "action": "cmd",
+            "label": label,
+            "detail": first_line[:120] if tool_summary and first_line else "",
+            "created_at": created,
+        }
+
+    if name.endswith("run_checks"):
+        cmds = args.get("commands") if isinstance(args.get("commands"), list) else []
+        label = f"并行检查 · {tool_summary}" if tool_summary else f"并行检查（{len(cmds)} 项）"
+        return {
+            "kind": "tool",
+            "action": "cmd",
+            "label": label,
+            "detail": "",
+            "created_at": created,
+        }
+
+    if name == "search_web":
+        q = str(args.get("query") or "").strip()
+        return {
+            "kind": "tool",
+            "action": "search",
+            "label": f"联网搜索 · {q[:42]}" if q else "联网搜索",
+            "detail": "",
+            "created_at": created,
+        }
+
+    if name == "invoke_subagent":
+        role = str(args.get("Role") or args.get("TypeName") or "子代理").strip()
+        return {
+            "kind": "tool",
+            "action": "agent",
+            "label": f"委派子代理 · {role}",
+            "detail": "",
+            "created_at": created,
+        }
+
+    if name == "send_message":
+        return {
+            "kind": "tool",
+            "action": "agent",
+            "label": "与子代理通信",
+            "detail": "",
+            "created_at": created,
+        }
+
+    short_name = name.replace("mcp_agy-fast_fast_", "")
+    return {
+        "kind": "tool",
+        "action": "other",
+        "label": f"{short_name} · {tool_summary}" if tool_summary else short_name,
+        "detail": "",
+        "created_at": created,
+    }
+
+
+def _summarize_trace(trace: list[dict[str, Any]], focus_hint: str = "", is_live: bool = False, live_phase: str = "") -> str:
+    """为折叠轨迹生成类似官方桌面端的自然语言摘要标题。"""
+    if is_live:
+        if live_phase == "thinking":
+            return focus_hint or "正在思考与生成回复"
+        if focus_hint:
+            return focus_hint
+        for item in reversed(trace):
+            if item.get("kind") == "tool" and item.get("label"):
+                return str(item["label"])
+        return "正在执行任务"
+
+    if focus_hint:
+        return focus_hint
+
+    tool_items = [t for t in trace if t.get("kind") == "tool"]
+    think_items = [t for t in trace if t.get("kind") == "think"]
+    retry_items = [t for t in trace if t.get("kind") == "retry"]
+
+    if not tool_items:
+        if think_items:
+            return "思考过程"
+        if retry_items:
+            return f"网络重试记录（{len(retry_items)} 次）"
+        return f"执行轨迹 · {len(trace)} 步"
+
+    if len(tool_items) == 1:
+        return str(tool_items[0].get("label") or "工具调用")
+
+    actions = {str(t.get("action") or "other") for t in tool_items}
+    edit_cnt = sum(1 for t in tool_items if t.get("action") == "edit")
+    read_cnt = sum(1 for t in tool_items if t.get("action") in ("read", "search"))
+    cmd_cnt = sum(1 for t in tool_items if t.get("action") == "cmd")
+
+    if actions <= {"read", "search"}:
+        return f"查阅了 {read_cnt} 处代码与文件"
+    if actions == {"edit"}:
+        return f"编辑了 {edit_cnt} 个文件"
+    if actions == {"cmd"}:
+        return f"执行了 {cmd_cnt} 项命令与检查"
+    if edit_cnt > 0 and cmd_cnt > 0:
+        return f"编辑代码并运行验证 · {len(tool_items)} 步"
+    if edit_cnt > 0:
+        return f"查阅并编辑了 {edit_cnt} 处文件 · {len(tool_items)} 步"
+    if cmd_cnt > 0:
+        return f"查阅代码并执行检查 · {len(tool_items)} 步"
+    return f"执行了 {len(tool_items)} 项操作"
+
+
 def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
     """
-    将本地 transcript 解析为面向聊天 UI 的干净消息流：
+    将本地 transcript 解析为 1:1 复刻桌面端实时体验的消息流：
     - user 消息：来自桌面端 USER_INPUT 或外部注入消息；
-    - assistant 消息：聚合同一轮中的思考、工具调用摘要与最终文本回复；
-    - error 消息：明确标出错误提示。
+    - assistant 消息：不再隐藏带 tool_calls 的中间进度说明文字！按真实时间线交替输出
+      「折叠思考/工具行 ↔ 实时进度正文 ↔ 折叠工具行 ↔ 最终答复」，并精确推算当前活跃步骤、
+      实时计时起点与 update_steps 进度清单。
     """
     tpath = resolve_transcript(conv_id)
-    ls_item = call_ls_service("GetConversation", {"conversationId": conv_id}) or {}
+    ls_item = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=2) or {}
     ann = ls_item.get("annotations") or {}
     st = ls_item.get("state") or {}
     title = (ann.get("title") or "").strip() or (st.get("summary") or "").strip() or fetch_title_via_agentapi(conv_id)
+    run_state = _get_conv_run_state(conv_id, tpath, ls_item=ls_item)
 
     if not tpath:
+        msgs_empty: list[dict[str, Any]] = []
+        if run_state == "RUN_STATE_RUNNING":
+            msgs_empty.append(
+                {
+                    "id": "live-thinking",
+                    "role": "assistant",
+                    "content": "",
+                    "pending": True,
+                    "live_phase": "thinking",
+                    "trace": [],
+                    "trace_title": "正在思考与生成回复",
+                    "started_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "created_at": "",
+                    "step_index": 999999,
+                }
+            )
         return {
             "id": conv_id,
             "title": title or f"会话 {conv_id[:8]}",
-            "run_state": st.get("runState", "RUN_STATE_IDLE"),
-            "version": "0:0",
-            "messages": [],
+            "run_state": run_state,
+            "current_model": "",
+            "current_model_label": resolve_model_label(""),
+            "version": compute_conv_version(conv_id, None, run_state),
+            "messages": msgs_empty,
+            "active_steps": [],
+            "live_focus": "",
+            "total_messages": len(msgs_empty),
         }
 
-    try:
-        stat = tpath.stat()
-        version = f"{int(stat.st_mtime_ns)}:{stat.st_size}"
-    except OSError:
-        version = "0:0"
+    version = compute_conv_version(conv_id, tpath, run_state)
 
     messages: list[dict[str, Any]] = []
-    cur_trace: list[dict[str, str]] = []
+    cur_trace: list[dict[str, Any]] = []
+    cur_focus = ""
+    cur_steps: list[dict[str, str]] = []
+    pending_tool_count = 0
+    received_tool_results = 0
+    last_planner_ts = ""
+    last_event_ts = ""
+    last_user_ts = ""
+    last_model = ""
 
-    def flush_trace_into(msg: dict[str, Any]) -> None:
-        nonlocal cur_trace
+    def flush_orphan_trace(tag_step: int) -> None:
+        """在新用户消息前收口上一轮残留的无正文轨迹。"""
+        nonlocal cur_trace, cur_focus
         if cur_trace:
-            msg["trace"] = cur_trace
+            messages.append(
+                {
+                    "id": f"tr-{tag_step}",
+                    "role": "assistant",
+                    "content": "",
+                    "intermediate": True,
+                    "trace": cur_trace,
+                    "trace_title": _summarize_trace(cur_trace, cur_focus, is_live=False),
+                    "created_at": str(cur_trace[-1].get("created_at") or ""),
+                    "step_index": tag_step,
+                }
+            )
             cur_trace = []
+            cur_focus = ""
 
     try:
         with open(tpath, "r", encoding="utf-8", errors="replace") as f:
@@ -898,6 +1235,8 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                 rtype = rec.get("type", "")
                 step_idx = rec.get("step_index", 0)
                 created = str(rec.get("created_at") or "")
+                if created:
+                    last_event_ts = created
 
                 if rtype == "USER_INPUT":
                     txt = clean_user_text(str(rec.get("content") or ""))
@@ -905,7 +1244,11 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                         continue
                     if not title:
                         title = txt.replace("\n", " ")[:48]
-                    cur_trace = []
+                    flush_orphan_trace(step_idx)
+                    cur_steps = []
+                    pending_tool_count = 0
+                    received_tool_results = 0
+                    last_user_ts = created
                     messages.append(
                         {
                             "id": f"u-{step_idx}",
@@ -919,7 +1262,11 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                 elif rtype == "SYSTEM_MESSAGE":
                     ext_txt = extract_external_system_user_msg(str(rec.get("content") or ""))
                     if ext_txt:
-                        cur_trace = []
+                        flush_orphan_trace(step_idx)
+                        cur_steps = []
+                        pending_tool_count = 0
+                        received_tool_results = 0
+                        last_user_ts = created
                         messages.append(
                             {
                                 "id": f"ext-{step_idx}",
@@ -930,77 +1277,158 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                                 "step_index": step_idx,
                             }
                         )
+                elif rtype == "GENERIC":
+                    # 每个 GENERIC 对应一条工具返回结果，用于精准判断当前工具是否执行完毕
+                    received_tool_results += 1
                 elif rtype == "PLANNER_RESPONSE":
                     content = str(rec.get("content") or "").strip()
                     thinking = str(rec.get("thinking") or "").strip()
                     tool_calls = rec.get("tool_calls") or rec.get("toolCalls") or []
                     err_text = str(rec.get("error") or "").strip()
+                    rec_model = str(rec.get("model") or "").strip()
+                    if rec_model:
+                        last_model = rec_model
 
-                    if tool_calls:
-                        # 带工具调用的中间步骤归入折叠轨迹，不刷屏主对话
-                        names: list[str] = []
-                        for tc in tool_calls:
-                            if isinstance(tc, dict):
-                                names.append(str(tc.get("name") or tc.get("tool") or "tool"))
-                        cur_trace.append(
-                            {
-                                "kind": "tool",
-                                "label": ", ".join(names[:4]) or "工具调用",
-                                "detail": content[:300] or thinking[:240],
-                            }
-                        )
-                    elif content:
+                    step_focus = ""
+                    real_tools: list[dict[str, Any]] = []
+                    for tc in tool_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        parsed_tc = _format_tool_call(tc, created)
+                        if not parsed_tc:
+                            continue
+                        if parsed_tc.get("kind") == "focus":
+                            step_focus = str(parsed_tc.get("focus") or "")
+                        elif parsed_tc.get("kind") == "steps":
+                            cur_steps = parsed_tc.get("steps") or []
+                        else:
+                            real_tools.append(parsed_tc)
+
+                    if content:
+                        # 1:1 复刻桌面端：只要本步有可见正文（无论是过程进度说明还是最终回复），立刻直接输出！
+                        if thinking:
+                            cur_trace.append(
+                                {
+                                    "kind": "think",
+                                    "label": "思考过程",
+                                    "detail": thinking[:800],
+                                    "created_at": created,
+                                }
+                            )
+                        if err_text:
+                            cur_trace.append(
+                                {
+                                    "kind": "retry",
+                                    "label": "执行重试",
+                                    "detail": err_text[:240],
+                                    "created_at": created,
+                                }
+                            )
+
                         item: dict[str, Any] = {
                             "id": f"a-{step_idx}",
                             "role": "assistant",
                             "content": content,
+                            "intermediate": bool(tool_calls),
                             "created_at": created,
                             "step_index": step_idx,
-                            "model": str(rec.get("model") or ""),
+                            "model": rec_model,
                         }
-                        if thinking:
-                            cur_trace.append({"kind": "think", "label": "思考摘要", "detail": thinking[:500]})
-                        if err_text:
-                            cur_trace.append({"kind": "retry", "label": "执行重试", "detail": err_text[:240]})
-                        flush_trace_into(item)
+                        if cur_trace:
+                            item["trace"] = cur_trace
+                            item["trace_title"] = _summarize_trace(cur_trace, cur_focus, is_live=False)
+                            cur_trace = []
                         messages.append(item)
-                    elif err_text:
-                        cur_trace.append({"kind": "retry", "label": "执行重试", "detail": err_text[:240]})
+
+                        # 本步紧随正文发出的工具调用，开一组新轨迹挂在这段文字下方
+                        cur_focus = step_focus
+                        if real_tools:
+                            cur_trace.extend(real_tools)
+                        pending_tool_count = len(tool_calls)
+                        received_tool_results = 0
+                        last_planner_ts = created
+                    else:
+                        # 无正文的纯工具/思考步：顺延合并到同一折叠轨迹块，避免页面碎裂
+                        if step_focus:
+                            cur_focus = step_focus
+                        if thinking:
+                            cur_trace.append(
+                                {
+                                    "kind": "think",
+                                    "label": "思考过程",
+                                    "detail": thinking[:600],
+                                    "created_at": created,
+                                }
+                            )
+                        if real_tools:
+                            cur_trace.extend(real_tools)
+                        if err_text:
+                            cur_trace.append(
+                                {
+                                    "kind": "retry",
+                                    "label": "执行重试",
+                                    "detail": err_text[:240],
+                                    "created_at": created,
+                                }
+                            )
+                        if tool_calls:
+                            pending_tool_count = len(tool_calls)
+                            received_tool_results = 0
+                            last_planner_ts = created
                 elif rtype == "ERROR_MESSAGE":
                     err_txt = str(rec.get("error") or "").strip()
                     if err_txt:
-                        # API 自动重试/网络抖动报错归入默认折叠轨迹，不再在主对话流弹出刺眼红框
-                        cur_trace.append({"kind": "retry", "label": "网络重试记录", "detail": err_txt[:300]})
+                        cur_trace.append(
+                            {
+                                "kind": "retry",
+                                "label": "网络重试记录",
+                                "detail": err_txt[:300],
+                                "created_at": created,
+                            }
+                        )
     except OSError:
         pass
 
-    # 如果当前正在跑工具、最后一条还没有最终文字答复，把进行中的轨迹挂成一条状态消息
+    is_running = run_state == "RUN_STATE_RUNNING"
+
+    # 若本轮仍在运行中，判断当前精确阶段：正在执行工具 vs 工具刚返回正在思考出字
+    tools_in_flight = pending_tool_count > 0 and received_tool_results < pending_tool_count
+    live_phase = "tool" if tools_in_flight else "thinking"
+    live_started_at = (last_planner_ts if tools_in_flight else (last_event_ts or last_planner_ts or last_user_ts))
+
     if cur_trace:
         messages.append(
             {
                 "id": "live-trace",
                 "role": "assistant",
                 "content": "",
-                "pending": True,
+                "intermediate": True,
+                "pending": is_running,
+                "live_phase": live_phase if is_running else "",
                 "trace": cur_trace,
+                "trace_title": _summarize_trace(cur_trace, cur_focus, is_live=is_running, live_phase=live_phase),
+                "started_at": live_started_at if is_running else "",
+                "created_at": str(cur_trace[-1].get("created_at") or ""),
+                "step_index": 999999,
+            }
+        )
+    elif is_running:
+        # 刚发完消息或刚吐完一段正文、正等待下一步思考/出字，补一条实时思考计时指示器
+        messages.append(
+            {
+                "id": "live-thinking",
+                "role": "assistant",
+                "content": "",
+                "intermediate": True,
+                "pending": True,
+                "live_phase": "thinking",
+                "trace": [],
+                "trace_title": cur_focus or "正在思考与生成回复",
+                "started_at": live_started_at or datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "created_at": "",
                 "step_index": 999999,
             }
         )
-
-    run_state = st.get("runState", "")
-    if not run_state:
-        try:
-            run_state = "RUN_STATE_RUNNING" if (time.time() - tpath.stat().st_mtime < 5.0) else "RUN_STATE_IDLE"
-        except OSError:
-            run_state = "RUN_STATE_IDLE"
-
-    # 提取该会话最近一条实际使用的模型
-    last_model = ""
-    for m_item in reversed(messages):
-        if m_item.get("model"):
-            last_model = str(m_item["model"])
-            break
 
     return {
         "id": conv_id,
@@ -1009,7 +1437,9 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
         "current_model": last_model,
         "current_model_label": resolve_model_label(last_model),
         "version": version,
-        "messages": messages[-160:],  # 防止超长历史撑爆手机内存
+        "messages": messages[-240:],
+        "active_steps": cur_steps,
+        "live_focus": cur_focus if is_running else "",
         "total_messages": len(messages),
     }
 
@@ -1301,6 +1731,66 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 )
                 return
 
+            m_sse = re.fullmatch(r"/api/conversations/([^/]+)/stream", path)
+            if m_sse:
+                global _SSE_ACTIVE_COUNT
+                cid = m_sse.group(1)
+                if not UUID_RE.match(cid):
+                    self._send_json(400, {"error": "非法会话 ID"})
+                    return
+                with _SSE_LOCK:
+                    if _SSE_ACTIVE_COUNT >= MAX_SSE_CONNECTIONS:
+                        self._send_json(429, {"error": "实时通道连接已满，请降级短轮询"})
+                        return
+                    _SSE_ACTIVE_COUNT += 1
+                try:
+                    last_ver = (qs.get("version") or [""])[0]
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-transform")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+
+                    started = time.monotonic()
+                    last_ping = started
+                    last_state_check = 0.0
+                    cached_run_state = ""
+
+                    # 最长保活 4 分钟后优雅断开，由浏览器 EventSource 自动带最新 version 无缝重连
+                    while (time.monotonic() - started) < 240.0:
+                        now_mono = time.monotonic()
+                        tpath = resolve_transcript(cid)
+                        if not cached_run_state or (now_mono - last_state_check) >= 1.2:
+                            cached_run_state = _get_conv_run_state(cid, tpath, ttl=0.8)
+                            last_state_check = now_mono
+
+                        cur_ver = compute_conv_version(cid, tpath, cached_run_state)
+                        if cur_ver != last_ver:
+                            data = parse_conversation_messages(cid)
+                            last_ver = str(data.get("version") or cur_ver)
+                            cached_run_state = str(data.get("run_state") or cached_run_state)
+                            last_state_check = now_mono
+                            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                            self.wfile.write(b"event: update\ndata: " + body + b"\n\n")
+                            self.wfile.flush()
+                            last_ping = now_mono
+                        elif (now_mono - last_ping) >= 15.0:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                            last_ping = now_mono
+
+                        # 文件落盘毫秒级监听：运行中 220ms，空闲时 450ms，纯 os.stat 几乎零 CPU
+                        time.sleep(0.22 if cached_run_state == "RUN_STATE_RUNNING" else 0.45)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    with _SSE_LOCK:
+                        _SSE_ACTIVE_COUNT = max(0, _SSE_ACTIVE_COUNT - 1)
+                return
+
             m = re.fullmatch(r"/api/conversations/([^/]+)", path)
             if m:
                 cid = m.group(1)
@@ -1309,15 +1799,12 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                     return
                 since_ver = (qs.get("version") or [""])[0]
                 tpath = resolve_transcript(cid)
-                if since_ver and tpath:
-                    try:
-                        st = tpath.stat()
-                        cur_ver = f"{int(st.st_mtime_ns)}:{st.st_size}"
-                        if cur_ver == since_ver:
-                            self._send_json(200, {"unchanged": True, "version": cur_ver})
-                            return
-                    except OSError:
-                        pass
+                if since_ver:
+                    run_state = _get_conv_run_state(cid, tpath, ttl=0.8)
+                    cur_ver = compute_conv_version(cid, tpath, run_state)
+                    if cur_ver == since_ver:
+                        self._send_json(200, {"unchanged": True, "version": cur_ver})
+                        return
                 data = parse_conversation_messages(cid)
                 self._send_json(200, data)
                 return

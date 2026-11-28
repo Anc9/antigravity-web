@@ -897,6 +897,14 @@ html, body {
 .ghost-act-btn:hover { color: var(--text-2); background: var(--surface-2); }
 
 /* AI 回复：极简无头像 + 24px 专栏内缩（外层 16px + 本层 8px） */
+.msg.assistant + .msg.assistant { margin-top: -12px; }
+.msg.assistant.trace-only + .msg.assistant { margin-top: -14px; }
+.msg.msg-fresh { animation: msgFadeIn 0.24s cubic-bezier(0.22, 1, 0.36, 1) both; }
+@keyframes msgFadeIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
 .assistant-wrap {
   display: flex;
   flex-direction: column;
@@ -921,22 +929,24 @@ html, body {
   line-height: 1.6;
 }
 
-/* 官方极简纯文字思考/工具折叠行（无边框无胶囊） */
+/* 官方极简纯文字思考/工具折叠行（无边框无胶囊，带实时运行秒表） */
 .trace-details {
-  margin: 2px 0 14px;
+  margin: 2px 0 10px;
   border: none;
   background: transparent;
 }
+.msg.trace-only .trace-details { margin-bottom: 2px; }
 .trace-details summary {
   list-style: none;
   cursor: pointer;
   padding: 2px 0;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 400;
   line-height: 22px;
   color: var(--muted);
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
   user-select: none;
   transition: color 0.12s;
@@ -944,6 +954,28 @@ html, body {
 .trace-details summary::-webkit-details-marker { display: none; }
 .trace-details summary:hover { color: var(--text-2); }
 .trace-details.live summary {
+  color: var(--text-2);
+  animation: tracePulse 2s ease-in-out infinite;
+}
+.trace-count-badge {
+  font-size: 12px;
+  color: var(--muted);
+  opacity: 0.8;
+}
+.live-elapsed {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  margin-left: 2px;
+}
+.live-thinking-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 14px;
+  line-height: 22px;
   color: var(--text-2);
   animation: tracePulse 2s ease-in-out infinite;
 }
@@ -977,7 +1009,7 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 240px;
+  max-height: 260px;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -990,6 +1022,107 @@ html, body {
   overflow-wrap: anywhere;
 }
 .trace-row strong { color: var(--text-2); font-weight: 500; }
+.trace-file-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--chip-link, #7ab7ff);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.trace-file-btn:hover { text-decoration: underline; }
+.trace-detail-sub {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+/* 官方同款实时步骤清单微卡片（update_steps 同步） */
+.steps-card-wrap {
+  max-width: var(--content-max);
+  width: 100%;
+  margin: -6px auto 0;
+  padding: 0 8px;
+}
+.steps-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.steps-card summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-2);
+  user-select: none;
+}
+.steps-card summary::-webkit-details-marker { display: none; }
+.steps-card summary:hover { background: var(--surface-2); }
+.steps-progress-pill {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.steps-progress-pill.all-done {
+  color: var(--green, #34d399);
+  background: rgba(52, 211, 153, 0.12);
+}
+.steps-summary-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.steps-card[open] .trace-chevron { transform: rotate(90deg); }
+.steps-list {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.step-row.done { color: var(--muted); }
+.step-row.in_progress { color: var(--text); font-weight: 500; }
+.step-row.failed { color: var(--red); }
+.step-ic {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+.step-ic.done { color: var(--green, #34d399); }
+.step-ic.pending { color: var(--muted); opacity: 0.6; }
+.step-ic.failed { color: var(--red); }
 
 /* ================= 官方专栏级 Markdown 与雾霾蓝代码排版 ================= */
 .md > :first-child { margin-top: 0; }
