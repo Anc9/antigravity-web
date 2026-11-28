@@ -303,8 +303,44 @@ def _parse_path_and_lines(raw_path: str, start_line: int = 0, end_line: int = 0)
     return s.strip(), max(0, int(start_line or 0)), max(0, int(end_line or 0))
 
 
-def read_local_file(req_path: str, start_line: int = 0, end_line: int = 0) -> dict[str, Any]:
-    """安全只读预览电脑本地文件（支持代码行号定位、Markdown、图片与目录跳转）。"""
+def _extract_diff_files(all_lines: list[str]) -> list[dict[str, Any]]:
+    """快速扫描 Unified/SVN Patch，提取每个改动文件的起止行号与 +N/-M 增删统计。"""
+    files: list[dict[str, Any]] = []
+    cur: Optional[dict[str, Any]] = None
+    total = len(all_lines)
+    for idx, ln in enumerate(all_lines, start=1):
+        new_path = ""
+        if ln.startswith("Index: "):
+            new_path = ln[7:].strip()
+        elif ln.startswith("diff --git "):
+            parts = ln.split()
+            if len(parts) >= 4:
+                new_path = parts[3].removeprefix("b/")
+        if new_path:
+            if cur is not None:
+                cur["end_line"] = idx - 1
+                files.append(cur)
+            short_name = new_path.replace("\\", "/").split("/")[-1] or new_path
+            cur = {"name": short_name, "path": new_path, "start_line": idx, "end_line": total, "added": 0, "deleted": 0}
+        elif cur is not None:
+            if ln.startswith("+") and not ln.startswith("+++ "):
+                cur["added"] += 1
+            elif ln.startswith("-") and not ln.startswith("--- "):
+                cur["deleted"] += 1
+    if cur is not None:
+        cur["end_line"] = total
+        files.append(cur)
+    return files
+
+
+def read_local_file(
+    req_path: str,
+    start_line: int = 0,
+    end_line: int = 0,
+    offset: int = 0,
+    limit: int = 0,
+) -> dict[str, Any]:
+    """安全只读预览电脑本地文件（支持代码行号定位、大文件分页续载、Patch 按文件导航、Markdown 与图片）。"""
     clean_path, hs, he = _parse_path_and_lines(req_path, start_line, end_line)
     if not clean_path:
         raise ValueError("文件路径不能为空")
@@ -352,7 +388,7 @@ def read_local_file(req_path: str, start_line: int = 0, end_line: int = 0) -> di
             "raw_url": raw_url,
         }
 
-    max_bytes = 450 * 1024
+    max_bytes = 5 * 1024 * 1024
     with open(target, "rb") as fb:
         raw_bytes = fb.read(max_bytes + 1)
     byte_truncated = len(raw_bytes) > max_bytes
@@ -368,24 +404,31 @@ def read_local_file(req_path: str, start_line: int = 0, end_line: int = 0) -> di
 
     all_lines = text.splitlines()
     total_lines = len(all_lines)
-    truncated = byte_truncated
+    kind = "markdown" if ext in (".md", ".markdown") else "code"
+    lang = _EXT_LANG_MAP.get(ext, ext.lstrip(".") or "text")
+    diff_files = _extract_diff_files(all_lines) if lang == "diff" else []
 
-    if total_lines > 1200:
-        if hs > 0:
-            v_start = max(1, hs - 120)
-            v_end = min(total_lines, max(he or hs, hs) + 380)
-        else:
-            v_start = 1
-            v_end = 800
-        truncated = True
+    if offset > 0:
+        lim = min(max(limit or 1500, 100), 8000)
+        v_start = max(1, min(offset, max(1, total_lines)))
+        v_end = min(total_lines, v_start + lim - 1)
         view_text = "\n".join(all_lines[v_start - 1 : v_end])
-    else:
+        truncated = byte_truncated or v_start > 1 or v_end < total_lines
+    elif total_lines <= 2500:
         v_start = 1
         v_end = total_lines
         view_text = text
+        truncated = byte_truncated
+    else:
+        if hs > 0:
+            v_start = max(1, hs - 150)
+            v_end = min(total_lines, max(he or hs, hs) + 600)
+        else:
+            v_start = 1
+            v_end = 1500
+        truncated = True
+        view_text = "\n".join(all_lines[v_start - 1 : v_end])
 
-    kind = "markdown" if ext in (".md", ".markdown") else "code"
-    lang = _EXT_LANG_MAP.get(ext, ext.lstrip(".") or "text")
     return {
         "kind": kind,
         "name": target.name,
@@ -399,6 +442,9 @@ def read_local_file(req_path: str, start_line: int = 0, end_line: int = 0) -> di
         "highlight_start": hs,
         "highlight_end": he or hs,
         "truncated": truncated,
+        "has_more_before": v_start > 1,
+        "has_more_after": v_end < total_lines,
+        "diff_files": diff_files,
         "content": view_text,
     }
 
@@ -1337,8 +1383,10 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger):
                 req_p = (qs.get("path") or [""])[0]
                 s_ln = int((qs.get("start") or ["0"])[0] or 0)
                 e_ln = int((qs.get("end") or ["0"])[0] or 0)
+                offset = int((qs.get("offset") or ["0"])[0] or 0)
+                limit = int((qs.get("limit") or ["0"])[0] or 0)
                 try:
-                    self._send_json(200, read_local_file(req_p, s_ln, e_ln))
+                    self._send_json(200, read_local_file(req_p, s_ln, e_ln, offset=offset, limit=limit))
                 except FileNotFoundError as exc:
                     self._send_json(404, {"error": str(exc)})
                 except PermissionError as exc:

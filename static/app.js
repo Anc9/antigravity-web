@@ -1427,8 +1427,8 @@
     }
   }
 
-  // --- 远程电脑文件在线阅读器（代码高亮 + 专业 Diff 视图 + 自动换行 + 行号定位 + Markdown 切换 + 图片预览） ---
-  let fvState = { data: null, mdAsSource: false, wrap: window.innerWidth <= 820 };
+  // --- 远程电脑文件在线阅读器（代码高亮 + 专业 Diff 按文件导航 + 无限分页续载 + 自动换行 + 行号定位） ---
+  let fvState = { data: null, mdAsSource: false, wrap: window.innerWidth <= 820, activeDiffIdx: -1, loadingMore: false };
 
   function classifyDiffLine(lnText) {
     if (/^(Index:|diff --git |--- |\+\+\+ )/.test(lnText)) return "diff-file";
@@ -1439,7 +1439,95 @@
     return "";
   }
 
-  function renderFileViewerBody() {
+  function buildCodeRowsHtml(text, vStart, lang, isDiff, hs, he) {
+    const lines = String(text || "").split("\n");
+    return lines.map((lnText, idx) => {
+      const ln = vStart + idx;
+      const isHl = hs > 0 && ln >= hs && ln <= he;
+      if (isDiff) {
+        const dCls = classifyDiffLine(lnText);
+        return `<tr class="fv-line${dCls ? " " + dCls : ""}${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${escHtml(lnText) || " "}</td></tr>`;
+      }
+      const hlHtml = highlightCode(lnText, lang || "text");
+      return `<tr class="fv-line${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${hlHtml || " "}</td></tr>`;
+    }).join("");
+  }
+
+  async function fetchFileSlice(pathStr, offset, limit) {
+    const qs = `path=${encodeURIComponent(pathStr)}&offset=${offset}&limit=${limit}`;
+    const res = await fetch(`/api/fs/read?${qs}`, { credentials: "same-origin" });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(d.error || `加载失败 (${res.status})`);
+    return d;
+  }
+
+  async function loadMoreFileLines(direction, loadAll = false) {
+    const data = fvState.data;
+    if (!data || fvState.loadingMore) return;
+    fvState.loadingMore = true;
+    try {
+      const wrapEl = $("fv-body").querySelector(".fv-code-wrap");
+      const prevScrollTop = wrapEl ? wrapEl.scrollTop : 0;
+
+      if (direction === "after") {
+        const nextOff = (data.view_end || 0) + 1;
+        const remain = Math.max(1, (data.total_lines || nextOff) - nextOff + 1);
+        const reqLim = loadAll ? Math.min(remain, 8000) : 1500;
+        const chunk = await fetchFileSlice(data.path, nextOff, reqLim);
+        data.content = data.content ? `${data.content}\n${chunk.content}` : chunk.content;
+        data.view_end = chunk.view_end;
+        data.has_more_after = chunk.view_end < (data.total_lines || chunk.total_lines);
+        data.truncated = data.view_start > 1 || data.has_more_after;
+        renderFileViewerBody(true, prevScrollTop);
+        showToast(`已加载至第 ${data.view_end} / ${data.total_lines} 行`);
+      } else if (direction === "before") {
+        const reqLim = loadAll ? Math.min(data.view_start - 1, 8000) : 1500;
+        const nextOff = Math.max(1, data.view_start - reqLim);
+        const actualLim = data.view_start - nextOff;
+        const chunk = await fetchFileSlice(data.path, nextOff, actualLim);
+        data.content = chunk.content ? `${chunk.content}\n${data.content}` : data.content;
+        data.view_start = chunk.view_start;
+        data.has_more_before = chunk.view_start > 1;
+        data.truncated = data.has_more_before || data.has_more_after;
+        renderFileViewerBody(true, prevScrollTop);
+        showToast(`已向上加载至第 ${data.view_start} 行`);
+      }
+    } catch (err) {
+      showToast("加载失败：" + err.message);
+    } finally {
+      fvState.loadingMore = false;
+    }
+  }
+
+  async function selectDiffFileTab(tabIdx) {
+    const data = fvState.data;
+    if (!data || fvState.loadingMore) return;
+    fvState.loadingMore = true;
+    try {
+      fvState.activeDiffIdx = tabIdx;
+      const diffFiles = data.diff_files || [];
+      if (tabIdx < 0) {
+        // 切回全部文件视图
+        const fresh = await fetchFileSlice(data.path, 1, Math.min(data.total_lines || 2500, 2500));
+        fvState.data = fresh;
+        renderFileViewerBody();
+      } else {
+        const f = diffFiles[tabIdx];
+        if (!f) return;
+        const span = Math.max(1, (f.end_line || f.start_line) - f.start_line + 1);
+        const slice = await fetchFileSlice(data.path, f.start_line, Math.min(span, 8000));
+        slice.diff_files = diffFiles;
+        fvState.data = slice;
+        renderFileViewerBody();
+      }
+    } catch (err) {
+      showToast("切换文件失败：" + err.message);
+    } finally {
+      fvState.loadingMore = false;
+    }
+  }
+
+  function renderFileViewerBody(preserveScroll = false, savedScrollTop = 0) {
     const data = fvState.data;
     const body = $("fv-body");
     const modeBtn = $("fv-mode-btn");
@@ -1493,13 +1581,42 @@
       wrapBtn.textContent = fvState.wrap ? "✓ 自动换行" : "自动换行";
     }
 
-    const noticeHtml = data.truncated
-      ? `<div class="fv-notice">文件较大（共 ${data.total_lines} 行，${fmtBytes(data.size)}），当前展示第 ${data.view_start}–${data.view_end} 行</div>`
-      : "";
+    const diffFiles = data.diff_files || [];
+    const isDiff = data.lang === "diff" || /\.(patch|diff)$/i.test(data.name || "");
+    const inSingleDiffFile = isDiff && fvState.activeDiffIdx >= 0 && diffFiles[fvState.activeDiffIdx];
+
+    // Patch 文件目录导航条（单行横向滚动，按文件切换秒看完整改动）
+    let diffNavHtml = "";
+    if (isDiff && diffFiles.length > 1) {
+      const allBtn = `<button type="button" class="fv-diff-tab${fvState.activeDiffIdx < 0 ? " active" : ""}" data-diff-idx="-1">全部 (${diffFiles.length} 文件 · ${data.total_lines}行)</button>`;
+      const fileBtns = diffFiles.map((f, i) =>
+        `<button type="button" class="fv-diff-tab${fvState.activeDiffIdx === i ? " active" : ""}" data-diff-idx="${i}" title="${escHtml(f.path)}">` +
+        `<span>${escHtml(f.name)}</span>` +
+        `${f.added ? `<span class="fv-diff-stat-add">+${f.added}</span>` : ""}` +
+        `${f.deleted ? `<span class="fv-diff-stat-del">-${f.deleted}</span>` : ""}` +
+        `</button>`
+      ).join("");
+      diffNavHtml = `<div class="fv-diff-nav">${allBtn}${fileBtns}</div>`;
+    }
+
+    const hasBefore = !inSingleDiffFile && (data.view_start || 1) > 1;
+    const hasAfter = !inSingleDiffFile && (data.view_end || 0) < (data.total_lines || 0);
+
+    let topNoticeHtml = "";
+    if (hasBefore) {
+      topNoticeHtml =
+        `<div class="fv-notice"><span>当前从第 ${data.view_start} 行开始（共 ${data.total_lines} 行）</span>` +
+        `<button type="button" id="fv-load-prev" class="fv-tbtn">↑ 加载上方 1500 行</button></div>`;
+    } else if (inSingleDiffFile) {
+      const f = diffFiles[fvState.activeDiffIdx];
+      topNoticeHtml =
+        `<div class="fv-notice"><span>${escHtml(f.path)}（第 ${f.start_line}–${f.end_line} 行，+${f.added} / -${f.deleted}）</span>` +
+        `<button type="button" id="fv-back-all-diff" class="fv-tbtn">查看全部</button></div>`;
+    }
 
     if (!showCode) {
       const rendered = renderMarkdown(data.content || "");
-      body.innerHTML = `${noticeHtml}<div class="md">${rendered.html}</div>`;
+      body.innerHTML = `${topNoticeHtml}<div class="md">${rendered.html}</div>`;
       body.scrollTop = 0;
       body.querySelectorAll(".file-chip:not(.conv-ref-chip)").forEach((chip) => {
         chip.addEventListener("click", () => {
@@ -1519,31 +1636,50 @@
       return;
     }
 
-    // 代码 / Patch Diff 视图：按行渲染 + 专业 Diff 红绿配色或语法高亮 + 目标行号居中定位
-    const isDiff = data.lang === "diff" || /\.(patch|diff)$/i.test(data.name || "");
-    const lines = String(data.content || "").split("\n");
     const vStart = data.view_start || 1;
     const hs = data.highlight_start || 0;
     const he = data.highlight_end || hs;
-    const rowsHtml = lines.map((lnText, idx) => {
-      const ln = vStart + idx;
-      const isHl = hs > 0 && ln >= hs && ln <= he;
-      if (isDiff) {
-        const dCls = classifyDiffLine(lnText);
-        return `<tr class="fv-line${dCls ? " " + dCls : ""}${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${escHtml(lnText) || " "}</td></tr>`;
-      }
-      const hlHtml = highlightCode(lnText, data.lang || "text");
-      return `<tr class="fv-line${isHl ? " hl" : ""}" data-ln="${ln}"><td class="fv-ln">${ln}</td><td class="fv-src">${hlHtml || " "}</td></tr>`;
-    }).join("");
+    const rowsHtml = buildCodeRowsHtml(data.content || "", vStart, data.lang || "text", isDiff, hs, he);
 
-    body.innerHTML = `${noticeHtml}<div class="fv-code-wrap${fvState.wrap ? " wrap" : ""}"><table class="fv-code-table"><tbody>${rowsHtml}</tbody></table></div>`;
-    if (hs > 0) {
+    let bottomPagerHtml = "";
+    if (hasAfter) {
+      const remain = (data.total_lines || 0) - (data.view_end || 0);
+      bottomPagerHtml =
+        `<div class="fv-pager">` +
+        `<span>已显示第 ${vStart}–${data.view_end} 行 / 共 ${data.total_lines} 行（剩余 ${remain} 行）</span>` +
+        `<div class="fv-pager-acts">` +
+        `<button type="button" id="fv-load-next" class="fv-tbtn">加载下 1500 行</button>` +
+        `${remain <= 8000 ? `<button type="button" id="fv-load-all" class="fv-tbtn primary">加载全部</button>` : ""}` +
+        `</div></div>`;
+    }
+
+    body.innerHTML =
+      `${diffNavHtml}${topNoticeHtml}` +
+      `<div class="fv-code-wrap${fvState.wrap ? " wrap" : ""}"><table class="fv-code-table"><tbody>${rowsHtml}</tbody></table></div>` +
+      `${bottomPagerHtml}`;
+
+    body.querySelectorAll("[data-diff-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => selectDiffFileTab(Number(btn.dataset.diffIdx)));
+    });
+    const backAll = $("fv-back-all-diff");
+    if (backAll) backAll.addEventListener("click", () => selectDiffFileTab(-1));
+    const prevBtn = $("fv-load-prev");
+    if (prevBtn) prevBtn.addEventListener("click", () => loadMoreFileLines("before", false));
+    const nextBtn = $("fv-load-next");
+    if (nextBtn) nextBtn.addEventListener("click", () => loadMoreFileLines("after", false));
+    const allBtnEl = $("fv-load-all");
+    if (allBtnEl) allBtnEl.addEventListener("click", () => loadMoreFileLines("after", true));
+
+    const wrapEl = body.querySelector(".fv-code-wrap");
+    if (preserveScroll && wrapEl) {
+      wrapEl.scrollTop = savedScrollTop;
+    } else if (hs > 0) {
       requestAnimationFrame(() => {
         const targetRow = body.querySelector(`tr[data-ln="${hs}"]`);
         if (targetRow) targetRow.scrollIntoView({ block: "center", behavior: "instant" });
       });
-    } else {
-      body.scrollTop = 0;
+    } else if (wrapEl) {
+      wrapEl.scrollTop = 0;
     }
   }
 
@@ -1593,6 +1729,7 @@
       }
 
       fvState.data = data;
+      fvState.activeDiffIdx = -1;
       fvState.mdAsSource = Boolean(data.kind === "markdown" && startLn > 0);
       $("fv-title").textContent = data.name || $("fv-title").textContent;
       $("fv-path").textContent = data.path || cleanPath;
