@@ -89,9 +89,10 @@ _SSE_LOCK = threading.Lock()
 _SSE_ACTIVE_COUNT = 0
 MAX_SSE_CONNECTIONS = 24
 
-# 模型列表缓存（ts, list[{"id", "label"}]）
+# 模型列表缓存（ts, list[{"id", "label"}]）+ 异步刷新标记（绝不在请求热路径同步阻塞 6~7 秒）
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_MODELS_REFRESHING = False
 
 DEFAULT_MODELS_FALLBACK = [
     {"id": "default", "label": "桌面端默认模型"},
@@ -101,51 +102,75 @@ DEFAULT_MODELS_FALLBACK = [
 ]
 
 
+def _refresh_models_worker() -> None:
+    """后台线程刷新本机 `agy models` 可用模型清单，避免阻塞切会话与接口响应。"""
+    global _MODELS_REFRESHING, _MODELS_CACHE
+    try:
+        items: list[dict[str, str]] = list(DEFAULT_MODELS_FALLBACK)
+        seen = {x["id"] for x in items}
+        agy_bin = shutil.which("agy") or str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+        if agy_bin and Path(agy_bin).is_file():
+            try:
+                proc = subprocess.run(
+                    [agy_bin, "models"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    for line in proc.stdout.splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("-") or line.lower().startswith("fetching") or line.lower().startswith("model"):
+                            continue
+                        parts = re.split(r"\t+|\s{2,}", line, maxsplit=1)
+                        if len(parts) == 2:
+                            mid, label = parts[0].strip(), parts[1].strip()
+                            if mid and mid not in seen:
+                                seen.add(mid)
+                                items.append({"id": mid, "label": label})
+            except Exception:
+                pass
+        with _MODELS_CACHE_LOCK:
+            _MODELS_CACHE = (time.time(), items)
+    finally:
+        with _MODELS_CACHE_LOCK:
+            _MODELS_REFRESHING = False
+
+
+def trigger_models_refresh_async() -> None:
+    """若当前未在刷新模型清单，则启动后台守护线程静默更新。"""
+    global _MODELS_REFRESHING
+    with _MODELS_CACHE_LOCK:
+        if _MODELS_REFRESHING:
+            return
+        _MODELS_REFRESHING = True
+    threading.Thread(target=_refresh_models_worker, daemon=True, name="models-refresh").start()
+
+
 def get_available_models() -> list[dict[str, str]]:
-    """动态读取本机 `agy models` 可用模型清单（10 分钟缓存）。"""
+    """非阻塞获取可用模型清单（30 分钟缓存；过期或冷启动时后台刷新，热路径 0ms 返回）。"""
     now = time.time()
+    need_refresh = False
     with _MODELS_CACHE_LOCK:
-        if _MODELS_CACHE[1] and now - _MODELS_CACHE[0] < 600:
-            return _MODELS_CACHE[1]
-
-    items: list[dict[str, str]] = list(DEFAULT_MODELS_FALLBACK)
-    seen = {x["id"] for x in items}
-    agy_bin = shutil.which("agy") or str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
-    if agy_bin and Path(agy_bin).is_file():
-        try:
-            proc = subprocess.run(
-                [agy_bin, "models"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                for line in proc.stdout.splitlines():
-                    line = line.strip()
-                    if not line or line.startswith("-") or line.lower().startswith("fetching") or line.lower().startswith("model"):
-                        continue
-                    parts = re.split(r"\t+|\s{2,}", line, maxsplit=1)
-                    if len(parts) == 2:
-                        mid, label = parts[0].strip(), parts[1].strip()
-                        if mid and mid not in seen:
-                            seen.add(mid)
-                            items.append({"id": mid, "label": label})
-        except Exception:
-            pass
-
-    with _MODELS_CACHE_LOCK:
-        globals()["_MODELS_CACHE"] = (now, items)
-    return items
+        ts, cached = _MODELS_CACHE
+        if cached and (now - ts) < 1800:
+            return cached
+        need_refresh = True
+        fallback = cached if cached else list(DEFAULT_MODELS_FALLBACK)
+    if need_refresh:
+        trigger_models_refresh_async()
+    return fallback
 
 
 def resolve_model_label(model_id: str) -> str:
-    """将内部 model ID 转为人类可读名称。"""
+    """将内部 model ID 转为人类可读名称（0ms 内存查找，永不阻塞）。"""
     if not model_id:
         return ""
+    low = model_id.lower()
     for m in get_available_models():
-        if m["id"].lower() == model_id.lower():
+        if m["id"].lower() == low:
             return m["label"]
     return model_id
 
@@ -1069,8 +1094,6 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
         project_id = "" if (not raw_pid or raw_pid == "outside-of-project") else raw_pid
         project_name = proj_map.get(project_id, "") if project_id else ""
 
-        if not title and len(result) < 25:
-            title = fetch_title_via_agentapi(cid)
         if not title and tpath is not None:
             title = peek_first_user_title(tpath)
         if not title:
@@ -3180,6 +3203,8 @@ def main() -> None:
             except (ValueError, OSError):
                 pass
 
+    # 启动后台静默预热模型清单（不阻塞首次切会话与启动）
+    trigger_models_refresh_async()
     cf_mgr.start()
     logger.info(
         "Antigravity Web 控制台已启动: http://%s:%s (agentapi=%s, ls=%s)",
