@@ -43,6 +43,11 @@
     stepsCardOpen: false,
     waitingHintEl: null,
     waitingHintSig: "",
+    loadEarlierEl: null,
+    loadEarlierSig: "",
+    convAbortCtrl: null,
+    convCache: new Map(), // convId -> 最近拉取的 payload 快照（最多 16 个，切回 0ms 秒显）
+    convTailMap: new Map(), // convId -> 当前展开条数（首屏默认 40，点“查看更早”升为 240）
     openTraceIds: new Set(),
     openFilesChangedIds: new Set(),
   };
@@ -633,6 +638,9 @@
     state.optimisticMsgs = [];
     state.lastPayload = null;
     state.activeVersion = "";
+    if (state.convAbortCtrl) { try { state.convAbortCtrl.abort(); } catch {} state.convAbortCtrl = null; }
+    state.convCache.clear();
+    state.convTailMap.clear();
     clearMessageStage();
     renderAttachments();
     if ($("conv-list")) $("conv-list").innerHTML = "";
@@ -872,12 +880,13 @@
       });
     });
 
-    // 绑定会话点选
+    // 绑定会话点选（先收起移动端抽屉释放动画帧，再触发秒切渲染）
     box.querySelectorAll(".conv-item").forEach((el) => {
       el.addEventListener("click", (e) => {
         if (e.target.closest("button")) return;
-        selectConversation(el.dataset.id);
+        const targetId = el.dataset.id;
         setDrawer(false);
+        selectConversation(targetId);
       });
     });
   }
@@ -1106,6 +1115,32 @@
     state.stepsCardSig = "";
     state.waitingHintEl = null;
     state.waitingHintSig = "";
+    state.loadEarlierEl = null;
+    state.loadEarlierSig = "";
+  }
+
+  function showSwitchSkeleton() {
+    clearMessageStage();
+    msgContainer.innerHTML =
+      '<div class="conv-skeleton" aria-hidden="true">' +
+      '<div class="sk-row sk-user"><div class="sk-bar w-45"></div></div>' +
+      '<div class="sk-row"><div class="sk-bar w-28 sk-sm"></div><div class="sk-bar w-90"></div><div class="sk-bar w-72"></div></div>' +
+      '<div class="sk-row"><div class="sk-bar w-84"></div><div class="sk-bar w-58"></div></div>' +
+      "</div>";
+  }
+
+  function getConvTail(convId) {
+    return state.convTailMap.get(convId) || 40;
+  }
+
+  function cacheConvPayload(convId, payload) {
+    if (!convId || !payload) return;
+    if (state.convCache.has(convId)) state.convCache.delete(convId);
+    state.convCache.set(convId, payload);
+    while (state.convCache.size > 16) {
+      const oldestKey = state.convCache.keys().next().value;
+      state.convCache.delete(oldestKey);
+    }
   }
 
   function fnv1aHash(str) {
@@ -1424,10 +1459,52 @@
     }
   }
 
-  // --- 增量渲染对话流（对标官方 Web 端交替流 + 零闪屏局部 Diff） ---
-  function renderMessages(payload) {
+  function syncLoadEarlierBar(hasMore, remainingCount) {
+    if (!hasMore || !remainingCount) {
+      if (state.loadEarlierEl) {
+        state.loadEarlierEl.remove();
+        state.loadEarlierEl = null;
+        state.loadEarlierSig = "";
+      }
+      return;
+    }
+    const sig = `${state.activeId}:${remainingCount}`;
+    if (state.loadEarlierEl && state.loadEarlierSig === sig) {
+      if (state.loadEarlierEl.parentNode === msgContainer && msgContainer.firstElementChild !== state.loadEarlierEl) {
+        msgContainer.insertBefore(state.loadEarlierEl, msgContainer.firstElementChild);
+      }
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "load-earlier-wrap";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "load-earlier-btn";
+    btn.textContent = `查看更早的 ${remainingCount} 条消息`;
+    btn.addEventListener("click", async () => {
+      if (!state.activeId || btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = "正在展开历史消息...";
+      const cid = state.activeId;
+      state.convTailMap.set(cid, 240);
+      await loadActiveConversation(true, { preserveScroll: true });
+      if (state.activeId === cid) connectConversationStream(cid);
+    });
+    wrap.appendChild(btn);
+    if (state.loadEarlierEl) state.loadEarlierEl.remove();
+    state.loadEarlierEl = wrap;
+    state.loadEarlierSig = sig;
+    msgContainer.insertBefore(wrap, msgContainer.firstElementChild);
+  }
+
+  // --- 增量渲染对话流（对标官方 Web 端交替流 + 零闪屏局部 Diff + 按需首屏分片） ---
+  function renderMessages(payload, opts = {}) {
+    const preserveScroll = Boolean(opts && opts.preserveScroll);
+    const prevScrollH = msgContainer.scrollHeight;
+    const prevScrollTop = msgContainer.scrollTop;
     state.lastPayload = payload;
-    const nearBottom = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight < 140;
+    if (payload && payload.id) cacheConvPayload(payload.id, payload);
+    const nearBottom = !preserveScroll && (msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight < 140);
 
     const prevRunState = state.activeRunState;
     const isRunning = payload.run_state === "RUN_STATE_RUNNING";
@@ -1518,8 +1595,8 @@
       normalizedMsgs.push({ id: "err-tail", role: "assistant", content: "", intermediate: true, trace: pendingErrTraces });
     }
 
-    // 如果之前显示的是空态提示，先清掉
-    if (!state.renderedItems.length && msgContainer.querySelector(".empty-hint")) {
+    // 如果之前显示的是空态提示或骨架屏，先清掉
+    if (!state.renderedItems.length && msgContainer.querySelector(".empty-hint, .conv-skeleton")) {
       msgContainer.innerHTML = "";
     }
 
@@ -1558,7 +1635,7 @@
       const el = buildMessageElement(
         m,
         isRunning || m.id === "opt-live-wait",
-        isIncremental,
+        isIncremental && !preserveScroll,
         i === totalNorm - 1
       );
       state.renderedItems.push({ id: m.id, sig: nextSigs[i], el });
@@ -1573,11 +1650,15 @@
       else msgContainer.appendChild(frag);
     }
 
-    // 同步后台异步等待提示与桌面端 update_steps 步骤清单微卡片
+    // 同步顶部「查看更早消息」按钮、后台异步等待提示与步骤清单
+    syncLoadEarlierBar(Boolean(payload.has_more), Number(payload.remaining_count || 0));
     syncWaitingHint(payload.waiting_hint || "");
     syncStepsCard(payload.active_steps || [], isRunning);
 
-    if (nearBottom) {
+    if (preserveScroll) {
+      const deltaH = msgContainer.scrollHeight - prevScrollH;
+      if (deltaH > 0) msgContainer.scrollTop = prevScrollTop + deltaH;
+    } else if (nearBottom || switchingConv) {
       msgContainer.scrollTop = msgContainer.scrollHeight;
     }
     updateScrollBtn();
@@ -1601,8 +1682,10 @@
     if (!state.authenticated || !state.sseSupported || !convId || document.hidden || typeof EventSource === "undefined") return;
     const targetId = convId;
     const reqSeq = state.convReqSeq;
-    const qs = state.activeVersion ? `?version=${encodeURIComponent(state.activeVersion)}` : "";
-    const es = new EventSource(`/api/conversations/${encodeURIComponent(targetId)}/stream${qs}`);
+    const params = new URLSearchParams();
+    if (state.activeVersion) params.set("version", state.activeVersion);
+    params.set("tail", String(getConvTail(targetId)));
+    const es = new EventSource(`/api/conversations/${encodeURIComponent(targetId)}/stream?${params.toString()}`);
     state.sse = es;
 
     es.onopen = () => {
@@ -1617,7 +1700,6 @@
       try {
         const data = JSON.parse(ev.data);
         if (!data || data.id !== state.activeId) return;
-        // 先渲染成功再提交版本号，防止渲染异常静默跳过新版本
         renderMessages(data);
         if (data.version) state.activeVersion = data.version;
       } catch {}
@@ -1630,7 +1712,6 @@
       state.sseConnected = false;
       updateStatusPill();
       if (!state.authenticated || !state.sseSupported) return;
-      // 指数退避 + 抖动重连，期间自适应极速轮询自动兜底
       const baseDelay = Math.min(15000, 1800 * Math.pow(1.6, Math.min(state.sseRetries, 5)));
       const jitter = Math.floor(Math.random() * 600);
       state.sseRetries += 1;
@@ -1642,29 +1723,42 @@
     };
   }
 
-  async function loadActiveConversation(force = false) {
+  async function loadActiveConversation(force = false, opts = {}) {
     if (!state.authenticated || !state.activeId) return;
     const targetId = state.activeId;
     const reqSeq = state.convReqSeq;
     const reqVer = force ? "" : (state.activeVersion || "");
+    const tailN = getConvTail(targetId);
     $("prompt-input").disabled = false;
     $("send-btn").disabled = state.sending;
+
+    // 强制切换或加载时中断旧的在途会话请求，防止浏览器连接池排队阻塞
+    let signal;
+    if (force && typeof AbortController !== "undefined") {
+      if (state.convAbortCtrl) {
+        try { state.convAbortCtrl.abort(); } catch {}
+      }
+      state.convAbortCtrl = new AbortController();
+      signal = state.convAbortCtrl.signal;
+    }
+
     try {
-      const qs = reqVer ? `?version=${encodeURIComponent(reqVer)}` : "";
-      const data = await api(`/api/conversations/${encodeURIComponent(targetId)}${qs}`);
-      // 严格校验会话切换代次：切走再切回或并发旧轮询结果一律丢弃
+      const params = new URLSearchParams();
+      params.set("tail", String(tailN));
+      if (reqVer) params.set("version", reqVer);
+      const data = await api(`/api/conversations/${encodeURIComponent(targetId)}?${params.toString()}`, signal ? { signal } : {});
       if (state.activeId !== targetId || state.convReqSeq !== reqSeq) return;
       if (data.unchanged) return;
-      // 若期间 SSE 已经推进到更新版本，旧的非强制轮询不覆盖
       if (!force && reqVer && state.activeVersion && state.activeVersion !== reqVer) return;
-      renderMessages(data);
+      renderMessages(data, { preserveScroll: Boolean(opts && opts.preserveScroll) });
       state.activeVersion = data.version || "";
-      if (force) {
+      if (force && !(opts && opts.preserveScroll)) {
         msgContainer.scrollTop = msgContainer.scrollHeight;
         updateScrollBtn();
       }
     } catch (err) {
-      if (force && state.activeId === targetId && state.convReqSeq === reqSeq) {
+      if (err && err.name === "AbortError") return;
+      if (force && state.activeId === targetId && state.convReqSeq === reqSeq && !state.renderedItems.length) {
         clearMessageStage();
         msgContainer.innerHTML = `<div class="empty-hint">加载失败：${escHtml(err.message)}</div>`;
       }
@@ -1672,17 +1766,21 @@
   }
 
   let currentArtifacts = [];
-  async function loadArtifacts(convId) {
+  let currentArtifactsFullConv = "";
+  async function loadArtifacts(convId, needContent = false) {
     const btn = $("artifacts-btn");
     if (!btn) return;
     const reqSeq = state.convReqSeq;
     try {
-      const res = await fetch(`/api/conversations/${encodeURIComponent(convId)}/artifacts`, { credentials: "same-origin" });
+      const qs = needContent ? "" : "?meta_only=1";
+      const res = await fetch(`/api/conversations/${encodeURIComponent(convId)}/artifacts${qs}`, { credentials: "same-origin" });
       if (state.activeId !== convId || state.convReqSeq !== reqSeq) return;
       if (!res.ok) { btn.classList.add("hidden"); return; }
       const data = await res.json();
       if (state.activeId !== convId || state.convReqSeq !== reqSeq) return;
       currentArtifacts = data.artifacts || [];
+      if (needContent) currentArtifactsFullConv = convId;
+      else if (currentArtifactsFullConv === convId && !currentArtifacts.length) currentArtifactsFullConv = "";
       $("artifacts-count").textContent = String(currentArtifacts.length);
       btn.classList.toggle("hidden", currentArtifacts.length === 0);
     } catch {
@@ -1709,7 +1807,7 @@
       body.innerHTML = '<div class="empty-hint">暂无产物</div>';
       return;
     }
-    const rendered = renderMarkdown(art.content);
+    const rendered = renderMarkdown(art.content || "");
     body.innerHTML = rendered.html;
     body.scrollTop = 0;
 
@@ -1759,10 +1857,16 @@
   }
 
   if ($("artifacts-btn")) {
-    $("artifacts-btn").addEventListener("click", () => {
-      if (!currentArtifacts.length) return;
-      renderArtifactView(0);
+    $("artifacts-btn").addEventListener("click", async () => {
+      if (!currentArtifacts.length || !state.activeId) return;
+      const cid = state.activeId;
       $("artifacts-modal").classList.remove("hidden");
+      if (currentArtifactsFullConv !== cid || typeof currentArtifacts[0].content !== "string") {
+        $("artifacts-body").innerHTML = '<div class="empty-hint">正在加载产物内容...</div>';
+        await loadArtifacts(cid, true);
+        if (state.activeId !== cid) return;
+      }
+      renderArtifactView(0);
     });
   }
   if ($("close-artifacts-btn")) {
@@ -1793,6 +1897,10 @@
       prevDraft.attachments = state.attachments;
     }
     closeConversationStream();
+    if (state.convAbortCtrl) {
+      try { state.convAbortCtrl.abort(); } catch {}
+      state.convAbortCtrl = null;
+    }
     state.convReqSeq += 1;
     const reqSeq = state.convReqSeq;
     state.activeId = convId;
@@ -1801,6 +1909,7 @@
     state.openTraceIds.clear();
     state.openFilesChangedIds.clear();
     state.stepsCardOpen = false;
+    currentArtifactsFullConv = "";
     localStorage.setItem("agy_last_conv", convId);
 
     // 恢复目标会话专属草稿
@@ -1813,12 +1922,35 @@
     $("prompt-input").disabled = false;
     $("send-btn").disabled = state.sending;
     renderConvList();
-    loadActiveConversation(true).then(() => {
-      if (state.activeId === convId && state.convReqSeq === reqSeq) {
-        connectConversationStream(convId);
+
+    // 若命中前端内存缓存：0ms 瞬间上屏，后台静默带版本号检查增量更新；未命中则立刻切标题+骨架屏零白屏等待
+    const cachedPayload = state.convCache.get(convId);
+    if (cachedPayload) {
+      state.activeVersion = cachedPayload.version || "";
+      renderMessages(cachedPayload);
+      msgContainer.scrollTop = msgContainer.scrollHeight;
+      updateScrollBtn();
+      loadActiveConversation(false).then(() => {
+        if (state.activeId === convId && state.convReqSeq === reqSeq) {
+          connectConversationStream(convId);
+        }
+      });
+    } else {
+      const known = state.conversations.find((c) => c.id === convId);
+      if (known) {
+        $("active-title").textContent = known.title || convId.slice(0, 8);
+        $("active-meta").textContent = `${convId.slice(0, 8)} · 加载中...`;
+        $("active-run-dot").classList.toggle("hidden", known.run_state !== "RUN_STATE_RUNNING");
       }
-    });
-    loadArtifacts(convId);
+      state.renderedConvId = "";
+      showSwitchSkeleton();
+      loadActiveConversation(true).then(() => {
+        if (state.activeId === convId && state.convReqSeq === reqSeq) {
+          connectConversationStream(convId);
+        }
+      });
+    }
+    loadArtifacts(convId, false);
   }
 
   // --- 模型加载与官方双色档位选择器 ---

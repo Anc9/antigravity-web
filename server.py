@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import atexit
 import base64
+from collections import OrderedDict
 import difflib
+import gzip
 import hashlib
 import hmac
 import http.cookies
@@ -71,6 +73,16 @@ _META_CACHE: dict[str, tuple[float, str, Optional[bool]]] = {}
 # 会话实时运行状态短缓存（conv_id -> (ts, run_state)），避免高频 SSE/轮询压垮 LS
 _RUN_STATE_LOCK = threading.Lock()
 _RUN_STATE_CACHE: dict[str, tuple[float, str]] = {}
+
+# LS 会话元信息短缓存（conv_id -> (ts, ls_item)）与进程级标题缓存，消除切会话时重复 RPC 与 SSE 标题抖动
+_LS_ITEM_LOCK = threading.Lock()
+_LS_ITEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CONV_TITLE_CACHE: dict[str, str] = {}
+
+# Transcript 磁盘解析结果 LRU 缓存（conv_id -> (mtime_ns, size, parsed_raw)）
+_TRANSCRIPT_CACHE_LOCK = threading.Lock()
+_TRANSCRIPT_CACHE: OrderedDict[str, tuple[int, int, dict[str, Any]]] = OrderedDict()
+MAX_TRANSCRIPT_CACHE = 28
 
 # 活跃 SSE 连接计数保护
 _SSE_LOCK = threading.Lock()
@@ -980,10 +992,18 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
     ls_map: dict[str, dict[str, Any]] = {}
     ls_available = bool(ls_resp and isinstance(ls_resp.get("conversations"), list))
     if ls_available:
-        for item in ls_resp["conversations"]:
-            cid = item.get("id")
-            if cid:
-                ls_map[cid] = item
+        now_ls = time.time()
+        with _LS_ITEM_LOCK:
+            for item in ls_resp["conversations"]:
+                cid = item.get("id")
+                if cid:
+                    ls_map[cid] = item
+                    _LS_ITEM_CACHE[cid] = (now_ls, item)
+                    ann_i = item.get("annotations") or {}
+                    st_i = item.get("state") or {}
+                    t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+                    if t_i:
+                        _CONV_TITLE_CACHE[cid] = t_i
 
     rows: list[tuple[float, str, Optional[Path]]] = []
     if ls_available:
@@ -1086,6 +1106,27 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
     return result
 
 
+def _get_cached_ls_item(conv_id: str, ttl: float = 2.0) -> dict[str, Any]:
+    """带短 TTL 缓存获取单会话 LS 元信息，优先复用 list_conversations 预热结果。"""
+    now = time.time()
+    with _LS_ITEM_LOCK:
+        cached = _LS_ITEM_CACHE.get(conv_id)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1]
+    fetched = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=1.5) or {}
+    with _LS_ITEM_LOCK:
+        _LS_ITEM_CACHE[conv_id] = (now, fetched)
+        if len(_LS_ITEM_CACHE) > 256:
+            oldest = min(_LS_ITEM_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _LS_ITEM_CACHE.pop(oldest, None)
+        ann = fetched.get("annotations") or {}
+        st = fetched.get("state") or {}
+        t = (ann.get("title") or "").strip() or (st.get("summary") or "").strip()
+        if t:
+            _CONV_TITLE_CACHE[conv_id] = t
+    return fetched
+
+
 def _get_conv_run_state(
     conv_id: str,
     tpath: Optional[Path],
@@ -1106,7 +1147,7 @@ def _get_conv_run_state(
         if cached and (now - cached[0]) < ttl:
             run_state = cached[1]
         else:
-            fetched = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=2) or {}
+            fetched = _get_cached_ls_item(conv_id, ttl=ttl)
             run_state = str((fetched.get("state") or {}).get("runState") or "")
             with _RUN_STATE_LOCK:
                 _RUN_STATE_CACHE[conv_id] = (now, run_state)
@@ -1487,7 +1528,8 @@ def _attach_turn_changes(
             break
     chosen = target_idx if target_idx is not None else fallback_idx
     if chosen is not None:
-        messages[chosen]["files_changed"] = summary
+        # 浅拷贝目标消息字典，避免污染 _TRANSCRIPT_CACHE 中的只读缓存项
+        messages[chosen] = {**messages[chosen], "files_changed": summary}
 
 
 def _summarize_trace(
@@ -1552,51 +1594,26 @@ def _summarize_trace(
     return f"执行了 {len(tool_items)} 项操作"
 
 
-def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
+def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
     """
-    将本地 transcript 解析为对标官方 Antigravity 2.0 Web 端的实时消息流：
-    - user 消息：来自桌面端 USER_INPUT 或外部注入消息；
-    - assistant 消息：按真实时间线交替输出「极简无框步骤行（含真实耗时） ↔ 进度/最终正文」，
-      每轮末尾自动汇总改动文件（+新增 / -删除行）与后台异步等待状态。
+    解析磁盘上的 transcript JSONL 并按 (mtime_ns, size) 做线程安全 LRU 缓存。
+    历史未变更会话可 0.1ms 内存直接命中，彻底避免重复读盘、json.loads 与 diff 运算。
     """
-    tpath = resolve_transcript(conv_id)
-    ls_item = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=2) or {}
-    ann = ls_item.get("annotations") or {}
-    st = ls_item.get("state") or {}
-    title = (ann.get("title") or "").strip() or (st.get("summary") or "").strip() or fetch_title_via_agentapi(conv_id)
-    run_state = _get_conv_run_state(conv_id, tpath, ls_item=ls_item)
+    try:
+        st_file = tpath.stat()
+        f_mtime_ns = int(st_file.st_mtime_ns)
+        f_size = int(st_file.st_size)
+        f_mtime = float(st_file.st_mtime)
+    except OSError:
+        f_mtime_ns = 0
+        f_size = 0
+        f_mtime = 0.0
 
-    if not tpath:
-        msgs_empty: list[dict[str, Any]] = []
-        if run_state == "RUN_STATE_RUNNING":
-            msgs_empty.append(
-                {
-                    "id": "live-thinking",
-                    "role": "assistant",
-                    "content": "",
-                    "pending": True,
-                    "live_phase": "thinking",
-                    "trace": [],
-                    "trace_title": "正在思考",
-                    "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "created_at": "",
-                    "step_index": 999999,
-                }
-            )
-        final_title = title or f"会话 {conv_id[:8]}"
-        return {
-            "id": conv_id,
-            "title": final_title,
-            "run_state": run_state,
-            "current_model": "",
-            "current_model_label": resolve_model_label(""),
-            "version": compute_conv_version(conv_id, None, run_state, final_title),
-            "messages": msgs_empty,
-            "active_steps": [],
-            "live_focus": "",
-            "waiting_hint": "",
-            "total_messages": len(msgs_empty),
-        }
+    with _TRANSCRIPT_CACHE_LOCK:
+        hit = _TRANSCRIPT_CACHE.get(conv_id)
+        if hit and hit[0] == f_mtime_ns and hit[1] == f_size:
+            _TRANSCRIPT_CACHE.move_to_end(conv_id)
+            return hit[2]
 
     messages: list[dict[str, Any]] = []
     cur_trace: list[dict[str, Any]] = []
@@ -1614,9 +1631,9 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
     prev_event_ts = ""
     last_user_ts = ""
     last_model = ""
+    fallback_title = ""
 
     def flush_orphan_trace(tag_step: int, end_ts: str = "") -> None:
-        """在新用户消息前收口上一轮残留的无正文轨迹。"""
         nonlocal cur_trace, cur_trace_start_ts, cur_focus
         if cur_trace:
             eff_end = end_ts or str(cur_trace[-1].get("created_at") or "")
@@ -1672,8 +1689,8 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                     txt = clean_user_text(str(rec.get("content") or ""))
                     if not txt:
                         continue
-                    if not title:
-                        title = txt.replace("\n", " ")[:48]
+                    if not fallback_title:
+                        fallback_title = txt.replace("\n", " ")[:48]
                     flush_orphan_trace(step_idx, end_ts=prev_event_ts)
                     start_new_turn()
                     last_user_ts = created
@@ -1694,6 +1711,8 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                     raw_sys = str(rec.get("content") or "")
                     ext_txt = extract_external_system_user_msg(raw_sys)
                     if ext_txt:
+                        if not fallback_title:
+                            fallback_title = ext_txt.replace("\n", " ")[:48]
                         flush_orphan_trace(step_idx, end_ts=prev_event_ts)
                         start_new_turn()
                         last_user_ts = created
@@ -1725,7 +1744,6 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                         if created:
                             prev_event_ts = created
                 elif rtype == "GENERIC":
-                    # 每个 GENERIC 对应一条工具返回结果，用于精准判断当前工具是否执行完毕
                     received_tool_results += 1
                     if created:
                         prev_event_ts = created
@@ -1765,7 +1783,6 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                             real_tools.append(parsed_tc)
 
                     if content:
-                        # 1:1 复刻桌面端：只要本步有可见正文（无论是过程进度说明还是最终回复），立刻直接输出
                         if thinking:
                             if not cur_trace_start_ts:
                                 cur_trace_start_ts = prev_event_ts or last_user_ts or created
@@ -1807,7 +1824,6 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                             cur_trace_start_ts = ""
                         messages.append(item)
 
-                        # 本步紧随正文发出的工具调用，开一组新轨迹挂在这段文字下方
                         cur_focus = step_focus
                         if real_tools:
                             cur_trace_start_ts = created or prev_event_ts
@@ -1816,7 +1832,6 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
                         received_tool_results = 0
                         last_planner_ts = created
                     else:
-                        # 无正文的纯工具/思考步：顺延合并到同一折叠轨迹块，避免页面碎裂
                         if step_focus:
                             cur_focus = step_focus
                         if not cur_trace_start_ts and (thinking or real_tools or err_text):
@@ -1865,6 +1880,103 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
     except OSError:
         pass
 
+    parsed_raw = {
+        "messages": messages,
+        "cur_trace": cur_trace,
+        "cur_trace_start_ts": cur_trace_start_ts,
+        "cur_focus": cur_focus,
+        "cur_steps": cur_steps,
+        "turn_changes": turn_changes,
+        "turn_start_idx": turn_start_idx,
+        "active_subagents": active_subagents,
+        "active_bg_tasks": active_bg_tasks,
+        "pending_tool_count": pending_tool_count,
+        "received_tool_results": received_tool_results,
+        "last_planner_ts": last_planner_ts,
+        "last_event_ts": last_event_ts,
+        "last_user_ts": last_user_ts,
+        "last_model": last_model,
+        "fallback_title": fallback_title,
+        "file_mtime": f_mtime,
+    }
+    with _TRANSCRIPT_CACHE_LOCK:
+        _TRANSCRIPT_CACHE[conv_id] = (f_mtime_ns, f_size, parsed_raw)
+        _TRANSCRIPT_CACHE.move_to_end(conv_id)
+        while len(_TRANSCRIPT_CACHE) > MAX_TRANSCRIPT_CACHE:
+            _TRANSCRIPT_CACHE.popitem(last=False)
+    return parsed_raw
+
+
+def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]:
+    """
+    将本地 transcript 极速组装为对标官方 Antigravity 2.0 Web 端的实时消息流：
+    - 复用磁盘解析 LRU 缓存与 LS 元信息短缓存，严禁在热路径同步起 agentapi 子进程；
+    - 支持按需 `tail` 切片（首屏仅传最近 40 条，展开再秒出全量 240 条）。
+    """
+    eff_tail = max(10, min(int(tail or 240), 240))
+    tpath = resolve_transcript(conv_id)
+    ls_item = _get_cached_ls_item(conv_id, ttl=2.0)
+    ann = ls_item.get("annotations") or {}
+    st = ls_item.get("state") or {}
+    with _LS_ITEM_LOCK:
+        cached_title = _CONV_TITLE_CACHE.get(conv_id, "")
+    title = (ann.get("title") or "").strip() or (st.get("summary") or "").strip() or cached_title
+    run_state = _get_conv_run_state(conv_id, tpath, ls_item=ls_item)
+
+    if not tpath:
+        msgs_empty: list[dict[str, Any]] = []
+        if run_state == "RUN_STATE_RUNNING":
+            msgs_empty.append(
+                {
+                    "id": "live-thinking",
+                    "role": "assistant",
+                    "content": "",
+                    "pending": True,
+                    "live_phase": "thinking",
+                    "trace": [],
+                    "trace_title": "正在思考",
+                    "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "created_at": "",
+                    "step_index": 999999,
+                }
+            )
+        final_title = title or f"会话 {conv_id[:8]}"
+        with _LS_ITEM_LOCK:
+            _CONV_TITLE_CACHE[conv_id] = final_title
+        return {
+            "id": conv_id,
+            "title": final_title,
+            "run_state": run_state,
+            "current_model": "",
+            "current_model_label": resolve_model_label(""),
+            "version": compute_conv_version(conv_id, None, run_state, final_title),
+            "messages": msgs_empty,
+            "active_steps": [],
+            "live_focus": "",
+            "waiting_hint": "",
+            "total_messages": len(msgs_empty),
+            "has_more": False,
+            "remaining_count": 0,
+            "tail": eff_tail,
+        }
+
+    raw = _parse_transcript_raw(conv_id, tpath)
+    messages = list(raw["messages"])
+    cur_trace = raw["cur_trace"]
+    cur_trace_start_ts = raw["cur_trace_start_ts"]
+    cur_focus = raw["cur_focus"]
+    cur_steps = raw["cur_steps"]
+    turn_changes = raw["turn_changes"]
+    turn_start_idx = raw["turn_start_idx"]
+    active_subagents = raw["active_subagents"]
+    active_bg_tasks = raw["active_bg_tasks"]
+    pending_tool_count = raw["pending_tool_count"]
+    received_tool_results = raw["received_tool_results"]
+    last_planner_ts = raw["last_planner_ts"]
+    last_event_ts = raw["last_event_ts"]
+    last_user_ts = raw["last_user_ts"]
+    last_model = raw["last_model"]
+
     is_running = run_state == "RUN_STATE_RUNNING"
 
     # 若本轮仍在运行中，判断当前精确阶段：正在执行工具 vs 工具刚返回正在思考出字
@@ -1896,7 +2008,6 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
             }
         )
     elif is_running:
-        # 刚发完消息或刚吐完一段正文、正等待下一步思考/出字，补一条极简实时思考计时行
         messages.append(
             {
                 "id": "live-thinking",
@@ -1913,18 +2024,13 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
             }
         )
 
-    # 收口当前最后一轮的改动文件汇总（官方同款 Files Changed 细框条）
+    # 收口当前最后一轮的改动文件汇总（浅拷贝写入，不污染 LRU 缓存）
     _attach_turn_changes(messages, turn_start_idx, turn_changes)
 
     # 推导后台异步等待纯文字行（防历史旧会话误报：仅运行中或最近 15 分钟内活跃会话才显示）
     waiting_hint = ""
     if active_subagents > 0 or active_bg_tasks > 0:
-        recent_enough = is_running
-        if not recent_enough:
-            try:
-                recent_enough = (time.time() - tpath.stat().st_mtime) < 900.0
-            except OSError:
-                recent_enough = False
+        recent_enough = is_running or ((time.time() - float(raw["file_mtime"] or 0.0)) < 900.0)
         if recent_enough:
             if active_subagents > 0 and active_bg_tasks > 0:
                 waiting_hint = f"等待 {active_subagents} 个子代理与后台任务返回结果..."
@@ -1933,9 +2039,14 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
             else:
                 waiting_hint = "等待后台任务或定时器完成..."
 
-    final_title = title or f"会话 {conv_id[:8]}"
-    # 读取文件完成后再计算版本号，降低读取与写入并发导致的版本错配
+    final_title = title or raw["fallback_title"] or f"会话 {conv_id[:8]}"
+    with _LS_ITEM_LOCK:
+        _CONV_TITLE_CACHE[conv_id] = final_title
     version = compute_conv_version(conv_id, tpath, run_state, final_title)
+
+    recent_cap = messages[-240:]
+    sliced = recent_cap[-eff_tail:] if len(recent_cap) > eff_tail else recent_cap
+    remaining = max(0, len(recent_cap) - len(sliced))
 
     return {
         "id": conv_id,
@@ -1944,11 +2055,14 @@ def parse_conversation_messages(conv_id: str) -> dict[str, Any]:
         "current_model": last_model,
         "current_model_label": resolve_model_label(last_model),
         "version": version,
-        "messages": messages[-240:],
+        "messages": sliced,
         "active_steps": cur_steps,
         "live_focus": cur_focus if is_running else "",
         "waiting_hint": waiting_hint,
         "total_messages": len(messages),
+        "has_more": remaining > 0,
+        "remaining_count": remaining,
+        "tail": eff_tail,
     }
 
 
@@ -2277,6 +2391,10 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
 
+        def _accepts_gzip(self) -> bool:
+            ae = (self.headers.get("Accept-Encoding") or "").lower()
+            return "gzip" in ae
+
         def _send_json(
             self,
             code: int,
@@ -2286,10 +2404,16 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
         ) -> None:
             if close_conn:
                 self.close_connection = True
-            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            use_gzip = len(body) >= 1024 and self._accepts_gzip()
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=5)
             self.send_response(code)
             self._add_common_security_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             if close_conn:
@@ -2316,19 +2440,31 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 return
             data = target.read_bytes()
             ctype, _ = mimetypes.guess_type(str(target))
+            compressible = False
             if target.suffix == ".js":
                 ctype = "application/javascript; charset=utf-8"
+                compressible = True
             elif target.suffix == ".css":
                 ctype = "text/css; charset=utf-8"
+                compressible = True
             elif target.suffix == ".html":
                 ctype = "text/html; charset=utf-8"
+                compressible = True
             elif target.suffix == ".json":
                 ctype = "application/manifest+json; charset=utf-8"
+                compressible = True
             elif target.suffix == ".svg":
                 ctype = "image/svg+xml"
+                compressible = True
+            use_gzip = compressible and len(data) >= 1024 and self._accepts_gzip()
+            if use_gzip:
+                data = gzip.compress(data, compresslevel=5)
             self.send_response(HTTPStatus.OK)
             self._add_common_security_headers()
             self.send_header("Content-Type", ctype or "application/octet-stream")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
@@ -2518,6 +2654,7 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                     except OSError:
                         pass
                     last_ver = (qs.get("version") or [""])[0]
+                    tail_n = self._parse_int_qs(qs, "tail", 240)
                     self.send_response(HTTPStatus.OK)
                     self._add_common_security_headers()
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2532,7 +2669,8 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                     last_ping = started
                     last_state_check = 0.0
                     cached_run_state = ""
-                    cached_title = ""
+                    with _LS_ITEM_LOCK:
+                        cached_title = _CONV_TITLE_CACHE.get(cid, "")
 
                     # 最长保活 4 分钟后主动结束连接定界，由前端带最新 version 自动重连
                     while (time.monotonic() - started) < 240.0:
@@ -2543,13 +2681,20 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                             last_state_check = now_mono
 
                         cur_ver = compute_conv_version(cid, tpath, cached_run_state, cached_title)
+                        # 若仅标题未预热但文件 mtime/size/run_state 与前端完全一致，跳过重复首推
+                        if (
+                            last_ver
+                            and not cached_title
+                            and cur_ver.rsplit(":", 1)[0] == last_ver.rsplit(":", 1)[0]
+                        ):
+                            cur_ver = last_ver
                         if cur_ver != last_ver:
-                            data = parse_conversation_messages(cid)
+                            data = parse_conversation_messages(cid, tail=tail_n)
                             last_ver = str(data.get("version") or cur_ver)
                             cached_run_state = str(data.get("run_state") or cached_run_state)
                             cached_title = str(data.get("title") or cached_title)
                             last_state_check = now_mono
-                            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             self.wfile.write(b"event: update\ndata: " + body + b"\n\n")
                             self.wfile.flush()
                             last_ping = now_mono
@@ -2573,18 +2718,23 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                     self._send_json(400, {"error": "非法会话 ID"})
                     return
                 since_ver = (qs.get("version") or [""])[0]
+                tail_n = self._parse_int_qs(qs, "tail", 240)
                 tpath = resolve_transcript(cid)
                 if since_ver:
-                    run_state = _get_conv_run_state(cid, tpath, ttl=0.8)
-                    ls_item = call_ls_service("GetConversation", {"conversationId": cid}, timeout=2) or {}
+                    ls_item = _get_cached_ls_item(cid, ttl=1.2)
+                    run_state = _get_conv_run_state(cid, tpath, ls_item=ls_item, ttl=0.8)
                     ann = ls_item.get("annotations") or {}
                     st_ls = ls_item.get("state") or {}
-                    cur_title = (ann.get("title") or "").strip() or (st_ls.get("summary") or "").strip()
+                    with _LS_ITEM_LOCK:
+                        fallback_t = _CONV_TITLE_CACHE.get(cid, "")
+                    cur_title = (ann.get("title") or "").strip() or (st_ls.get("summary") or "").strip() or fallback_t
                     cur_ver = compute_conv_version(cid, tpath, run_state, cur_title)
-                    if cur_ver == since_ver:
-                        self._send_json(200, {"unchanged": True, "version": cur_ver})
+                    if cur_ver == since_ver or (
+                        not cur_title and cur_ver.rsplit(":", 1)[0] == since_ver.rsplit(":", 1)[0]
+                    ):
+                        self._send_json(200, {"unchanged": True, "version": since_ver})
                         return
-                data = parse_conversation_messages(cid)
+                data = parse_conversation_messages(cid, tail=tail_n)
                 self._send_json(200, data)
                 return
 
@@ -2594,6 +2744,7 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 if not UUID_RE.match(cid):
                     self._send_json(400, {"error": "非法会话 ID"})
                     return
+                meta_only = (qs.get("meta_only") or ["0"])[0] in ("1", "true", "yes")
                 cdir = BRAIN_DIR / cid
                 artifacts: list[dict[str, Any]] = []
                 if cdir.is_dir() and not cdir.is_symlink():
@@ -2601,14 +2752,18 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                         if p.name.startswith(".") or p.is_symlink():
                             continue
                         try:
-                            with open(p, "rb") as fb:
-                                raw_b = fb.read(160 * 1024 + 1)
-                            truncated = len(raw_b) > 160 * 1024
-                            txt = raw_b[: 160 * 1024].decode("utf-8", errors="replace")
-                            artifacts.append({"name": p.name, "size": p.stat().st_size, "truncated": truncated, "content": txt[:40000]})
+                            sz = p.stat().st_size
+                            if meta_only:
+                                artifacts.append({"name": p.name, "size": sz})
+                            else:
+                                with open(p, "rb") as fb:
+                                    raw_b = fb.read(160 * 1024 + 1)
+                                truncated = len(raw_b) > 160 * 1024
+                                txt = raw_b[: 160 * 1024].decode("utf-8", errors="replace")
+                                artifacts.append({"name": p.name, "size": sz, "truncated": truncated, "content": txt[:40000]})
                         except OSError:
                             continue
-                self._send_json(200, {"artifacts": artifacts})
+                self._send_json(200, {"artifacts": artifacts, "meta_only": meta_only})
                 return
 
             m_up_get = re.fullmatch(r"/api/conversations/([^/]+)/uploads/([^/]+)", path)

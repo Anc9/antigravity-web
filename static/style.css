@@ -1209,6 +1209,66 @@ html, body {
   animation: liveTextPulse 2.4s ease-in-out infinite;
 }
 
+/* 顶部「查看更早消息」轻量按钮 & 首次切换会话呼吸骨架屏 */
+.load-earlier-wrap {
+  max-width: var(--content-max);
+  width: 100%;
+  margin: 0 auto 4px;
+  padding: 0 8px;
+  display: flex;
+  justify-content: center;
+}
+.load-earlier-btn {
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.load-earlier-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.load-earlier-btn:disabled { opacity: 0.6; cursor: default; }
+
+.conv-skeleton {
+  max-width: var(--content-max);
+  width: 100%;
+  margin: 12px auto 0;
+  padding: 0 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.sk-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sk-row.sk-user { align-items: flex-end; }
+.sk-bar {
+  height: 14px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  animation: liveTextPulse 1.5s ease-in-out infinite;
+}
+.sk-row.sk-user .sk-bar {
+  height: 36px;
+  border-radius: 18px;
+}
+.sk-bar.sk-sm { height: 11px; opacity: 0.7; }
+.sk-bar.w-28 { width: 28%; }
+.sk-bar.w-45 { width: 45%; }
+.sk-bar.w-58 { width: 58%; }
+.sk-bar.w-72 { width: 72%; }
+.sk-bar.w-84 { width: 84%; }
+.sk-bar.w-90 { width: 90%; }
+
 /* 官方同款实时步骤清单微卡片（update_steps 同步） */
 .steps-card-wrap {
   max-width: var(--content-max);
