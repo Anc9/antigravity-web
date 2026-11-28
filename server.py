@@ -1627,6 +1627,52 @@ def _summarize_trace(
     return f"执行了 {len(tool_items)} 项操作"
 
 
+def _extract_ask_questions(args: dict[str, Any]) -> list[dict[str, Any]]:
+    """从 ask_question 工具参数中提取规范化问题与选项列表。"""
+    raw_qs = args.get("questions")
+    if not isinstance(raw_qs, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for q in raw_qs[:10]:
+        if not isinstance(q, dict):
+            continue
+        q_text = str(q.get("question") or "").strip()
+        raw_opts = q.get("options") if isinstance(q.get("options"), list) else []
+        opts = [str(o).strip() for o in raw_opts if str(o).strip()]
+        if not q_text and not opts:
+            continue
+        out.append(
+            {
+                "question": q_text,
+                "options": opts,
+                "is_multi_select": bool(q.get("is_multi_select", False)),
+                "answer": "",
+            }
+        )
+    return out
+
+
+def _parse_question_answers(generic_content: str) -> dict[int, str]:
+    """从 ask_question 对应的 GENERIC 工具返回中解析 A1:/A2: 用户答案。"""
+    if not generic_content:
+        return {}
+    lines: list[str] = []
+    for ln in generic_content.splitlines():
+        if ln.startswith(("Created At:", "Completed At:")):
+            continue
+        lines.append(ln)
+    body = "\n".join(lines).strip()
+    if not body:
+        return {}
+    answers: dict[int, str] = {}
+    for m in re.finditer(r"(?m)^A(\d+):\s*(.*?)(?=^A\d+:|\Z)", body, re.DOTALL):
+        idx = int(m.group(1))
+        val = m.group(2).strip()
+        if val:
+            answers[idx] = val
+    return answers
+
+
 def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
     """
     解析磁盘上的 transcript JSONL 并按 (mtime_ns, size) 做线程安全 LRU 缓存。
@@ -1659,6 +1705,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
     active_bg_tasks = 0
     pending_tool_count = 0
     received_tool_results = 0
+    pending_question_idx: Optional[int] = None
     last_planner_ts = ""
     last_event_ts = ""
     prev_event_ts = ""
@@ -1688,9 +1735,24 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
             cur_trace_start_ts = ""
             cur_focus = ""
 
+    def close_pending_question(ans_map: Optional[dict[int, str]] = None) -> None:
+        nonlocal pending_question_idx
+        if pending_question_idx is None:
+            return
+        q_msg = messages[pending_question_idx]
+        q_card = q_msg.get("question_card")
+        if isinstance(q_card, dict):
+            q_card["answered"] = True
+            if ans_map:
+                for q_idx, q_obj in enumerate(q_card.get("questions") or []):
+                    if isinstance(q_obj, dict) and (q_idx + 1) in ans_map:
+                        q_obj["answer"] = ans_map[q_idx + 1]
+        pending_question_idx = None
+
     def start_new_turn() -> None:
         nonlocal cur_steps, turn_changes, turn_start_idx, active_subagents, active_bg_tasks
         nonlocal pending_tool_count, received_tool_results
+        close_pending_question()
         _attach_turn_changes(messages, turn_start_idx, turn_changes)
         turn_changes = {}
         cur_steps = []
@@ -1778,6 +1840,10 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                             prev_event_ts = created
                 elif rtype == "GENERIC":
                     received_tool_results += 1
+                    if pending_question_idx is not None:
+                        ans_map = _parse_question_answers(str(rec.get("content") or ""))
+                        if ans_map or received_tool_results >= pending_tool_count:
+                            close_pending_question(ans_map)
                     if created:
                         prev_event_ts = created
                 elif rtype == "PLANNER_RESPONSE":
@@ -1791,11 +1857,17 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
 
                     step_focus = ""
                     real_tools: list[dict[str, Any]] = []
+                    ask_questions_list: list[dict[str, Any]] = []
                     for tc in tool_calls:
                         if not isinstance(tc, dict):
                             continue
                         tc_name = str(tc.get("name") or tc.get("tool") or "").strip()
                         tc_args = _parse_tc_args(tc)
+                        if tc_name == "ask_question":
+                            qs_extracted = _extract_ask_questions(tc_args)
+                            if qs_extracted:
+                                ask_questions_list.extend(qs_extracted)
+                            continue
                         if tc_name:
                             _record_file_changes(turn_changes, tc_name, tc_args)
                             if tc_name == "invoke_subagent":
@@ -1814,6 +1886,10 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                             cur_steps = parsed_tc.get("steps") or []
                         else:
                             real_tools.append(parsed_tc)
+
+                    # 若前面还有未收到 GENERIC 的旧提问卡但对话已继续向下推进，自动收口旧卡
+                    if pending_question_idx is not None and (content or real_tools or ask_questions_list):
+                        close_pending_question()
 
                     if content:
                         if thinking:
@@ -1857,6 +1933,66 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                             cur_trace_start_ts = ""
                         messages.append(item)
 
+                        if ask_questions_list:
+                            messages.append(
+                                {
+                                    "id": f"q-{step_idx}",
+                                    "role": "assistant",
+                                    "content": "",
+                                    "intermediate": False,
+                                    "question_card": {
+                                        "questions": ask_questions_list,
+                                        "answered": False,
+                                    },
+                                    "created_at": created,
+                                    "step_index": step_idx,
+                                    "model": rec_model,
+                                }
+                            )
+                            pending_question_idx = len(messages) - 1
+
+                        cur_focus = step_focus
+                        if real_tools:
+                            cur_trace_start_ts = created or prev_event_ts
+                            cur_trace.extend(real_tools)
+                        pending_tool_count = len(tool_calls)
+                        received_tool_results = 0
+                        last_planner_ts = created
+                    elif ask_questions_list:
+                        # 纯 ask_question 步骤：收口前序轨迹并把交互式提问卡片直接渲染在主消息流中
+                        if thinking:
+                            if not cur_trace_start_ts:
+                                cur_trace_start_ts = prev_event_ts or last_user_ts or created
+                            cur_trace.append(
+                                {
+                                    "kind": "think",
+                                    "label": "思考过程",
+                                    "detail": thinking[:600],
+                                    "created_at": created,
+                                }
+                            )
+                        q_item: dict[str, Any] = {
+                            "id": f"q-{step_idx}",
+                            "role": "assistant",
+                            "content": "",
+                            "intermediate": False,
+                            "question_card": {
+                                "questions": ask_questions_list,
+                                "answered": False,
+                            },
+                            "created_at": created,
+                            "step_index": step_idx,
+                            "model": rec_model,
+                        }
+                        if cur_trace:
+                            dur = _calc_duration_sec(cur_trace_start_ts or prev_event_ts or last_user_ts, created)
+                            q_item["trace"] = cur_trace
+                            q_item["trace_duration_sec"] = dur
+                            q_item["trace_title"] = _summarize_trace(cur_trace, cur_focus, is_live=False, duration_sec=dur)
+                            cur_trace = []
+                            cur_trace_start_ts = ""
+                        messages.append(q_item)
+                        pending_question_idx = len(messages) - 1
                         cur_focus = step_focus
                         if real_tools:
                             cur_trace_start_ts = created or prev_event_ts
@@ -1925,6 +2061,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
         "active_bg_tasks": active_bg_tasks,
         "pending_tool_count": pending_tool_count,
         "received_tool_results": received_tool_results,
+        "waiting_question": pending_question_idx is not None,
         "last_planner_ts": last_planner_ts,
         "last_event_ts": last_event_ts,
         "last_user_ts": last_user_ts,
@@ -2017,6 +2154,7 @@ def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]
     live_phase = "tool" if tools_in_flight else "thinking"
     live_started_at = (last_planner_ts if tools_in_flight else (last_event_ts or last_planner_ts or last_user_ts))
 
+    waiting_question = bool(raw.get("waiting_question"))
     if cur_trace:
         tail_dur = 0 if is_running else _calc_duration_sec(
             cur_trace_start_ts or str(cur_trace[0].get("created_at") or ""),
@@ -2040,7 +2178,7 @@ def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]
                 "step_index": 999999,
             }
         )
-    elif is_running:
+    elif is_running and not waiting_question:
         messages.append(
             {
                 "id": "live-thinking",
@@ -2090,7 +2228,7 @@ def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]
         "version": version,
         "messages": sliced,
         "active_steps": cur_steps,
-        "live_focus": cur_focus if is_running else "",
+        "live_focus": ("等待确认选项" if waiting_question else (cur_focus if is_running else "")),
         "waiting_hint": waiting_hint,
         "total_messages": len(messages),
         "has_more": remaining > 0,

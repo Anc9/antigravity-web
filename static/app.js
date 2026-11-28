@@ -49,6 +49,7 @@
     convAbortCtrl: null,
     convCache: new Map(), // convId -> 最近拉取的 payload 快照（最多 16 个，切回 0ms 秒显）
     convTailMap: new Map(), // convId -> 当前展开条数（首屏默认 40，点“查看更早”升为 240）
+    questionDrafts: new Map(), // msgId -> { selected: Map<qIdx, Set<optIdx>>, other: Map<qIdx, string> }
     openTraceIds: new Set(),
     openFilesChangedIds: new Set(),
   };
@@ -683,6 +684,7 @@
     if (state.convAbortCtrl) { try { state.convAbortCtrl.abort(); } catch {} state.convAbortCtrl = null; }
     state.convCache.clear();
     state.convTailMap.clear();
+    state.questionDrafts.clear();
     clearMessageStage();
     renderAttachments();
     if ($("conv-list")) $("conv-list").innerHTML = "";
@@ -1064,8 +1066,129 @@
     });
   }
 
-  // 消息容器一次性事件委托（复制代码、复制消息、打开本地文件、改动文件查看、切换会话、图片灯箱）
+  // 消息容器一次性事件委托（复制代码、复制消息、提问选项交互、打开本地文件、改动文件查看、切换会话、图片灯箱）
+  function getQuestionDraft(msgId) {
+    let d = state.questionDrafts.get(msgId);
+    if (!d) {
+      d = { selected: new Map(), other: new Map() };
+      state.questionDrafts.set(msgId, d);
+    }
+    return d;
+  }
+
+  function composeQuestionReply(msgId) {
+    const m = (state.lastPayload && state.lastPayload.messages || []).find((x) => x.id === msgId);
+    if (!m || !m.question_card) return "";
+    const qs = m.question_card.questions || [];
+    const draft = getQuestionDraft(msgId);
+    const lines = [];
+    qs.forEach((q, qIdx) => {
+      const picks = [];
+      const set = draft.selected.get(qIdx);
+      if (set && set.size) {
+        Array.from(set).sort((a, b) => a - b).forEach((oIdx) => {
+          const txt = (q.options || [])[oIdx];
+          if (txt) picks.push(txt);
+        });
+      }
+      const otherTxt = String(draft.other.get(qIdx) || "").trim();
+      if (otherTxt) picks.push(otherTxt);
+      if (picks.length) {
+        lines.push(qs.length > 1 ? `A${qIdx + 1}: ${picks.join("；")}` : picks.join("；"));
+      }
+    });
+    return lines.join("\n");
+  }
+
+  function syncQuestionCardButtons(cardEl) {
+    if (!cardEl) return;
+    const mid = cardEl.dataset.qMsgId || "";
+    const reply = composeQuestionReply(mid);
+    const sendBtn = cardEl.querySelector(".q-send-btn");
+    if (sendBtn) sendBtn.disabled = !reply || state.sending;
+  }
+
+  msgContainer.addEventListener("input", (e) => {
+    const inp = e.target.closest(".q-other-input");
+    if (!inp) return;
+    const card = inp.closest(".question-card");
+    const mid = card ? (card.dataset.qMsgId || "") : "";
+    const qIdx = Number(inp.dataset.qIdx || "0");
+    if (!mid) return;
+    getQuestionDraft(mid).other.set(qIdx, inp.value);
+    syncQuestionCardButtons(card);
+  });
+
   msgContainer.addEventListener("click", async (e) => {
+    const qOptBtn = e.target.closest(".q-opt-btn");
+    if (qOptBtn) {
+      const card = qOptBtn.closest(".question-card");
+      const mid = card ? (card.dataset.qMsgId || "") : "";
+      const qIdx = Number(qOptBtn.dataset.qIdx || "0");
+      const oIdx = Number(qOptBtn.dataset.oIdx || "0");
+      const isMulti = qOptBtn.dataset.multi === "1";
+      if (!mid) return;
+      const draft = getQuestionDraft(mid);
+      let set = draft.selected.get(qIdx);
+      if (!set) { set = new Set(); draft.selected.set(qIdx, set); }
+      if (isMulti) {
+        if (set.has(oIdx)) set.delete(oIdx);
+        else set.add(oIdx);
+      } else {
+        if (set.has(oIdx)) set.clear();
+        else { set.clear(); set.add(oIdx); }
+      }
+      const block = qOptBtn.closest(".q-block");
+      if (block) {
+        block.querySelectorAll(".q-opt-btn").forEach((b) => {
+          const idx = Number(b.dataset.oIdx || "-1");
+          b.classList.toggle("selected", set.has(idx));
+        });
+      }
+      syncQuestionCardButtons(card);
+      return;
+    }
+
+    const qCopyBtn = e.target.closest(".q-copy-btn");
+    if (qCopyBtn) {
+      const card = qCopyBtn.closest(".question-card");
+      const mid = card ? (card.dataset.qMsgId || "") : "";
+      const reply = composeQuestionReply(mid);
+      if (!reply) { showToast("请先选择选项或填写补充说明"); return; }
+      try {
+        await navigator.clipboard.writeText(reply);
+        showToast("已复制你的选择");
+      } catch {
+        showToast("复制失败");
+      }
+      return;
+    }
+
+    const qSendBtn = e.target.closest(".q-send-btn");
+    if (qSendBtn) {
+      const card = qSendBtn.closest(".question-card");
+      const mid = card ? (card.dataset.qMsgId || "") : "";
+      const reply = composeQuestionReply(mid);
+      if (!reply || !state.activeId || state.sending) return;
+      const targetConvId = state.activeId;
+      qSendBtn.disabled = true;
+      qSendBtn.textContent = "发送中...";
+      try {
+        await api(`/api/conversations/${encodeURIComponent(targetConvId)}/messages`, {
+          method: "POST",
+          body: JSON.stringify({ prompt: reply }),
+        });
+        showToast("已将选择发送至当前会话");
+        setTimeout(() => loadActiveConversation(false), 260);
+      } catch (err) {
+        showToast("发送失败：" + err.message);
+      } finally {
+        qSendBtn.textContent = "发送所选回复";
+        syncQuestionCardButtons(card);
+      }
+      return;
+    }
+
     const reviewBtn = e.target.closest(".fc-review-btn");
     if (reviewBtn) {
       e.preventDefault();
@@ -1204,9 +1327,98 @@
     const fcDigest = fc && fc.count
       ? `${fc.count}:${fc.added || 0}:${fc.deleted || 0}:${fnv1aHash((fc.files || []).map((f) => `${f.path}:${f.added}:${f.deleted}`).join("|"))}`
       : "0";
+    const qc = m.question_card;
+    const qcDigest = qc && Array.isArray(qc.questions)
+      ? `${qc.answered ? 1 : 0}:${qc.questions.length}:${fnv1aHash(qc.questions.map((q) => `${q.question}|${q.answer || ""}`).join("\n"))}`
+      : "0";
     const liveFlag = m.pending ? (isRunning ? "R" : "I") : "";
     const hideAct = m.intermediate || (isRunning && isLastMsg) ? 1 : 0;
-    return `${m.id}|${m.role}|${m.source || ""}|${c.length}:${fnv1aHash(c)}|${m.intermediate ? 1 : 0}|${hideAct}|${liveFlag}|${m.live_phase || ""}|${m.trace_title || ""}|${m.trace_duration_sec || 0}|${m.started_at || ""}|${tr.length}:${trDigest}|${fcDigest}`;
+    return `${m.id}|${m.role}|${m.source || ""}|${c.length}:${fnv1aHash(c)}|${m.intermediate ? 1 : 0}|${hideAct}|${liveFlag}|${m.live_phase || ""}|${m.trace_title || ""}|${m.trace_duration_sec || 0}|${m.started_at || ""}|${tr.length}:${trDigest}|${fcDigest}|${qcDigest}`;
+  }
+
+  function stripRecPrefix(optText) {
+    const s = String(optText || "").trim();
+    const m = s.match(/^\(\s*Recommended\s*\)\s*/i);
+    if (m) return { rec: true, text: s.slice(m[0].length).trim() };
+    return { rec: false, text: s };
+  }
+
+  function isOptionMatchedAnswer(optRaw, answerRaw) {
+    const ans = String(answerRaw || "").trim();
+    if (!ans) return false;
+    const cleanOpt = stripRecPrefix(optRaw).text;
+    if (ans === optRaw.trim() || ans === cleanOpt) return true;
+    const parts = ans.split(/\n|,\s*(?=\(Recommended\)|[^\s])|;\s*/).map((x) => x.trim()).filter(Boolean);
+    return parts.some((p) => p === optRaw.trim() || p === cleanOpt || stripRecPrefix(p).text === cleanOpt);
+  }
+
+  function buildQuestionCardHtml(msgId, qc) {
+    if (!qc || !Array.isArray(qc.questions) || !qc.questions.length) return "";
+    const answered = Boolean(qc.answered);
+    const qs = qc.questions;
+    const draft = !answered ? state.questionDrafts.get(msgId) : null;
+
+    const headHtml = answered
+      ? `<div class="q-head"><span class="q-status"><span class="q-done-mark">✓</span><span>已确认选择</span></span><span class="q-badge">${qs.length} 项提问</span></div>`
+      : `<div class="q-head"><span class="q-status"><span class="q-dot-wait"></span><span>等待你的确认</span></span><span class="q-badge">${qs.length} 项提问</span></div>`;
+
+    const blocksHtml = qs.map((q, qIdx) => {
+      const numPrefix = qs.length > 1 ? `${qIdx + 1}. ` : "";
+      const multiTag = q.is_multi_select ? '<span class="q-multi-tag">可多选</span>' : "";
+      const titleHtml = `<div class="q-title">${escHtml(numPrefix)}${renderInline(q.question || "请选择处理方式")}${multiTag}</div>`;
+
+      let matchedAny = false;
+      const draftSet = draft ? draft.selected.get(qIdx) : null;
+      const optsHtml = (q.options || []).map((optRaw, oIdx) => {
+        const parsed = stripRecPrefix(optRaw);
+        const recHtml = parsed.rec ? '<span class="q-rec-tag">推荐</span>' : "";
+        if (answered) {
+          const hit = isOptionMatchedAnswer(optRaw, q.answer);
+          if (hit) matchedAny = true;
+          return (
+            `<div class="q-opt${hit ? " answered-hit" : ""}">` +
+            `<span class="q-opt-idx">${hit ? "✓" : oIdx + 1}</span>` +
+            `<span class="q-opt-text">${recHtml}${renderInline(parsed.text)}</span>` +
+            `</div>`
+          );
+        }
+        const isSel = Boolean(draftSet && draftSet.has(oIdx));
+        return (
+          `<button type="button" class="q-opt q-opt-btn${isSel ? " selected" : ""}" data-q-idx="${qIdx}" data-o-idx="${oIdx}" data-multi="${q.is_multi_select ? "1" : "0"}">` +
+          `<span class="q-opt-idx">${oIdx + 1}</span>` +
+          `<span class="q-opt-text">${recHtml}${renderInline(parsed.text)}</span>` +
+          `</button>`
+        );
+      }).join("");
+
+      let extraHtml = "";
+      if (answered && q.answer && !matchedAny) {
+        extraHtml = `<div class="q-custom-ans"><strong>已回复：</strong>${escHtml(q.answer)}</div>`;
+      } else if (!answered) {
+        const otherVal = draft ? String(draft.other.get(qIdx) || "") : "";
+        extraHtml = `<input type="text" class="q-other-input" data-q-idx="${qIdx}" placeholder="或填写其他自定义回复..." value="${escHtml(otherVal)}" />`;
+      }
+      return `<div class="q-block">${titleHtml}<div class="q-options">${optsHtml}</div>${extraHtml}</div>`;
+    }).join("");
+
+    let footHtml = "";
+    if (!answered) {
+      const hasDraft = Boolean(composeQuestionReply(msgId));
+      footHtml =
+        `<div class="q-foot">` +
+        `<div class="q-foot-acts">` +
+        `<button type="button" class="q-send-btn"${hasDraft ? "" : " disabled"}>发送所选回复</button>` +
+        `<button type="button" class="q-copy-btn">复制选择</button>` +
+        `</div>` +
+        `<div class="q-hint">提示：点击发送将作为补充消息推送至会话；若桌面端弹窗仍在等待，请在电脑端点击确认。</div>` +
+        `</div>`;
+    }
+
+    return (
+      `<div class="question-card${answered ? " answered" : " pending"}" data-q-msg-id="${escHtml(msgId)}">` +
+      `${headHtml}<div class="q-body">${blocksHtml}</div>${footHtml}` +
+      `</div>`
+    );
   }
 
   function buildFilesChangedHtml(msgId, fc) {
@@ -1307,12 +1519,14 @@
     }
 
     const hasContent = Boolean(m.content);
+    const hasQuestion = Boolean(m.question_card && Array.isArray(m.question_card.questions) && m.question_card.questions.length);
+    const hasVisual = hasContent || hasQuestion;
     const livePending = Boolean(m.pending && isRunning);
     wrap.className =
       "msg assistant" +
       (m.intermediate ? " intermediate" : "") +
-      (!hasContent ? " trace-only" : "") +
-      (isFresh && hasContent ? " msg-fresh" : "");
+      (!hasVisual ? " trace-only" : "") +
+      (isFresh && hasVisual ? " msg-fresh" : "");
 
     let traceHtml = "";
     if (m.trace && m.trace.length) {
@@ -1375,11 +1589,12 @@
       }
     }
 
+    const questionCardHtml = hasQuestion ? buildQuestionCardHtml(m.id, m.question_card) : "";
     const filesChangedHtml = buildFilesChangedHtml(m.id, m.files_changed);
 
     wrap.innerHTML =
       `<div class="assistant-wrap">` +
-      `<div class="assistant-body">${traceHtml}${bodyHtml}</div>` +
+      `<div class="assistant-body">${traceHtml}${bodyHtml}${questionCardHtml}</div>` +
       `${filesChangedHtml}` +
       `${footHtml}` +
       `</div>`;
