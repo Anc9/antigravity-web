@@ -175,12 +175,13 @@
   const sidebarEl = $("sidebar");
   const backdropEl = $("drawer-backdrop");
   function setDrawer(open) {
+    sidebarEl.classList.toggle("open", open);
+    backdropEl.classList.toggle("open", open);
     sidebarEl.classList.remove("dragging");
     backdropEl.classList.remove("dragging");
     sidebarEl.style.transform = "";
+    sidebarEl.style.boxShadow = "";
     backdropEl.style.opacity = "";
-    sidebarEl.classList.toggle("open", open);
-    backdropEl.classList.toggle("hidden", !open);
   }
   $("menu-btn").addEventListener("click", () => setDrawer(true));
   backdropEl.addEventListener("click", () => setDrawer(false));
@@ -264,9 +265,9 @@
           if (document.activeElement && typeof document.activeElement.blur === "function") {
             document.activeElement.blur();
           }
+          backdropEl.style.opacity = "0";
           sidebarEl.classList.add("dragging");
           backdropEl.classList.add("dragging");
-          backdropEl.classList.remove("hidden");
         } else if (isOpen && dx < -12 && Math.abs(dx) > Math.abs(dy) * 1.4) {
           mode = "close";
           sidebarEl.classList.add("dragging");
@@ -284,6 +285,7 @@
         progress = Math.max(0, Math.min(1, 1 + dx / drawerW));
       }
       sidebarEl.style.transform = `translate3d(${(progress - 1) * 100}%, 0, 0)`;
+      sidebarEl.style.boxShadow = progress > 0.02 ? "" : "none";
       backdropEl.style.opacity = String(progress);
     }, { passive: false });
 

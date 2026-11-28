@@ -2502,13 +2502,25 @@ html.kb-open .composer-bar {
 .backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.48);
-  backdrop-filter: blur(3px);
-  -webkit-backdrop-filter: blur(3px);
+  background: rgba(0, 0, 0, 0.32);
   z-index: 30;
-  transition: opacity 0.22s ease;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.24s;
 }
-.sidebar.dragging, .backdrop.dragging {
+.backdrop.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+}
+.backdrop.dragging {
+  visibility: visible;
+  pointer-events: auto;
+  transition: none !important;
+}
+.sidebar.dragging {
   transition: none !important;
 }
 
@@ -2523,20 +2535,24 @@ html.kb-open .composer-bar {
     max-width: 336px;
     transform: translate3d(-100%, 0, 0);
     will-change: transform;
-    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-    box-shadow: var(--shadow-lg);
-  }
-  /* 彻底清除收起态抽屉向屏幕左侧溢出的阴影暗边 */
-  .sidebar:not(.open):not(.dragging) {
     box-shadow: none;
     visibility: hidden;
     pointer-events: none;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s ease, visibility 0s linear 0.24s;
   }
-  .sidebar.open, .sidebar.dragging {
+  .sidebar.open {
+    transform: translate3d(0, 0, 0);
+    box-shadow: var(--shadow-lg);
     visibility: visible;
     pointer-events: auto;
+    transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s ease, visibility 0s linear 0s;
   }
-  .sidebar.open { transform: translate3d(0, 0, 0); }
+  .sidebar.dragging {
+    box-shadow: var(--shadow-lg);
+    visibility: visible;
+    pointer-events: auto;
+    transition: none !important;
+  }
   .topbar-meta { display: none; }
   .messages { padding: 18px 20px 28px; gap: 22px; }
   .assistant-wrap { padding: 0 2px; }
