@@ -41,7 +41,10 @@
     stepsCardEl: null,
     stepsCardSig: "",
     stepsCardOpen: false,
+    waitingHintEl: null,
+    waitingHintSig: "",
     openTraceIds: new Set(),
+    openFilesChangedIds: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -976,6 +979,20 @@
   const codeBlockMap = new Map();
   const rawMsgMap = new Map();
 
+  const SEND_ARROW_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>';
+  const RUNNING_STOP_SVG =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2.6"/></svg>';
+
+  function formatDurationSec(sec) {
+    const n = Number(sec) || 0;
+    if (n < 1) return "";
+    if (n < 60) return `${n}s`;
+    const m = Math.floor(n / 60);
+    const s = n % 60;
+    return s ? `${m}m ${s}s` : `${m}m`;
+  }
+
   function formatElapsed(iso) {
     if (!iso) return "";
     const ts = Date.parse(iso);
@@ -996,8 +1013,29 @@
     });
   }
 
-  // 消息容器一次性事件委托（复制代码、复制消息、打开本地文件、切换会话、图片灯箱）
+  // 消息容器一次性事件委托（复制代码、复制消息、打开本地文件、改动文件查看、切换会话、图片灯箱）
   msgContainer.addEventListener("click", async (e) => {
+    const reviewBtn = e.target.closest(".fc-review-btn");
+    if (reviewBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const card = reviewBtn.closest(".files-changed-card");
+      const firstPath = reviewBtn.dataset.firstPath || "";
+      const fileCount = Number(reviewBtn.dataset.fileCount || "0");
+      if (fileCount <= 1 && firstPath) {
+        openLocalFile(firstPath);
+      } else if (card) {
+        if (!card.open) {
+          card.open = true;
+          const fcid = card.dataset.fcId || "";
+          if (fcid) state.openFilesChangedIds.add(fcid);
+        } else if (firstPath) {
+          openLocalFile(firstPath);
+        }
+      }
+      return;
+    }
+
     const copyBtn = e.target.closest(".copy-btn");
     if (copyBtn) {
       const code = codeBlockMap.get(copyBtn.dataset.copyKey || "") || "";
@@ -1034,7 +1072,7 @@
       return;
     }
 
-    const fileTarget = e.target.closest(".file-chip:not(.conv-ref-chip), .user-file-pill, .trace-file-btn");
+    const fileTarget = e.target.closest(".file-chip:not(.conv-ref-chip), .user-file-pill, .trace-file-btn, .fc-file-row");
     if (fileTarget) {
       const fp = fileTarget.dataset.filePath || "";
       if (fp) openLocalFile(fp);
@@ -1066,6 +1104,8 @@
     state.renderedItems = [];
     state.stepsCardEl = null;
     state.stepsCardSig = "";
+    state.waitingHintEl = null;
+    state.waitingHintSig = "";
   }
 
   function fnv1aHash(str) {
@@ -1077,17 +1117,68 @@
     return (h >>> 0).toString(36);
   }
 
-  function msgSignature(m, isRunning) {
+  function msgSignature(m, isRunning, isLastMsg) {
     const c = String(m.content || "");
     const tr = m.trace || [];
     const trDigest = tr.length
       ? fnv1aHash(tr.map((t) => `${t.label || ""}:${t.detail || ""}:${t.file || ""}`).join("\n"))
       : "0";
+    const fc = m.files_changed;
+    const fcDigest = fc && fc.count
+      ? `${fc.count}:${fc.added || 0}:${fc.deleted || 0}:${fnv1aHash((fc.files || []).map((f) => `${f.path}:${f.added}:${f.deleted}`).join("|"))}`
+      : "0";
     const liveFlag = m.pending ? (isRunning ? "R" : "I") : "";
-    return `${m.id}|${m.role}|${m.source || ""}|${c.length}:${fnv1aHash(c)}|${m.intermediate ? 1 : 0}|${liveFlag}|${m.live_phase || ""}|${m.trace_title || ""}|${m.started_at || ""}|${tr.length}:${trDigest}`;
+    const hideAct = m.intermediate || (isRunning && isLastMsg) ? 1 : 0;
+    return `${m.id}|${m.role}|${m.source || ""}|${c.length}:${fnv1aHash(c)}|${m.intermediate ? 1 : 0}|${hideAct}|${liveFlag}|${m.live_phase || ""}|${m.trace_title || ""}|${m.trace_duration_sec || 0}|${m.started_at || ""}|${tr.length}:${trDigest}|${fcDigest}`;
   }
 
-  function buildMessageElement(m, isRunning, isFresh) {
+  function buildFilesChangedHtml(msgId, fc) {
+    if (!fc || !fc.count || !Array.isArray(fc.files) || !fc.files.length) return "";
+    const isOpen = state.openFilesChangedIds.has(msgId);
+    const firstPath = fc.files[0].path || "";
+    const statsHtml =
+      (fc.added ? `<span class="fc-add">+${fc.added}</span>` : "") +
+      (fc.deleted ? `<span class="fc-del">-${fc.deleted}</span>` : "");
+    const nameCounts = new Map();
+    fc.files.forEach((f) => {
+      const n = String(f.name || f.path || "文件");
+      nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+    });
+    const rowsHtml = fc.files
+      .map((f) => {
+        const baseName = String(f.name || f.path || "文件");
+        let dispName = baseName;
+        if ((nameCounts.get(baseName) || 0) > 1 && f.path) {
+          const parts = String(f.path).replace(/\\/g, "/").split("/").filter(Boolean);
+          if (parts.length >= 2) dispName = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+        }
+        const fStats =
+          (f.added ? `<span class="fc-add">+${f.added}</span>` : "") +
+          (f.deleted ? `<span class="fc-del">-${f.deleted}</span>` : "");
+        return (
+          `<button type="button" class="fc-file-row" data-file-path="${escHtml(f.path || "")}" title="点击查看：${escHtml(f.path || baseName)}">` +
+          `<span class="fc-file-name">${escHtml(dispName)}</span>` +
+          `<span class="fc-file-stats">${fStats}</span>` +
+          `</button>`
+        );
+      })
+      .join("");
+    return (
+      `<details class="files-changed-card" data-fc-id="${escHtml(msgId)}" ${isOpen ? "open" : ""}>` +
+      `<summary class="fc-head">` +
+      `<span class="fc-left">` +
+      `<span class="fc-count">${fc.count} 个文件已修改</span>` +
+      `${statsHtml}` +
+      `<span class="fc-chevron">${CHEVRON_RIGHT_SVG}</span>` +
+      `</span>` +
+      `<button type="button" class="fc-review-btn" data-first-path="${escHtml(firstPath)}" data-file-count="${fc.count}">查看</button>` +
+      `</summary>` +
+      `<div class="fc-list">${rowsHtml}</div>` +
+      `</details>`
+    );
+  }
+
+  function buildMessageElement(m, isRunning, isFresh, isLastMsg) {
     const wrap = document.createElement("div");
     wrap.dataset.msgId = m.id;
 
@@ -1150,14 +1241,16 @@
     let traceHtml = "";
     if (m.trace && m.trace.length) {
       const isOpen = state.openTraceIds.has(m.id);
-      const titleText = m.trace_title || (livePending ? "正在执行任务" : `思考与工具调用 · ${m.trace.length} 步`);
-      const countBadge = m.trace.length > 1 ? `<span class="trace-count-badge">${m.trace.length}</span>` : "";
-      const elapsedHtml = livePending && m.started_at
-        ? `<span class="live-elapsed" data-started-at="${escHtml(m.started_at)}">${escHtml(formatElapsed(m.started_at))}</span>`
-        : "";
-      const summary = livePending
-        ? `<span class="spinner"></span><span>${escHtml(titleText)}</span>${countBadge}${elapsedHtml}`
-        : `<span class="trace-done-ic">✓</span><span>${escHtml(titleText)}</span>${countBadge}`;
+      const titleText = m.trace_title || (livePending ? "正在执行" : `执行了 ${m.trace.length} 步`);
+      let timeHtml = "";
+      if (livePending && m.started_at) {
+        timeHtml = `<span class="live-elapsed" data-started-at="${escHtml(m.started_at)}">${escHtml(formatElapsed(m.started_at))}</span>`;
+      } else if (!livePending && m.trace_duration_sec >= 1) {
+        const durStr = formatDurationSec(m.trace_duration_sec);
+        if (durStr && !titleText.includes(durStr)) {
+          timeHtml = `<span class="trace-dur">${escHtml(durStr)}</span>`;
+        }
+      }
       const rows = m.trace
         .map((t) => {
           const labelNode = t.file
@@ -1169,17 +1262,16 @@
         .join("");
       traceHtml =
         `<details class="trace-details${livePending ? " live" : ""}" data-trace-id="${escHtml(m.id)}" ${isOpen ? "open" : ""}>` +
-        `<summary>${summary}<span class="trace-chevron">${CHEVRON_RIGHT_SVG}</span></summary>` +
+        `<summary><span>${escHtml(titleText)}</span>${timeHtml}<span class="trace-chevron">${CHEVRON_RIGHT_SVG}</span></summary>` +
         `<div class="trace-list">${rows}</div></details>`;
     } else if (livePending) {
-      // 无工具轨迹的纯思考等待行（带实时秒表）
-      const thinkTitle = m.trace_title || "正在思考与生成回复";
+      // 无工具轨迹的纯思考等待行（官方极简无框纯文字 + 实时秒表）
+      const thinkTitle = m.trace_title || "正在思考";
       const elapsedHtml = m.started_at
         ? `<span class="live-elapsed" data-started-at="${escHtml(m.started_at)}">${escHtml(formatElapsed(m.started_at))}</span>`
         : "";
       traceHtml =
         `<div class="live-thinking-row">` +
-        `<span class="spinner"></span>` +
         `<span>${escHtml(thinkTitle)}</span>` +
         `${elapsedHtml}` +
         `</div>`;
@@ -1196,8 +1288,8 @@
         (_, idx) => `data-copy-key="${escHtml(m.id)}:${idx}"`
       );
       bodyHtml = `<div class="md">${htmlWithKeys}</div>`;
-      // 仅最终答复（非中间进度段）显示底部复制与时间栏，对齐桌面端极简流
-      if (!m.intermediate) {
+      // 仅最终收口回复且非当前正在运行尾部时显示底部操作栏（镜像对称：复制在左 + 时间在右）
+      if (!m.intermediate && !(isRunning && isLastMsg)) {
         const rel = formatMsgTime(m.created_at);
         footHtml =
           `<div class="msg-actions-row">` +
@@ -1207,9 +1299,12 @@
       }
     }
 
+    const filesChangedHtml = buildFilesChangedHtml(m.id, m.files_changed);
+
     wrap.innerHTML =
       `<div class="assistant-wrap">` +
       `<div class="assistant-body">${traceHtml}${bodyHtml}</div>` +
+      `${filesChangedHtml}` +
       `${footHtml}` +
       `</div>`;
 
@@ -1220,6 +1315,15 @@
         if (!tid) return;
         if (det.open) state.openTraceIds.add(tid);
         else state.openTraceIds.delete(tid);
+      });
+    }
+    const fcDet = wrap.querySelector(".files-changed-card");
+    if (fcDet) {
+      fcDet.addEventListener("toggle", () => {
+        const fcid = fcDet.dataset.fcId;
+        if (!fcid) return;
+        if (fcDet.open) state.openFilesChangedIds.add(fcid);
+        else state.openFilesChangedIds.delete(fcid);
       });
     }
     return wrap;
@@ -1285,7 +1389,42 @@
     msgContainer.appendChild(cardWrap);
   }
 
-  // --- 增量渲染对话流（1:1 桌面端交替流 + 零闪屏局部 Diff） ---
+  function syncWaitingHint(hintText) {
+    const clean = String(hintText || "").trim();
+    if (!clean) {
+      if (state.waitingHintEl) {
+        state.waitingHintEl.remove();
+        state.waitingHintEl = null;
+        state.waitingHintSig = "";
+      }
+      return;
+    }
+    if (state.waitingHintEl && state.waitingHintSig === clean) {
+      if (state.waitingHintEl.parentNode === msgContainer) {
+        if (state.stepsCardEl && state.stepsCardEl.parentNode === msgContainer) {
+          if (state.waitingHintEl.nextElementSibling !== state.stepsCardEl) {
+            msgContainer.insertBefore(state.waitingHintEl, state.stepsCardEl);
+          }
+        } else if (msgContainer.lastElementChild !== state.waitingHintEl) {
+          msgContainer.appendChild(state.waitingHintEl);
+        }
+      }
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "waiting-hint-wrap";
+    wrap.innerHTML = `<div class="waiting-hint-row" title="${escHtml(clean)}">${escHtml(clean)}</div>`;
+    if (state.waitingHintEl) state.waitingHintEl.remove();
+    state.waitingHintEl = wrap;
+    state.waitingHintSig = clean;
+    if (state.stepsCardEl && state.stepsCardEl.parentNode === msgContainer) {
+      msgContainer.insertBefore(wrap, state.stepsCardEl);
+    } else {
+      msgContainer.appendChild(wrap);
+    }
+  }
+
+  // --- 增量渲染对话流（对标官方 Web 端交替流 + 零闪屏局部 Diff） ---
   function renderMessages(payload) {
     state.lastPayload = payload;
     const nearBottom = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight < 140;
@@ -1297,15 +1436,16 @@
     $("active-title").textContent = payload.title || state.activeId.slice(0, 8);
     $("active-run-dot").classList.toggle("hidden", !isRunning);
     if (isRunning) {
-      const focusTxt = payload.live_focus ? ` · ${payload.live_focus}` : " · 桌面端实时同步出字中...";
+      const focusTxt = payload.live_focus ? ` · ${payload.live_focus}` : " · 运行中";
       $("active-meta").textContent = `${state.activeId.slice(0, 8)}${focusTxt}`;
     } else {
-      $("active-meta").textContent = `${state.activeId.slice(0, 8)} · 共 ${payload.total_messages || 0} 条记录 · 与桌面端实时同步`;
+      $("active-meta").textContent = `${state.activeId.slice(0, 8)} · ${payload.total_messages || 0} 条记录`;
     }
 
     state.activeModelId = payload.current_model || "";
     state.activeModelLabel = payload.current_model_label || payload.current_model || "";
     updateModelButton(isRunning);
+    syncSendReady();
 
     // 若刚从运行中切换为空闲，顺带刷新侧边栏与产物清单
     if (prevRunState === "RUN_STATE_RUNNING" && !isRunning) {
@@ -1335,7 +1475,7 @@
         pending: true,
         live_phase: "thinking",
         trace: [],
-        trace_title: "已发送到桌面端，等待开始思考",
+        trace_title: "正在思考",
         started_at: new Date(state.lastSentAt || Date.now()).toISOString(),
       });
     }
@@ -1384,11 +1524,12 @@
     }
 
     const isIncremental = !switchingConv && state.renderedItems.length > 0;
-    const nextSigs = normalizedMsgs.map((m) => msgSignature(m, isRunning));
+    const totalNorm = normalizedMsgs.length;
+    const nextSigs = normalizedMsgs.map((m, idx) => msgSignature(m, isRunning, idx === totalNorm - 1));
 
     // 计算稳定公共前缀：完全未变化的历史消息节点原封不动保留，0 闪屏不打断选中
     let commonLen = 0;
-    const minLen = Math.min(state.renderedItems.length, normalizedMsgs.length);
+    const minLen = Math.min(state.renderedItems.length, totalNorm);
     while (
       commonLen < minLen &&
       state.renderedItems[commonLen].id === normalizedMsgs[commonLen].id &&
@@ -1412,21 +1553,28 @@
 
     // 追加新的或变更的节点
     const frag = document.createDocumentFragment();
-    for (let i = commonLen; i < normalizedMsgs.length; i++) {
+    for (let i = commonLen; i < totalNorm; i++) {
       const m = normalizedMsgs[i];
-      const el = buildMessageElement(m, isRunning || m.id === "opt-live-wait", isIncremental);
+      const el = buildMessageElement(
+        m,
+        isRunning || m.id === "opt-live-wait",
+        isIncremental,
+        i === totalNorm - 1
+      );
       state.renderedItems.push({ id: m.id, sig: nextSigs[i], el });
       frag.appendChild(el);
     }
     if (frag.childNodes.length) {
-      if (state.stepsCardEl && state.stepsCardEl.parentNode === msgContainer) {
-        msgContainer.insertBefore(frag, state.stepsCardEl);
-      } else {
-        msgContainer.appendChild(frag);
-      }
+      const anchor =
+        (state.waitingHintEl && state.waitingHintEl.parentNode === msgContainer && state.waitingHintEl) ||
+        (state.stepsCardEl && state.stepsCardEl.parentNode === msgContainer && state.stepsCardEl) ||
+        null;
+      if (anchor) msgContainer.insertBefore(frag, anchor);
+      else msgContainer.appendChild(frag);
     }
 
-    // 同步桌面端 update_steps 步骤清单微卡片
+    // 同步后台异步等待提示与桌面端 update_steps 步骤清单微卡片
+    syncWaitingHint(payload.waiting_hint || "");
     syncStepsCard(payload.active_steps || [], isRunning);
 
     if (nearBottom) {
@@ -1651,6 +1799,7 @@
     state.activeVersion = "";
     state.activeRunState = "RUN_STATE_IDLE";
     state.openTraceIds.clear();
+    state.openFilesChangedIds.clear();
     state.stepsCardOpen = false;
     localStorage.setItem("agy_last_conv", convId);
 
@@ -1767,7 +1916,16 @@
     const inp = $("prompt-input");
     if (!btn || !inp) return;
     const has = Boolean(inp.value.trim() || state.attachments.length);
+    const showRunning = state.activeRunState === "RUN_STATE_RUNNING" && !has && !state.sending;
     btn.classList.toggle("ready", has);
+    btn.classList.toggle("running-stop", showRunning);
+    const nextMode = showRunning ? "running" : "send";
+    if (btn.dataset.btnMode !== nextMode) {
+      btn.dataset.btnMode = nextMode;
+      btn.innerHTML = showRunning ? RUNNING_STOP_SVG : SEND_ARROW_SVG;
+      btn.title = showRunning ? "桌面端正在执行中（可直接输入随时插话）" : "发送消息";
+      btn.setAttribute("aria-label", showRunning ? "正在执行中" : "发送");
+    }
   }
 
   function renderAttachments() {
@@ -2645,7 +2803,14 @@
   $("composer").addEventListener("submit", async (e) => {
     e.preventDefault();
     const rawText = promptInput.value.trim();
-    if (state.sending || (!rawText && !state.attachments.length) || !state.activeId) return;
+    if (!rawText && !state.attachments.length) {
+      if (state.activeRunState === "RUN_STATE_RUNNING") {
+        showToast("桌面端正在执行中，可直接输入消息随时插话");
+        promptInput.focus();
+      }
+      return;
+    }
+    if (state.sending || !state.activeId) return;
     if (state.attachments.some((a) => a.uploading)) {
       showToast("附件正在极速上传中，请稍候 1 秒...");
       return;
