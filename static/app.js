@@ -79,6 +79,17 @@
     };
   }
 
+  let kbPinBottomUntil = 0;
+
+  function markKbPinIfNearBottom() {
+    const box = $("messages");
+    if (!box) return;
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+    if (dist < 180) {
+      kbPinBottomUntil = Date.now() + 750;
+    }
+  }
+
   function syncViewportHeight() {
     const vv = window.visualViewport;
     const rawVvH = vv ? Math.round(vv.height) : window.innerHeight;
@@ -91,6 +102,14 @@
     } else {
       baseViewportH = Math.max(baseViewportH, innerH, rawVvH);
     }
+
+    // 在收缩 --vvh 前先捕获消息容器旧高度与位置，用于键盘弹起时的精确底锚补偿
+    const box = $("messages");
+    const prevClientH = box ? box.clientHeight : 0;
+    const prevScrollTop = box ? box.scrollTop : 0;
+    const prevScrollH = box ? box.scrollHeight : 0;
+    const wasNearBottom = box ? (prevScrollH - prevScrollTop - prevClientH) < 160 : false;
+    const pinnedToBottom = Date.now() < kbPinBottomUntil;
 
     // 键盘缩减 >110px 或移动端输入框聚焦时立即切换 kb-open，消除输入法与输入框之间的多余空隙
     const activeEl = document.activeElement;
@@ -119,6 +138,18 @@
 
     document.documentElement.style.setProperty("--vvh", `${targetH}px`);
     if (vv) window.scrollTo(0, 0);
+
+    // 键盘弹起压缩消息视口时：原本在底部则牢牢贴底，原本在看历史则补偿压矮高度保持原底行不被遮挡
+    if (box && prevClientH > 0) {
+      const nextClientH = box.clientHeight;
+      const deltaH = prevClientH - nextClientH;
+      if (pinnedToBottom || (wasNearBottom && deltaH !== 0)) {
+        box.scrollTop = box.scrollHeight;
+      } else if (kbOpen && deltaH > 4) {
+        box.scrollTop = prevScrollTop + deltaH;
+      }
+    }
+
     window.__agyViewportDebug = {
       isIOS, isStandalone, landscape, safe, screenH, innerH, rawVvH, baseViewportH, kbOpen, missingGap, targetH,
     };
@@ -138,6 +169,7 @@
     if (!document.hidden) setTimeout(syncViewportHeight, 80);
   });
   document.addEventListener("focusout", () => {
+    kbPinBottomUntil = 0;
     setTimeout(syncViewportHeight, 80);
     setTimeout(syncViewportHeight, 320);
   });
@@ -2969,9 +3001,14 @@
       uploadBrowserFiles(items);
     }
   });
+  // 用户手指主动触摸滚动消息列表时立刻释放键盘锁底，绝不与手势抢滚动权
+  msgContainer.addEventListener("touchstart", () => { kbPinBottomUntil = 0; }, { passive: true });
   promptInput.addEventListener("focus", () => {
+    markKbPinIfNearBottom();
     syncViewportHeight();
-    setTimeout(syncViewportHeight, 120);
+    setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 80);
+    setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 220);
+    setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 380);
   });
   promptInput.addEventListener("input", () => {
     promptInput.style.height = "auto";
