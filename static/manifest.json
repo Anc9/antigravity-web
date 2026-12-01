@@ -3,8 +3,7 @@
   "short_name": "Antigravity",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#070708",
-  "theme_color": "#070708",
+  "background_color": "#ffffff",
   "icons": [
     {
       "src": "/static/apple-touch-icon.png?v=13",

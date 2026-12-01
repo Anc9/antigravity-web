@@ -184,12 +184,24 @@
     state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2000);
   }
 
-  // --- 主题切换（状态栏 theme-color 与页面/侧栏基底 100% 严格一致，消除顶部色差） ---
+  // --- 主题切换（销毁重建 meta[name="theme-color"] + 同步 color-scheme 与实色背景，强制 iOS Safari / PWA 状态栏即刻变色） ---
   function syncThemeColor() {
     const attr = document.documentElement.getAttribute("data-theme");
     const isDark = attr ? attr === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const meta = $("meta-theme-color");
-    if (meta) meta.setAttribute("content", isDark ? "#0b0d12" : "#ffffff");
+    const color = isDark ? "#0b0d12" : "#ffffff";
+    const scheme = isDark ? "dark" : "light";
+
+    document.documentElement.style.colorScheme = scheme;
+    document.documentElement.style.backgroundColor = color;
+    if (document.body) document.body.style.backgroundColor = color;
+
+    // iOS Safari / WebKit 对已有 theme-color meta 仅改 content 属性常不重采样，必须移除后重新插入新节点
+    document.querySelectorAll('meta[name="theme-color"]').forEach((node) => node.remove());
+    const nextMeta = document.createElement("meta");
+    nextMeta.id = "meta-theme-color";
+    nextMeta.name = "theme-color";
+    nextMeta.content = color;
+    document.head.appendChild(nextMeta);
   }
   const savedTheme = localStorage.getItem("agy_theme");
   if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
@@ -202,6 +214,8 @@
     document.documentElement.setAttribute("data-theme", next);
     localStorage.setItem("agy_theme", next);
     syncThemeColor();
+    // 下一帧补一次轻触发，确保部分 iOS WebKit 版本完成顶栏重绘
+    requestAnimationFrame(() => syncThemeColor());
     showToast(next === "dark" ? "已切换深色主题" : "已切换浅色主题");
   });
 

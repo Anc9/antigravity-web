@@ -1,7 +1,8 @@
 /* Antigravity 2.0 极速 Web 控制台 · 护眼高层次双主题视觉系统 */
 :root {
+  color-scheme: light;
   --bg: #ffffff;
-  --topbar-bg: rgba(255, 255, 255, 0.96);
+  --topbar-bg: #ffffff;
   --topbar-border: #f0f0f0;
   --sidebar-bg: #f8f9fa;
   --surface: #ffffff;
@@ -68,8 +69,9 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #0b0d12;
-    --topbar-bg: rgba(11, 13, 18, 0.94);
+    --topbar-bg: #0b0d12;
     --topbar-border: rgba(255, 255, 255, 0.07);
     --sidebar-bg: #0b0d12;
     --surface: #11141c;
@@ -133,9 +135,13 @@
   }
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0b0d12;
-  --topbar-bg: rgba(11, 13, 18, 0.94);
+  --topbar-bg: #0b0d12;
   --topbar-border: rgba(255, 255, 255, 0.07);
   --sidebar-bg: #0b0d12;
   --surface: #11141c;
