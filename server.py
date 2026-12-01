@@ -89,25 +89,112 @@ _SSE_LOCK = threading.Lock()
 _SSE_ACTIVE_COUNT = 0
 MAX_SSE_CONNECTIONS = 24
 
-# 模型列表缓存（ts, list[{"id", "label"}]）+ 异步刷新标记（绝不在请求热路径同步阻塞 6~7 秒）
+# 模型列表缓存（ts, is_real, list[{"id", "label", "family", "tier", "group"}]）+ 磁盘持久化缓存
 _MODELS_CACHE_LOCK = threading.Lock()
-_MODELS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_MODELS_CACHE: tuple[float, bool, list[dict[str, str]]] = (0.0, False, [])
 _MODELS_REFRESHING = False
+_MODELS_DISK_CACHE = DATA_DIR / "models_cache.json"
 
 DEFAULT_MODELS_FALLBACK = [
-    {"id": "default", "label": "桌面端默认模型"},
-    {"id": "pro", "label": "Pro（强推理档位）"},
-    {"id": "flash", "label": "Flash（快速档位）"},
-    {"id": "flash_lite", "label": "Flash Lite（极速档位）"},
+    {"id": "pro", "label": "Pro", "family": "默认档位", "tier": "Pro", "group": "main"},
+    {"id": "flash", "label": "Flash", "family": "默认档位", "tier": "Flash", "group": "main"},
+    {"id": "flash_lite", "label": "Flash Lite", "family": "默认档位", "tier": "Flash Lite", "group": "main"},
 ]
+
+_TIER_ORDER = {
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "extra high": 4,
+    "xhigh": 4,
+    "neon": 1,
+    "carbon": 2,
+    "argon": 3,
+}
+
+_FAMILY_ORDER = {
+    "gemini 4 neon": 1,
+    "gemini 4 carbon": 2,
+    "gemini 4 hydrogen": 3,
+    "claude opus 5.5": 4,
+    "claude sonnet 5.5": 5,
+    "orchestrator": 90,
+}
+
+
+def _normalize_model_entry(mid: str, raw_label: str) -> dict[str, str]:
+    """将 agy models 的原始行规范为包含 family / tier / group 的官方显示结构。"""
+    clean_id = mid.strip()
+    lbl = raw_label.strip()
+    m = re.match(r"^(.*?)\s*\(([^)]+)\)\s*$", lbl)
+    if m:
+        family = m.group(1).strip()
+        tier = m.group(2).strip()
+        if tier.lower() == "xhigh":
+            tier = "Extra High"
+        lbl = f"{family} ({tier})"
+    else:
+        family = lbl
+        tier = ""
+    group = "orchestrator" if ("orchestrator" in clean_id.lower() or family.lower() == "orchestrator") else "main"
+    return {
+        "id": clean_id,
+        "label": lbl,
+        "family": family,
+        "tier": tier,
+        "group": group,
+    }
+
+
+def _sort_model_entries(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    """按官方模型家族优先级 + 档位从低到高（Low → Medium → High → Extra High）稳定排序。"""
+    indexed = list(enumerate(items))
+
+    def _key(pair: tuple[int, dict[str, str]]) -> tuple[int, int, int, int]:
+        orig_idx, item = pair
+        grp_rank = 1 if item.get("group") == "orchestrator" else 0
+        fam_low = str(item.get("family") or "").lower()
+        fam_rank = _FAMILY_ORDER.get(fam_low, 50)
+        tier_low = str(item.get("tier") or "").lower()
+        tier_rank = _TIER_ORDER.get(tier_low, 50)
+        return (grp_rank, fam_rank, tier_rank, orig_idx)
+
+    indexed.sort(key=_key)
+    return [item for _, item in indexed]
+
+
+def _load_models_disk_cache() -> list[dict[str, str]]:
+    """读取上次持久化落盘的真实模型列表，消除 Sidecar 重启前几秒露出兜底假项的问题。"""
+    try:
+        if not _MODELS_DISK_CACHE.is_file():
+            return []
+        raw = json.loads(_MODELS_DISK_CACHE.read_text(encoding="utf-8"))
+        if isinstance(raw, list) and raw:
+            valid = [
+                _normalize_model_entry(str(x.get("id") or ""), str(x.get("label") or ""))
+                for x in raw
+                if isinstance(x, dict) and x.get("id") and x.get("label")
+            ]
+            return _sort_model_entries(valid) if valid else []
+    except Exception:
+        pass
+    return []
+
+
+def _save_models_disk_cache(items: list[dict[str, str]]) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _MODELS_DISK_CACHE.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _refresh_models_worker() -> None:
-    """后台线程刷新本机 `agy models` 可用模型清单，避免阻塞切会话与接口响应。"""
+    """后台线程刷新本机 `agy models` 真实可用模型清单，避免阻塞切会话与接口响应。"""
     global _MODELS_REFRESHING, _MODELS_CACHE
     try:
-        items: list[dict[str, str]] = list(DEFAULT_MODELS_FALLBACK)
-        seen = {x["id"] for x in items}
+        real_items: list[dict[str, str]] = []
+        seen: set[str] = set()
         agy_bin = shutil.which("agy") or str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
         if agy_bin and Path(agy_bin).is_file():
             try:
@@ -117,7 +204,7 @@ def _refresh_models_worker() -> None:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=8,
+                    timeout=10,
                 )
                 if proc.returncode == 0 and proc.stdout:
                     for line in proc.stdout.splitlines():
@@ -129,11 +216,14 @@ def _refresh_models_worker() -> None:
                             mid, label = parts[0].strip(), parts[1].strip()
                             if mid and mid not in seen:
                                 seen.add(mid)
-                                items.append({"id": mid, "label": label})
+                                real_items.append(_normalize_model_entry(mid, label))
             except Exception:
                 pass
-        with _MODELS_CACHE_LOCK:
-            _MODELS_CACHE = (time.time(), items)
+        if real_items:
+            sorted_items = _sort_model_entries(real_items)
+            _save_models_disk_cache(sorted_items)
+            with _MODELS_CACHE_LOCK:
+                _MODELS_CACHE = (time.time(), True, sorted_items)
     finally:
         with _MODELS_CACHE_LOCK:
             _MODELS_REFRESHING = False
@@ -149,30 +239,66 @@ def trigger_models_refresh_async() -> None:
     threading.Thread(target=_refresh_models_worker, daemon=True, name="models-refresh").start()
 
 
-def get_available_models() -> list[dict[str, str]]:
-    """非阻塞获取可用模型清单（30 分钟缓存；过期或冷启动时后台刷新，热路径 0ms 返回）。"""
+def get_available_models_with_meta() -> tuple[list[dict[str, str]], bool]:
+    """
+    非阻塞获取真实模型清单 `(models, loading)`：
+    - 优先返回内存缓存或磁盘持久化真实清单，绝不把假兜底档位硬拼到真实模型顶部；
+    - 过期或首次冷启动时后台异步刷新，返回 `loading=True` 供前端自动复查更新。
+    """
+    global _MODELS_CACHE
     now = time.time()
     need_refresh = False
     with _MODELS_CACHE_LOCK:
-        ts, cached = _MODELS_CACHE
-        if cached and (now - ts) < 1800:
-            return cached
+        ts, is_real, cached = _MODELS_CACHE
+        if cached and is_real and (now - ts) < 1800:
+            return cached, False
+        if not cached:
+            disk_items = _load_models_disk_cache()
+            if disk_items:
+                _MODELS_CACHE = (0.0, True, disk_items)
+                cached = disk_items
+                is_real = True
         need_refresh = True
-        fallback = cached if cached else list(DEFAULT_MODELS_FALLBACK)
+        result = cached if cached else list(DEFAULT_MODELS_FALLBACK)
+        still_loading = not is_real
     if need_refresh:
         trigger_models_refresh_async()
-    return fallback
+    return result, still_loading
+
+
+def get_available_models() -> list[dict[str, str]]:
+    """非阻塞获取可用模型清单。"""
+    return get_available_models_with_meta()[0]
+
+
+def _canonical_model_id(model_id: str) -> str:
+    """归一化 transcript 中可能出现的内部变体 ID（如去掉 -tiered- 路由后缀）。"""
+    low = str(model_id or "").strip().lower()
+    if not low:
+        return ""
+    return low.replace("-tiered-", "-")
 
 
 def resolve_model_label(model_id: str) -> str:
-    """将内部 model ID 转为人类可读名称（0ms 内存查找，永不阻塞）。"""
-    if not model_id:
+    """将内部 model ID 转为与桌面端一致的人类可读名称（0ms 内存查找，永不阻塞）。"""
+    raw = str(model_id or "").strip()
+    if not raw:
         return ""
-    low = model_id.lower()
-    for m in get_available_models():
-        if m["id"].lower() == low:
+    low = raw.lower()
+    canon = _canonical_model_id(raw)
+    models = get_available_models()
+    for m in models:
+        mid_low = m["id"].lower()
+        if mid_low == low or mid_low == canon:
             return m["label"]
-    return model_id
+    # 对历史旧模型或未出现在当前列表的 ID 做可读化美化
+    pretty_map = {
+        "claude-opus-4-6-thinking": "Claude Opus 4.6 (Thinking)",
+        "claude-sonnet-4-6": "Claude Sonnet 4.6",
+    }
+    if low in pretty_map:
+        return pretty_map[low]
+    return raw
 
 
 def _uri_to_local_path(uri: str) -> Optional[Path]:
@@ -2967,7 +3093,8 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 return
 
             if path == "/api/models":
-                self._send_json(200, {"models": get_available_models()})
+                models_list, is_loading = get_available_models_with_meta()
+                self._send_json(200, {"models": models_list, "loading": is_loading})
                 return
 
             if path == "/api/fs/list":

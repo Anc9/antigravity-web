@@ -2210,9 +2210,48 @@
     loadArtifacts(convId, false);
   }
 
-  // --- 模型加载与官方双色档位选择器 ---
+  // --- 模型加载与官方家族+档位胶囊选择器 ---
+  function canonicalModelId(id) {
+    return String(id || "").trim().toLowerCase().replace(/-tiered-/g, "-");
+  }
+
+  function parseModelFamilyTier(m) {
+    const raw = String(m.label || m.id || "").trim();
+    if (m.family) {
+      let t = String(m.tier || "").trim();
+      if (/^xhigh$/i.test(t)) t = "Extra High";
+      return { family: String(m.family).trim(), tier: t, group: m.group || "main" };
+    }
+    const match = raw.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+    if (match) {
+      let t = match[2].trim();
+      if (/^xhigh$/i.test(t)) t = "Extra High";
+      const fam = match[1].trim();
+      return { family: fam, tier: t, group: /orchestrator/i.test(fam) ? "orchestrator" : "main" };
+    }
+    return { family: raw, tier: "", group: "main" };
+  }
+
+  function groupModelsByFamily(models) {
+    const groups = [];
+    const byKey = new Map();
+    (models || []).forEach((m) => {
+      if (!m || !m.id || m.id === "default") return;
+      const info = parseModelFamilyTier(m);
+      const key = `${info.group}::${info.family}`;
+      let g = byKey.get(key);
+      if (!g) {
+        g = { family: info.family, group: info.group, items: [] };
+        byKey.set(key, g);
+        groups.push(g);
+      }
+      g.items.push({ ...m, family: info.family, tier: info.tier || m.label });
+    });
+    return groups;
+  }
+
   function renderModelLabelHtml(fullLabel) {
-    const raw = String(fullLabel || "桌面端默认模型").trim();
+    const raw = String(fullLabel || "默认模型").trim();
     const m = raw.match(/^(.*?)\s*\(([^)]+)\)\s*$/);
     if (!m) return `<span class="m-main">${escHtml(raw)}</span>`;
     const main = m[1].trim();
@@ -2230,53 +2269,86 @@
         lbl.innerHTML = renderModelLabelHtml(state.activeModelLabel);
       } else {
         const pref = state.models.find((m) => m.id === state.preferredNewModel);
-        lbl.innerHTML = renderModelLabelHtml(pref ? pref.label : "桌面端默认模型");
+        lbl.innerHTML = renderModelLabelHtml(pref ? pref.label : "默认模型");
       }
     }
   }
 
-  async function loadModels() {
+  let modelsRetryTimer = null;
+  async function loadModels(retryCount = 0) {
+    let isLoading = false;
     try {
       const data = await api("/api/models");
       state.models = data.models || [];
+      isLoading = Boolean(data.loading);
     } catch {
-      state.models = [
-        { id: "default", label: "桌面端默认模型" },
-        { id: "pro", label: "Pro（强推理）" },
-        { id: "flash", label: "Flash（快速）" },
-        { id: "flash_lite", label: "Flash Lite（极速）" },
-      ];
+      if (!state.models.length) {
+        state.models = [
+          { id: "pro", label: "Pro", family: "默认档位", tier: "Pro", group: "main" },
+          { id: "flash", label: "Flash", family: "默认档位", tier: "Flash", group: "main" },
+        ];
+      }
     }
     const sel = $("new-model");
-    if (sel && state.models.length) {
-      sel.innerHTML = state.models
-        .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`)
-        .join("");
-      if (state.models.some((m) => m.id === state.preferredNewModel)) {
+    if (sel) {
+      const groups = groupModelsByFamily(state.models);
+      const optGroupsHtml = groups.map((g) => {
+        const opts = g.items
+          .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`)
+          .join("");
+        return `<optgroup label="${escHtml(g.family)}">${opts}</optgroup>`;
+      }).join("");
+      sel.innerHTML = `<option value="default">跟随桌面端默认模型</option>${optGroupsHtml}`;
+      if (state.preferredNewModel === "default" || state.models.some((m) => m.id === state.preferredNewModel)) {
         sel.value = state.preferredNewModel;
       }
     }
     updateModelButton();
     renderModelMenu();
+
+    // 若服务端刚重启仍在后台同步 agy models，2.5s 后静默拉取真实完整列表
+    if (modelsRetryTimer) { clearTimeout(modelsRetryTimer); modelsRetryTimer = null; }
+    if (isLoading && retryCount < 4) {
+      modelsRetryTimer = setTimeout(() => loadModels(retryCount + 1), 2500);
+    }
   }
 
   function renderModelMenu() {
     const list = $("model-list");
     if (!list) return;
-    const curId = state.activeModelId || state.preferredNewModel;
-    list.innerHTML = state.models
-      .map((m) => {
-        const isCurrent = m.id === state.activeModelId;
-        const isPref = m.id === state.preferredNewModel;
-        const badge = isCurrent ? "当前会话" : (isPref ? "新建默认" : m.id);
-        return (
-          `<button type="button" class="menu-item ${m.id === curId ? "active" : ""}" data-model-id="${escHtml(m.id)}">` +
-          `<span>${escHtml(m.label)}</span><small>${escHtml(badge)}</small></button>`
-        );
-      })
-      .join("");
+    const activeCanon = canonicalModelId(state.activeModelId);
+    const prefCanon = canonicalModelId(state.preferredNewModel);
+    const groups = groupModelsByFamily(state.models);
+    if (!groups.length) {
+      list.innerHTML = '<div class="empty-hint" style="padding:14px 8px;">正在加载本机模型...</div>';
+      return;
+    }
 
-    list.querySelectorAll(".menu-item").forEach((btn) => {
+    let renderedOrchDivider = false;
+    const htmlParts = [];
+    groups.forEach((g) => {
+      if (g.group === "orchestrator" && !renderedOrchDivider) {
+        renderedOrchDivider = true;
+        htmlParts.push('<div class="model-sec-divider">编排模型</div>');
+      }
+      const hasCurrent = Boolean(activeCanon && g.items.some((m) => canonicalModelId(m.id) === activeCanon));
+      const pills = g.items.map((m) => {
+        const cId = canonicalModelId(m.id);
+        const isCurrent = Boolean(activeCanon && cId === activeCanon);
+        const isPref = Boolean(prefCanon && cId === prefCanon);
+        const cls = isCurrent ? " active" : (isPref ? " pref" : "");
+        return `<button type="button" class="model-tier-pill${cls}" data-model-id="${escHtml(m.id)}" title="${escHtml(m.label)}">${escHtml(m.tier || m.label)}</button>`;
+      }).join("");
+      htmlParts.push(
+        `<div class="model-group-card${hasCurrent ? " is-current" : ""}">` +
+        `<div class="model-group-head"><span class="model-group-name">${escHtml(g.family)}</span>${hasCurrent ? '<span class="model-group-badge">当前</span>' : ""}</div>` +
+        `<div class="model-tier-row">${pills}</div>` +
+        `</div>`
+      );
+    });
+    list.innerHTML = htmlParts.join("");
+
+    list.querySelectorAll(".model-tier-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
         const chosen = btn.dataset.modelId;
         state.preferredNewModel = chosen;
@@ -2286,7 +2358,7 @@
         const mObj = state.models.find((x) => x.id === chosen);
         const label = mObj ? mObj.label : chosen;
 
-        if (state.activeId && chosen !== state.activeModelId) {
+        if (state.activeId && canonicalModelId(chosen) !== canonicalModelId(state.activeModelId)) {
           const draft = $("prompt-input").value.trim();
           if (draft && !$("new-prompt").value.trim()) $("new-prompt").value = draft;
           showToast(`已选 ${label}（新会话生效）`);
