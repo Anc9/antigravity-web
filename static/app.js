@@ -2629,11 +2629,14 @@
   const TEXT_COMPRESS_EXT_RE = /\.(html?|css|m?js|cjs|tsx?|jsx|jsonc?|xml|svg|md|markdown|txt|csv|tsv|log|ya?ml|py|c|h|cpp|hpp|cc|go|rs|java|kt|sql|sh|bash|ps1|ini|toml|cfg|conf|diff|patch)$/i;
   const TEXT_COMPRESS_MIME_RE = /^(text\/|application\/(json|xml|javascript|x-javascript|xhtml\+xml|sql|yaml|x-yaml))/i;
 
+  const MAX_UPLOAD_BYTES = 80 * 1024 * 1024;
+  const CHUNKED_THRESHOLD_BYTES = 1536 * 1024; // >1.5MB 自动分片（512KB/片），彻底突破公网隧道超时限制
+
   async function compressTextForUpload(file) {
     if (typeof CompressionStream !== "function" || !file || typeof file.stream !== "function") {
       return { blob: file, filename: file.name, compressed: false, encoding: "" };
     }
-    if (file.size < 64 * 1024 || file.size > 20 * 1024 * 1024) {
+    if (file.size < 64 * 1024 || file.size > MAX_UPLOAD_BYTES) {
       return { blob: file, filename: file.name, compressed: false, encoding: "" };
     }
     const isText = TEXT_COMPRESS_MIME_RE.test(file.type || "") || TEXT_COMPRESS_EXT_RE.test(file.name || "");
@@ -2687,6 +2690,114 @@
     });
   }
 
+  async function uploadBlobChunked(targetConvId, prepared, item) {
+    const totalSize = prepared.blob.size;
+    const initRes = await api(`/api/conversations/${encodeURIComponent(targetConvId)}/upload-init`, {
+      method: "POST",
+      body: JSON.stringify({
+        filename: prepared.filename,
+        size: totalSize,
+        encoding: prepared.encoding || "",
+      }),
+    });
+    const uploadId = initRes.upload_id;
+    const chunkSize = Math.max(256 * 1024, Math.min(Number(initRes.chunk_size || 512 * 1024), 2 * 1024 * 1024));
+    const totalChunks = Math.ceil(totalSize / chunkSize);
+    let activeAbort = null;
+    const notifyAbort = () => {
+      if (activeAbort) {
+        try { activeAbort(); } catch {}
+      }
+      const headers = { "Content-Type": "application/json" };
+      if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
+      fetch(`/api/conversations/${encodeURIComponent(targetConvId)}/upload-abort`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ upload_id: uploadId }),
+      }).catch(() => {});
+    };
+    item.abortFn = notifyAbort;
+
+    let lastPctRender = 0;
+    try {
+      for (let idx = 0; idx < totalChunks; idx++) {
+        if (item.cancelled) {
+          const e = new Error("已取消上传");
+          e.aborted = true;
+          throw e;
+        }
+        const offset = idx * chunkSize;
+        const slice = prepared.blob.slice(offset, Math.min(totalSize, offset + chunkSize));
+        const chunkUrl = `/api/conversations/${encodeURIComponent(targetConvId)}/upload-chunk?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`;
+        const headers = { "Content-Type": "application/octet-stream" };
+        if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
+
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          if (item.cancelled) {
+            const e = new Error("已取消上传");
+            e.aborted = true;
+            throw e;
+          }
+          try {
+            const res = await xhrUploadBlob(
+              chunkUrl,
+              slice,
+              headers,
+              (loaded) => {
+                const now = Date.now();
+                const overall = Math.min(99, Math.round(((offset + loaded) * 100) / totalSize));
+                if (now - lastPctRender < 120) return;
+                lastPctRender = now;
+                item.statusText = `上传 ${overall}% (${idx + 1}/${totalChunks})`;
+                if (state.activeId === targetConvId) renderAttachments();
+              },
+              (fn) => { activeAbort = fn; }
+            );
+            activeAbort = null;
+            if (res.status === 401) {
+              resetAppOnLogout();
+              throw new Error((res.data && res.data.error) || "请先登录");
+            }
+            if (!res.ok) {
+              const msg = (res.data && res.data.error) || `HTTP ${res.status}`;
+              if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+                throw new Error(msg);
+              }
+              throw new Error(msg);
+            }
+            lastErr = null;
+            break;
+          } catch (err) {
+            activeAbort = null;
+            if (err.aborted || item.cancelled) throw err;
+            lastErr = err;
+            if (attempt < 3) {
+              item.statusText = `重试中 (${idx + 1}/${totalChunks})`;
+              if (state.activeId === targetConvId) renderAttachments();
+              await new Promise((r) => setTimeout(r, attempt * 800));
+            }
+          }
+        }
+        if (lastErr) throw lastErr;
+      }
+
+      item.statusText = "合并保存中...";
+      if (state.activeId === targetConvId) renderAttachments();
+      const fin = await api(`/api/conversations/${encodeURIComponent(targetConvId)}/upload-finish`, {
+        method: "POST",
+        body: JSON.stringify({ upload_id: uploadId }),
+      });
+      item.abortFn = null;
+      return fin.file;
+    } catch (err) {
+      item.abortFn = null;
+      notifyAbort();
+      throw err;
+    }
+  }
+
   async function uploadSingleAttachment(file, targetConvId) {
     const isImg = /^image\//i.test(file.type || "") || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name || "");
     const isLargeText = !isImg && file.size >= 64 * 1024 && (TEXT_COMPRESS_MIME_RE.test(file.type || "") || TEXT_COMPRESS_EXT_RE.test(file.name || ""));
@@ -2712,8 +2823,8 @@
 
     try {
       const origSize = file.size;
-      if (!isImg && origSize > 20 * 1024 * 1024) {
-        throw new Error("单个文件不能超过 20MB 限制");
+      if (!isImg && origSize > MAX_UPLOAD_BYTES) {
+        throw new Error("单个文件不能超过 80MB 限制");
       }
       const prepared = isImg
         ? Object.assign({ encoding: "" }, await compressImageForUpload(file))
@@ -2722,48 +2833,52 @@
         revokeBlobUrl(localPreview);
         return;
       }
-      if (prepared.blob.size > 20 * 1024 * 1024) {
-        throw new Error("单个文件不能超过 20MB 限制");
+      if (prepared.blob.size > MAX_UPLOAD_BYTES) {
+        throw new Error("单个文件不能超过 80MB 限制");
       }
       item.name = prepared.filename;
       item.statusText = `上传中 ${fmtBytes(prepared.blob.size)}`;
       if (state.activeId === targetConvId) renderAttachments();
 
-      const uploadUrl = `/api/conversations/${encodeURIComponent(targetConvId)}/upload-raw?filename=${encodeURIComponent(prepared.filename)}`;
-      const headers = {
-        "Content-Type": prepared.encoding ? "application/octet-stream" : (prepared.blob.type || "application/octet-stream"),
-      };
-      if (prepared.encoding) headers["X-Upload-Encoding"] = prepared.encoding;
-      if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
+      let f = null;
+      if (prepared.blob.size > CHUNKED_THRESHOLD_BYTES) {
+        f = await uploadBlobChunked(targetConvId, prepared, item);
+      } else {
+        const uploadUrl = `/api/conversations/${encodeURIComponent(targetConvId)}/upload-raw?filename=${encodeURIComponent(prepared.filename)}`;
+        const headers = { "Content-Type": "application/octet-stream" };
+        if (prepared.encoding) headers["X-Upload-Encoding"] = prepared.encoding;
+        if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
 
-      let lastPctRender = 0;
-      const res = await xhrUploadBlob(
-        uploadUrl,
-        prepared.blob,
-        headers,
-        (loaded, total) => {
-          const now = Date.now();
-          const pct = Math.min(100, Math.round((loaded * 100) / total));
-          if (pct < 100 && now - lastPctRender < 120) return;
-          lastPctRender = now;
-          item.statusText = pct >= 100 ? "保存中..." : `上传 ${pct}%`;
-          if (state.activeId === targetConvId) renderAttachments();
-        },
-        (fn) => { item.abortFn = fn; }
-      );
-      item.abortFn = null;
-      const data = res.data || {};
-      if (res.status === 401) {
-        resetAppOnLogout();
-        throw new Error(data.error || "请先登录");
+        let lastPctRender = 0;
+        const res = await xhrUploadBlob(
+          uploadUrl,
+          prepared.blob,
+          headers,
+          (loaded, total) => {
+            const now = Date.now();
+            const pct = Math.min(100, Math.round((loaded * 100) / total));
+            if (pct < 100 && now - lastPctRender < 120) return;
+            lastPctRender = now;
+            item.statusText = pct >= 100 ? "保存中..." : `上传 ${pct}%`;
+            if (state.activeId === targetConvId) renderAttachments();
+          },
+          (fn) => { item.abortFn = fn; }
+        );
+        item.abortFn = null;
+        const data = res.data || {};
+        if (res.status === 401) {
+          resetAppOnLogout();
+          throw new Error(data.error || "请先登录");
+        }
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        f = data.file;
       }
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
       if (item.cancelled) {
         revokeBlobUrl(localPreview);
         return;
       }
 
-      const f = data.file;
       item.name = f.name;
       item.path = f.path;
       item.isImage = !!f.is_image;
@@ -2796,8 +2911,8 @@
     }
     const targetConvId = state.activeId;
     const files = Array.from(fileList).filter((file) => {
-      if (file.size > 35 * 1024 * 1024) {
-        showToast(`${file.name} 超过 35MB 上限`);
+      if (file.size > MAX_UPLOAD_BYTES) {
+        showToast(`${file.name} 超过 80MB 上限`);
         return false;
       }
       return true;
@@ -4176,14 +4291,69 @@
       .join("");
   }
 
+  function renderUsageQuotaSection() {
+    const sec = $("usage-quota-section");
+    const box = $("usage-quota-groups");
+    const updEl = $("usage-quota-updated");
+    if (!sec || !box) return;
+    const q = usageState.summary && usageState.summary.quota;
+    if (!q || !q.available || !Array.isArray(q.groups) || !q.groups.length) {
+      sec.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    sec.classList.remove("hidden");
+    if (updEl && q.updated_at) {
+      const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - Number(q.updated_at)));
+      if (diffSec < 60) updEl.textContent = "本地缓存刚刚同步";
+      else if (diffSec < 3600) updEl.textContent = `${Math.floor(diffSec / 60)} 分钟前同步`;
+      else updEl.textContent = `${Math.floor(diffSec / 3600)} 小时前同步`;
+    }
+    const circ = 47.12;
+    box.innerHTML = q.groups
+      .map((g) => {
+        const rows = (g.items || [])
+          .map((it) => {
+            const pct = Math.max(0, Math.min(100, Number(it.remaining_pct || 0)));
+            const offset = (circ * (1 - pct / 100)).toFixed(2);
+            const lvlCls = pct < 15 ? " danger" : (pct < 40 ? " warn" : "");
+            const resetHtml = it.reset_text
+              ? `<span class="quota-reset">${escHtml(it.reset_text)}</span>`
+              : "";
+            return (
+              `<div class="quota-row">` +
+              `<div class="quota-left"><span class="quota-label">${escHtml(it.label)}</span>${resetHtml}</div>` +
+              `<div class="quota-right">` +
+              `<span class="quota-pct-text">${pct}% left</span>` +
+              `<svg width="17" height="17" viewBox="0 0 20 20" aria-hidden="true">` +
+              `<circle class="quota-ring-bg" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" />` +
+              `<circle class="quota-ring-fg${lvlCls}" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${circ}" stroke-dashoffset="${offset}" transform="rotate(-90 10 10)" />` +
+              `</svg>` +
+              `</div>` +
+              `</div>`
+            );
+          })
+          .join("");
+        return (
+          `<div class="quota-group">` +
+          `<div class="quota-group-title">${escHtml(g.title)}</div>` +
+          `${rows}` +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
   async function openUsageModal() {
     const modal = $("usage-modal");
     if (!modal) return;
     modal.classList.remove("hidden");
+    renderUsageQuotaSection();
     renderUsageContextSection();
     renderUsageWindowSection();
     try {
       usageState.summary = await api("/api/usage/summary");
+      renderUsageQuotaSection();
       renderUsageWindowSection();
     } catch (err) {
       const listEl = $("usage-model-list");
@@ -4197,6 +4367,13 @@
   }
 
   if ($("context-pill-btn")) $("context-pill-btn").addEventListener("click", openUsageModal);
+  if ($("model-menu-usage-btn")) {
+    $("model-menu-usage-btn").addEventListener("click", () => {
+      const mm = $("model-menu");
+      if (mm) mm.classList.add("hidden");
+      openUsageModal();
+    });
+  }
   if ($("close-usage-btn")) $("close-usage-btn").addEventListener("click", closeUsageModal);
   if ($("usage-modal")) $("usage-modal").addEventListener("click", (e) => { if (e.target === $("usage-modal")) closeUsageModal(); });
   document.querySelectorAll(".usage-tab").forEach((b) => {

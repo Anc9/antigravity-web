@@ -9,12 +9,12 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
   <title>Antigravity 极速控制台</title>
-  <link rel="manifest" href="/manifest.json?v=39" />
+  <link rel="manifest" href="/manifest.json?v=41" />
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
   <script>(function(){try{var t=localStorage.getItem("agy_theme");var sysD=matchMedia("(prefers-color-scheme: dark)").matches;var isManual=t==="light"||t==="dark";var d=isManual?(t==="dark"):sysD;var c=d?"#0b0d12":"#ffffff";if(isManual){document.documentElement.setAttribute("data-theme",t);var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){ms[i].removeAttribute("media");ms[i].setAttribute("content",c);}}else{document.documentElement.removeAttribute("data-theme");}document.documentElement.style.colorScheme=isManual?(d?"dark":"light"):"light dark";document.documentElement.style.backgroundColor=c;}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=39" />
+  <link rel="stylesheet" href="/static/style.css?v=41" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -205,6 +205,13 @@
                       <small id="model-menu-hint">新会话将使用所选模型</small>
                     </div>
                     <div id="model-list" class="model-list"></div>
+                    <button type="button" id="model-menu-usage-btn" class="model-menu-usage-btn">
+                      <span class="mmu-left">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-4"/><path d="M12 7v1"/></svg>
+                        <span>查看用量与剩余额度</span>
+                      </span>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -385,6 +392,14 @@
         <button id="close-usage-btn" class="icon-btn" aria-label="关闭">&times;</button>
       </div>
       <div class="usage-body">
+        <section id="usage-quota-section" class="usage-section hidden">
+          <div class="usage-sec-head">
+            <span class="usage-sec-title">模型剩余额度</span>
+            <span id="usage-quota-updated" class="usage-model-tag"></span>
+          </div>
+          <div id="usage-quota-groups" class="quota-groups"></div>
+        </section>
+
         <section id="usage-ctx-section" class="usage-section">
           <div class="usage-sec-head">
             <span class="usage-sec-title">当前会话上下文</span>
@@ -427,7 +442,7 @@
         </section>
 
         <div class="usage-note">
-          纯本地离线日志统计（不向外部发送请求，无封号风险）。官方账户剩余额度与重置时间请在桌面端 <strong>Models &amp; Usage</strong> 中查看。
+          全部数据均纯离线读取本机日志与本地缓存（零外部请求，绝无封号风险）。
         </div>
       </div>
     </div>
@@ -438,7 +453,7 @@
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/qr.js?v=39"></script>
-  <script src="/static/app.js?v=39"></script>
+  <script src="/static/qr.js?v=41"></script>
+  <script src="/static/app.js?v=41"></script>
 </body>
 </html>

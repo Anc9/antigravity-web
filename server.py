@@ -779,7 +779,221 @@ def read_local_file(
     }
 
 
-MAX_CONV_UPLOAD_QUOTA = 200 * 1024 * 1024  # 单会话累计上传配额 200 MB
+MAX_UPLOAD_FILE_BYTES = 80 * 1024 * 1024   # 单文件上传上限 80 MB（支持大型 PPT/PDF/压缩包）
+MAX_CONV_UPLOAD_QUOTA = 500 * 1024 * 1024  # 单会话累计上传配额 500 MB
+
+
+def _gunzip_file_limited(src_path: Path, dst_path: Path, max_bytes: int) -> int:
+    """流式限额解压磁盘上的 gzip 临时文件到目标临时文件，防 Zip Bomb 与高内存占用。"""
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    written = 0
+    fd = os.open(str(dst_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with open(src_path, "rb") as fin, os.fdopen(fd, "wb") as fout:
+            while True:
+                buf = fin.read(65536)
+                if not buf:
+                    break
+                out = decomp.decompress(buf, max_bytes - written + 1)
+                if out:
+                    written += len(out)
+                    if written > max_bytes or decomp.unconsumed_tail:
+                        raise OverflowError(f"解压后文件超过 {max_bytes // (1024 * 1024)} MB 限制")
+                    fout.write(out)
+            tail = decomp.flush(max_bytes - written + 1)
+            if tail:
+                written += len(tail)
+                if written > max_bytes:
+                    raise OverflowError(f"解压后文件超过 {max_bytes // (1024 * 1024)} MB 限制")
+                fout.write(tail)
+        return written
+    except Exception:
+        try:
+            dst_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_conv_upload_dir(conv_id: str) -> Path:
+    if not UUID_RE.match(conv_id):
+        raise ValueError("非法会话 ID")
+    brain_root = BRAIN_DIR.resolve()
+    conv_dir = BRAIN_DIR / conv_id
+    if not conv_dir.is_dir() or conv_dir.is_symlink():
+        raise ValueError("目标会话不存在，禁止创建孤立上传目录")
+    conv_resolved = conv_dir.resolve(strict=True)
+    if not conv_resolved.is_relative_to(brain_root):
+        raise PermissionError("非法会话目录路径")
+    up_dir = conv_resolved / ".user_uploaded"
+    if up_dir.exists() and up_dir.is_symlink():
+        raise PermissionError("上传目录存在非法符号链接")
+    up_dir.mkdir(exist_ok=True)
+    up_resolved = up_dir.resolve(strict=True)
+    if not up_resolved.is_relative_to(conv_resolved):
+        raise PermissionError("上传目录路径越界")
+    return up_resolved
+
+
+def _check_conv_upload_quota(up_resolved: Path, add_bytes: int) -> None:
+    used_bytes = 0
+    for existing in up_resolved.iterdir():
+        try:
+            if existing.is_file() and not existing.is_symlink() and not existing.name.startswith(".part_"):
+                used_bytes += existing.stat().st_size
+        except OSError:
+            continue
+    if used_bytes + add_bytes > MAX_CONV_UPLOAD_QUOTA:
+        raise ValueError(f"当前会话上传附件累计超过 {MAX_CONV_UPLOAD_QUOTA // (1024 * 1024)} MB 配额上限")
+
+
+def _sanitize_upload_name(filename: str) -> str:
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", Path(filename or "upload.bin").name).strip(" .") or "upload.bin"
+    return safe_name[:120]
+
+
+class ChunkedUploadStore:
+    """大文件分片上传管理器（支持 512KB 分片幂等重试、超时自动清理与原子落盘）。"""
+
+    CHUNK_SIZE_HINT = 512 * 1024
+    SESSION_TTL = 1800
+    MAX_ACTIVE = 24
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[str, dict[str, Any]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        stale = [uid for uid, it in self._items.items() if now - float(it["updated_at"]) > self.SESSION_TTL]
+        for uid in stale:
+            it = self._items.pop(uid, None)
+            if it:
+                try:
+                    Path(it["tmp_path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def init_upload(self, conv_id: str, filename: str, total_size: int, encoding: str = "") -> dict[str, Any]:
+        if total_size <= 0:
+            raise ValueError("文件内容为空")
+        if total_size > MAX_UPLOAD_FILE_BYTES:
+            raise OverflowError(f"单个文件不能超过 {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB")
+        enc = str(encoding or "").strip().lower()
+        if enc not in ("", "gzip"):
+            raise ValueError(f"不支持的上传压缩编码: {enc}")
+        up_resolved = _resolve_conv_upload_dir(conv_id)
+        _check_conv_upload_quota(up_resolved, total_size)
+        safe_name = _sanitize_upload_name(filename)
+        uid = secrets.token_hex(16)
+        tmp_path = up_resolved / f".part_{uid}"
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            if len(self._items) >= self.MAX_ACTIVE:
+                oldest = min(self._items.items(), key=lambda kv: kv[1]["updated_at"])[0]
+                old = self._items.pop(oldest, None)
+                if old:
+                    try:
+                        Path(old["tmp_path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            self._items[uid] = {
+                "cid": conv_id,
+                "up_dir": up_resolved,
+                "filename": safe_name,
+                "total_size": total_size,
+                "encoding": enc,
+                "tmp_path": tmp_path,
+                "written_end": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+        return {"upload_id": uid, "chunk_size": self.CHUNK_SIZE_HINT}
+
+    def write_chunk(self, conv_id: str, upload_id: str, offset: int, chunk: bytes) -> dict[str, Any]:
+        if not chunk:
+            raise ValueError("分片内容为空")
+        with self._lock:
+            it = self._items.get(upload_id)
+            if not it or it["cid"] != conv_id:
+                raise FileNotFoundError("上传会话不存在或已过期，请重新上传")
+            if offset < 0 or offset > it["written_end"] or offset + len(chunk) > it["total_size"]:
+                raise ValueError("分片偏移量异常")
+            tmp_path: Path = it["tmp_path"]
+            with open(tmp_path, "r+b") as f:
+                f.seek(offset)
+                f.write(chunk)
+            new_end = max(it["written_end"], offset + len(chunk))
+            it["written_end"] = new_end
+            it["updated_at"] = time.time()
+            return {"received": new_end, "total_size": it["total_size"]}
+
+    def finish_upload(self, conv_id: str, upload_id: str) -> tuple[dict[str, Any], int, int]:
+        with self._lock:
+            it = self._items.pop(upload_id, None)
+        if not it or it["cid"] != conv_id:
+            raise FileNotFoundError("上传会话不存在或已过期")
+        tmp_path: Path = it["tmp_path"]
+        up_resolved: Path = it["up_dir"]
+        safe_name: str = it["filename"]
+        enc: str = it["encoding"]
+        wire_size = int(it["written_end"])
+        try:
+            if wire_size != int(it["total_size"]):
+                raise ValueError(f"上传文件不完整（已收 {wire_size} / 共 {it['total_size']} 字节）")
+            ts_ms = int(time.time() * 1000)
+            rand_tag = secrets.token_hex(3)
+            final_name = f"web_{ts_ms}_{rand_tag}_{safe_name}"
+            dest = up_resolved / final_name
+            if enc == "gzip":
+                out_tmp = up_resolved / f".tmp_{secrets.token_hex(8)}"
+                saved_size = _gunzip_file_limited(tmp_path, out_tmp, MAX_UPLOAD_FILE_BYTES)
+                _check_conv_upload_quota(up_resolved, saved_size)
+                os.replace(str(out_tmp), str(dest))
+                tmp_path.unlink(missing_ok=True)
+            else:
+                saved_size = wire_size
+                _check_conv_upload_quota(up_resolved, saved_size)
+                os.replace(str(tmp_path), str(dest))
+            with open(dest, "rb") as fb:
+                head32 = fb.read(32)
+            ext = dest.suffix.lower()
+            is_img = bool(_sniff_safe_raster_mime(ext, head32))
+            return (
+                {
+                    "name": safe_name,
+                    "stored_name": final_name,
+                    "path": str(dest).replace("\\", "/"),
+                    "size": saved_size,
+                    "is_image": is_img,
+                },
+                wire_size,
+                int((time.time() - float(it["created_at"])) * 1000),
+            )
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def abort_upload(self, conv_id: str, upload_id: str) -> None:
+        with self._lock:
+            it = self._items.get(upload_id)
+            if it and it["cid"] == conv_id:
+                self._items.pop(upload_id, None)
+            else:
+                it = None
+        if it:
+            try:
+                Path(it["tmp_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+_CHUNKED_UPLOADS = ChunkedUploadStore()
 
 
 def _gunzip_limited(data: bytes, max_bytes: int) -> bytes:
@@ -808,38 +1022,12 @@ def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[s
         raise ValueError("非法会话 ID")
     if not raw_bytes:
         raise ValueError("文件内容为空")
-    if len(raw_bytes) > 20 * 1024 * 1024:
-        raise ValueError("单个文件不能超过 20 MB")
+    if len(raw_bytes) > MAX_UPLOAD_FILE_BYTES:
+        raise ValueError(f"单个文件不能超过 {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB")
 
-    brain_root = BRAIN_DIR.resolve()
-    conv_dir = BRAIN_DIR / conv_id
-    if not conv_dir.is_dir() or conv_dir.is_symlink():
-        raise ValueError("目标会话不存在，禁止创建孤立上传目录")
-    conv_resolved = conv_dir.resolve(strict=True)
-    if not conv_resolved.is_relative_to(brain_root):
-        raise PermissionError("非法会话目录路径")
-
-    up_dir = conv_resolved / ".user_uploaded"
-    if up_dir.exists() and up_dir.is_symlink():
-        raise PermissionError("上传目录存在非法符号链接")
-    up_dir.mkdir(exist_ok=True)
-    up_resolved = up_dir.resolve(strict=True)
-    if not up_resolved.is_relative_to(conv_resolved):
-        raise PermissionError("上传目录路径越界")
-
-    # 校验单会话累计上传配额
-    used_bytes = 0
-    for existing in up_resolved.iterdir():
-        try:
-            if existing.is_file() and not existing.is_symlink():
-                used_bytes += existing.stat().st_size
-        except OSError:
-            continue
-    if used_bytes + len(raw_bytes) > MAX_CONV_UPLOAD_QUOTA:
-        raise ValueError("当前会话上传附件累计超过 200 MB 配额上限")
-
-    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", Path(filename or "upload.bin").name).strip(" .") or "upload.bin"
-    safe_name = safe_name[:120]
+    up_resolved = _resolve_conv_upload_dir(conv_id)
+    _check_conv_upload_quota(up_resolved, len(raw_bytes))
+    safe_name = _sanitize_upload_name(filename)
     ts_ms = int(time.time() * 1000)
     rand_tag = secrets.token_hex(3)
     final_name = f"web_{ts_ms}_{rand_tag}_{safe_name}"
@@ -2258,9 +2446,11 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
 
 
 def _estimate_context_window(model_id: str, current_tokens: int = 0) -> int:
-    """按模型家族估算上下文窗口上限，并在实测超出基线时平滑自适应。"""
+    """按模型家族估算有效上下文窗口上限（与桌面端自动压缩基线对齐），实测超限时平滑自适应。"""
     low = str(model_id or "").lower()
-    if any(k in low for k in ("gemini", "neon", "carbon", "hydrogen", "pro", "flash")):
+    if any(k in low for k in ("neon", "carbon", "hydrogen", "gemini-4")):
+        win = 512_000
+    elif any(k in low for k in ("gemini", "pro", "flash")):
         win = 1_000_000
     elif any(k in low for k in ("claude", "sonnet", "opus", "haiku")):
         win = 200_000
@@ -2366,6 +2556,133 @@ def _read_usage_events_cached(tpath: Path) -> list[tuple[float, str, int, int, i
     return events
 
 
+_QUOTA_SAMPLES_PATHS = (
+    GEMINI_HOME / "antigravity" / "plugin_data" / "agy-powertools" / "quota-samples.json",
+    GEMINI_HOME / "antigravity-cli" / "plugin_data" / "agy-powertools" / "quota-samples.json",
+)
+
+
+def _format_reset_countdown(reset_sec: int) -> str:
+    if reset_sec <= 60:
+        return ""
+    total_min = (reset_sec + 59) // 60
+    days, rem_min = divmod(total_min, 1440)
+    hours, mins = divmod(rem_min, 60)
+    if days > 0:
+        return f"{days} 天 {hours} 小时后重置" if hours > 0 else f"{days} 天后重置"
+    if hours > 0:
+        return f"{hours} 小时 {mins} 分钟后重置" if mins > 0 else f"{hours} 小时后重置"
+    return f"{mins} 分钟后重置"
+
+
+def load_local_quota_pools() -> dict[str, Any]:
+    """
+    纯离线读取本机磁盘上的配额快照缓存（不发任何网络请求，不暴露账号邮箱）。
+    若本机存在 agy-powertools 维护的 quota-samples.json，则提取最近活跃账号的
+    Gemini / Claude & GPT 周限额与 5 小时限额剩余比例和重置倒计时。
+    """
+    target: Optional[Path] = None
+    best_mtime = -1.0
+    for cand in _QUOTA_SAMPLES_PATHS:
+        try:
+            if cand.is_file() and not cand.is_symlink():
+                mt = cand.stat().st_mtime
+                if mt > best_mtime:
+                    best_mtime = mt
+                    target = cand
+        except OSError:
+            continue
+    if target is None:
+        return {"available": False, "updated_at": 0, "groups": []}
+
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return {"available": False, "updated_at": 0, "groups": []}
+    if not isinstance(raw, list) or not raw:
+        return {"available": False, "updated_at": 0, "groups": []}
+
+    # 仅按最近活跃账号归组（账号键仅用于内部隔离多账号，绝不输出到返回值）
+    now_ms = int(time.time() * 1000)
+    by_acct: dict[str, dict[str, dict[str, Any]]] = {}
+    acct_latest: dict[str, int] = {}
+
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        raw_id = str(item.get("id") or "")
+        if "::" in raw_id:
+            acct_key, pool_key = raw_id.split("::", 1)
+        else:
+            acct_key, pool_key = "_default", raw_id
+        pool_key = pool_key.strip().lower()
+        if not pool_key:
+            continue
+        cps = item.get("checkpoints") or []
+        last_cp = cps[-1] if isinstance(cps, list) and cps and isinstance(cps[-1], dict) else {}
+        frac = last_cp.get("fraction")
+        if not isinstance(frac, (int, float)):
+            continue
+        reset_ms = int(item.get("resetTimeMs") or 0)
+        last_at = int(item.get("lastAt") or last_cp.get("atMs") or 0)
+        active = bool(item.get("active"))
+
+        acct_map = by_acct.setdefault(acct_key, {})
+        prev = acct_map.get(pool_key)
+        if prev is None or (active, last_at) > (prev["active"], prev["last_at"]):
+            acct_map[pool_key] = {
+                "active": active,
+                "last_at": last_at,
+                "reset_ms": reset_ms,
+                "fraction": max(0.0, min(1.0, float(frac))),
+            }
+        if last_at > acct_latest.get(acct_key, 0):
+            acct_latest[acct_key] = last_at
+
+    if not by_acct:
+        return {"available": False, "updated_at": 0, "groups": []}
+
+    active_acct = max(by_acct.keys(), key=lambda a: acct_latest.get(a, 0))
+    pools = by_acct[active_acct]
+    updated_ms = acct_latest.get(active_acct, int(best_mtime * 1000))
+
+    def _build_pool_item(pool_key: str, label: str) -> Optional[dict[str, Any]]:
+        rec = pools.get(pool_key)
+        if not rec:
+            return None
+        reset_ms = int(rec["reset_ms"])
+        if reset_ms > 0 and now_ms >= reset_ms:
+            # 上一周期重置时间已过且之后无新消耗，额度已恢复满额 100%
+            pct = 100
+            reset_sec = 0
+        else:
+            pct = max(0, min(100, int(round(rec["fraction"] * 100.0))))
+            reset_sec = max(0, (reset_ms - now_ms) // 1000) if reset_ms > now_ms else 0
+        return {
+            "key": pool_key,
+            "label": label,
+            "remaining_pct": pct,
+            "reset_in_sec": reset_sec,
+            "reset_text": _format_reset_countdown(reset_sec),
+        }
+
+    group_defs = [
+        ("gemini", "Gemini 模型", [("gemini-weekly", "周限额"), ("gemini-5h", "5 小时限额")]),
+        ("3p", "Claude 和 GPT 模型", [("3p-weekly", "周限额"), ("3p-5h", "5 小时限额")]),
+    ]
+    groups: list[dict[str, Any]] = []
+    for gid, gtitle, items_spec in group_defs:
+        gitems = [x for pk, lbl in items_spec if (x := _build_pool_item(pk, lbl)) is not None]
+        if gitems:
+            groups.append({"id": gid, "title": gtitle, "items": gitems})
+
+    return {
+        "available": bool(groups),
+        "updated_at": int(updated_ms // 1000) if updated_ms > 10_000_000_000 else int(updated_ms),
+        "groups": groups,
+    }
+
+
 def get_local_usage_summary() -> dict[str, Any]:
     """离线聚合近 5 小时 / 今日 / 近 7 天本机会话 Token 消耗（0 外部请求，20s 缓存）。"""
     global _USAGE_SUMMARY_CACHE
@@ -2453,9 +2770,11 @@ def get_local_usage_summary() -> dict[str, Any]:
             "by_model": models_sorted,
         }
 
+    quota_info = load_local_quota_pools()
     result = {
         "updated_at": int(now),
-        "account_quota_available": False,
+        "account_quota_available": bool(quota_info.get("available")),
+        "quota": quota_info,
         "windows": windows_out,
     }
     with _USAGE_FILE_CACHE_LOCK:
@@ -3989,6 +4308,41 @@ def make_handler(
                 self._send_json(200 if res.get("ok") else 502, res)
                 return
 
+            # 大文件分片上传：单块写入（512KB/片，支持单片重试、突破 Cloudflare 100s 单请求超时）
+            m_up_chunk = re.fullmatch(r"/api/conversations/([^/]+)/upload-chunk", path)
+            if m_up_chunk:
+                cid = m_up_chunk.group(1)
+                uid = (qs.get("upload_id") or [""])[0].strip()
+                offset = self._parse_int_qs(qs, "offset", -1)
+                try:
+                    try:
+                        self.connection.settimeout(90.0)
+                    except OSError:
+                        pass
+                    chunk_bytes = self._read_exact_body(4 * 1024 * 1024)
+                except OverflowError:
+                    self._send_json(413, {"error": "单个分片超过 4 MB 限制"}, close_conn=True)
+                    return
+                except (TimeoutError, socket.timeout):
+                    self._send_json(408, {"error": "分片上传超时，请重试"}, close_conn=True)
+                    return
+                except (EOFError, OSError, ValueError) as exc:
+                    self._send_json(400, {"error": f"分片数据不完整: {exc}"}, close_conn=True)
+                    return
+                finally:
+                    try:
+                        self.connection.settimeout(30.0)
+                    except OSError:
+                        pass
+                try:
+                    st_res = _CHUNKED_UPLOADS.write_chunk(cid, uid, offset, chunk_bytes)
+                    self._send_json(200, {"ok": True, **st_res})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             # 原生二进制极速直传（支持 chunked 流式接收、X-Upload-Encoding: gzip 限额解压与 120s 大文件超时）
             m_up_raw = re.fullmatch(r"/api/conversations/([^/]+)/upload-raw", path)
             if m_up_raw:
@@ -4003,9 +4357,9 @@ def make_handler(
                         self.connection.settimeout(120.0)
                     except OSError:
                         pass
-                    wire_bytes = self._read_exact_body(20 * 1024 * 1024)
+                    wire_bytes = self._read_exact_body(MAX_UPLOAD_FILE_BYTES)
                 except OverflowError:
-                    self._send_json(413, {"error": "单个文件不能超过 20 MB"}, close_conn=True)
+                    self._send_json(413, {"error": f"单个文件不能超过 {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB"}, close_conn=True)
                     return
                 except (TimeoutError, socket.timeout):
                     logger.warning("上传附件超时 conv=%s file=%s", cid[:8], fname[:60])
@@ -4027,7 +4381,7 @@ def make_handler(
                     return
                 if up_enc == "gzip":
                     try:
-                        raw_bytes = _gunzip_limited(wire_bytes, 20 * 1024 * 1024)
+                        raw_bytes = _gunzip_limited(wire_bytes, MAX_UPLOAD_FILE_BYTES)
                     except OverflowError as exc:
                         self._send_json(413, {"error": str(exc)}, close_conn=True)
                         return
@@ -4127,6 +4481,57 @@ def make_handler(
                 except Exception as exc:
                     logger.warning("发送消息失败 conv=%s: %s", cid[:8], exc)
                     self._send_json(500, {"error": "发送消息到桌面端失败，请稍后重试"})
+                return
+
+            m_up_init = re.fullmatch(r"/api/conversations/([^/]+)/upload-init", path)
+            if m_up_init:
+                cid = m_up_init.group(1)
+                fname = str(body.get("filename") or "upload.bin")
+                total_size = int(body.get("size") or 0)
+                up_enc = str(body.get("encoding") or "")
+                try:
+                    res_init = _CHUNKED_UPLOADS.init_upload(cid, fname, total_size, encoding=up_enc)
+                    self._send_json(200, {"ok": True, **res_init})
+                except OverflowError as exc:
+                    self._send_json(413, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_up_fin = re.fullmatch(r"/api/conversations/([^/]+)/upload-finish", path)
+            if m_up_fin:
+                cid = m_up_fin.group(1)
+                uid = str(body.get("upload_id") or "").strip()
+                try:
+                    saved, wire_sz, cost_ms = _CHUNKED_UPLOADS.finish_upload(cid, uid)
+                    logger.info(
+                        "分片上传附件 ok conv=%s file=%s wire=%d saved=%d ms=%d",
+                        cid[:8],
+                        saved.get("name", ""),
+                        wire_sz,
+                        saved.get("size", 0),
+                        cost_ms,
+                    )
+                    self._send_json(200, {"ok": True, "file": saved})
+                except OverflowError as exc:
+                    self._send_json(413, {"error": str(exc)})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_up_abort = re.fullmatch(r"/api/conversations/([^/]+)/upload-abort", path)
+            if m_up_abort:
+                cid = m_up_abort.group(1)
+                uid = str(body.get("upload_id") or "").strip()
+                if uid:
+                    _CHUNKED_UPLOADS.abort_upload(cid, uid)
+                self._send_json(200, {"ok": True})
                 return
 
             m_up = re.fullmatch(r"/api/conversations/([^/]+)/upload", path)

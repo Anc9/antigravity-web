@@ -3148,6 +3148,93 @@ html.kb-open .composer-bar {
   color: var(--muted);
   padding: 0 2px;
 }
+/* 桌面端同款模型剩余额度卡片与模型菜单底部快捷入口 */
+.quota-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.quota-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quota-group + .quota-group {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.quota-group-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.quota-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.quota-left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.quota-label {
+  font-size: 12.5px;
+  color: var(--text);
+}
+.quota-reset {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.quota-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.quota-pct-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.quota-ring-bg {
+  stroke: var(--border-strong);
+}
+.quota-ring-fg {
+  stroke: var(--green);
+}
+.quota-ring-fg.warn { stroke: var(--amber); }
+.quota-ring-fg.danger { stroke: var(--red); }
+
+.model-menu-usage-btn {
+  width: 100%;
+  margin-top: 6px;
+  padding: 9px 10px 6px;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-radius: 0 0 10px 10px;
+  transition: background 0.12s, color 0.12s;
+}
+.model-menu-usage-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+.mmu-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
 @media (max-width: 480px) {
   .usage-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
