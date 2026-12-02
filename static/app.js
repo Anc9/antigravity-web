@@ -320,7 +320,7 @@
 
   // 移动端手势：在会话主界面任意位置右滑切换项目/会话列表，打开后左滑关闭
   (function initDrawerSwipeGesture() {
-    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "pair-modal", "push-modal", "usage-modal", "img-lightbox", "login-view"];
+    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "rename-modal", "new-project-modal", "pair-modal", "push-modal", "usage-modal", "img-lightbox", "login-view"];
     let tracking = false;
     let mode = ""; // "open" | "close" | ""
     let startX = 0;
@@ -789,6 +789,9 @@
     if ($("artifacts-modal")) $("artifacts-modal").classList.add("hidden");
     if ($("file-viewer-modal")) $("file-viewer-modal").classList.add("hidden");
     if ($("fs-modal")) $("fs-modal").classList.add("hidden");
+    if ($("rename-modal")) $("rename-modal").classList.add("hidden");
+    if ($("new-project-modal")) $("new-project-modal").classList.add("hidden");
+    if ($("rename-chat-btn")) $("rename-chat-btn").classList.add("hidden");
     showLogin();
   }
 
@@ -802,8 +805,15 @@
 
   const FOLDER_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
   const PLUS_SM_SVG = '<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+  const RENAME_SM_SVG = '<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
   const PIN_SM_SVG = '<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
   const ARCHIVE_SM_SVG = '<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>';
+
+  function updateTopbarRenameBtn() {
+    const btn = $("rename-chat-btn");
+    if (!btn) return;
+    btn.classList.toggle("hidden", !Boolean(state.activeId && state.hasProjectMeta));
+  }
 
   function renderProjectOptions() {
     const sel = $("new-project");
@@ -831,6 +841,7 @@
     const actsHtml = state.hasProjectMeta
       ? (
         `<span class="conv-hover-acts">` +
+        `<button type="button" class="conv-act-btn act-rename" data-id="${escHtml(c.id)}" data-title="${escHtml(c.title)}" title="重命名会话">${RENAME_SM_SVG}</button>` +
         `<button type="button" class="conv-act-btn act-arch" data-id="${escHtml(c.id)}" data-archived="${c.archived ? "1" : "0"}" title="${c.archived ? "取消归档" : "归档会话"}">${ARCHIVE_SM_SVG}</button>` +
         `<button type="button" class="conv-act-btn act-pin${c.pinned ? " pinned" : ""}" data-id="${escHtml(c.id)}" data-pinned="${c.pinned ? "1" : "0"}" title="${c.pinned ? "取消置顶" : "置顶会话"}">${PIN_SM_SVG}</button>` +
         `</span>`
@@ -879,45 +890,51 @@
       // 过滤空项目（搜索时只展示有命中项的项目；常规模式展示所有项目方便直接点 + 新建）
       const projList = Array.from(projMap.values()).filter((p) => !hasSearch || p.items.length > 0);
 
-      if (projList.length) {
+      if (projList.length || !hasSearch) {
         html.push(
           `<div class="sb-sec-head"><span>项目列表</span>` +
-          `<div class="sb-sec-acts">${state.includeArchived ? '<span style="font-size:11px;color:var(--accent)">含归档</span>' : ""}</div>` +
-          `</div>`
+          `<div class="sb-sec-acts">` +
+          `${state.includeArchived ? '<span style="font-size:11px;color:var(--accent);margin-right:4px">含归档</span>' : ""}` +
+          `<button type="button" class="sb-tiny-btn proj-create-btn" data-new-project="1" title="新建项目" aria-label="新建项目">${PLUS_SM_SVG}</button>` +
+          `</div></div>`
         );
 
-        const LIMIT = 5;
-        for (const p of projList) {
-          const isCollapsed = !hasSearch && state.collapsedProjects.has(p.id);
-          const activeIndex = p.items.findIndex((x) => x.id === state.activeId);
-          const showAll = hasSearch || state.expandedProjectAll.has(p.id) || activeIndex >= LIMIT;
-          const visibleItems = isCollapsed ? [] : (showAll ? p.items : p.items.slice(0, LIMIT));
+        if (!projList.length) {
+          html.push(`<div class="proj-empty-hint" style="padding-left:10px">暂无项目，点击右上角 + 新建</div>`);
+        } else {
+          const LIMIT = 5;
+          for (const p of projList) {
+            const isCollapsed = !hasSearch && state.collapsedProjects.has(p.id);
+            const activeIndex = p.items.findIndex((x) => x.id === state.activeId);
+            const showAll = hasSearch || state.expandedProjectAll.has(p.id) || activeIndex >= LIMIT;
+            const visibleItems = isCollapsed ? [] : (showAll ? p.items : p.items.slice(0, LIMIT));
 
-          html.push(`<div class="proj-group" data-proj-id="${escHtml(p.id)}">`);
-          html.push(
-            `<div class="proj-head" data-proj-toggle="${escHtml(p.id)}">` +
-            `<div class="proj-head-left"><span class="proj-ico">${FOLDER_SVG}</span><span class="proj-name">${escHtml(p.name)}</span></div>` +
-            `<div class="proj-head-acts">` +
-            `<button type="button" class="sb-tiny-btn proj-add-btn" data-proj-add="${escHtml(p.id)}" title="在「${escHtml(p.name)}」下新建会话">${PLUS_SM_SVG}</button>` +
-            `</div></div>`
-          );
+            html.push(`<div class="proj-group" data-proj-id="${escHtml(p.id)}">`);
+            html.push(
+              `<div class="proj-head" data-proj-toggle="${escHtml(p.id)}" title="${escHtml(p.folder || p.name)}">` +
+              `<div class="proj-head-left"><span class="proj-ico">${FOLDER_SVG}</span><span class="proj-name">${escHtml(p.name)}</span></div>` +
+              `<div class="proj-head-acts">` +
+              `<button type="button" class="sb-tiny-btn proj-add-btn" data-proj-add="${escHtml(p.id)}" title="在「${escHtml(p.name)}」下新建会话">${PLUS_SM_SVG}</button>` +
+              `</div></div>`
+            );
 
-          if (!isCollapsed) {
-            html.push(`<div class="proj-children">`);
-            if (!p.items.length) {
-              html.push(`<div class="proj-empty-hint">暂无活跃会话</div>`);
-            } else {
-              for (const c of visibleItems) {
-                html.push(renderSingleConvItem(c, true));
+            if (!isCollapsed) {
+              html.push(`<div class="proj-children">`);
+              if (!p.items.length) {
+                html.push(`<div class="proj-empty-hint">暂无活跃会话</div>`);
+              } else {
+                for (const c of visibleItems) {
+                  html.push(renderSingleConvItem(c, true));
+                }
+                if (!hasSearch && p.items.length > LIMIT) {
+                  const label = showAll ? "收起" : `展开全部 (${p.items.length})`;
+                  html.push(`<button type="button" class="proj-more-btn" data-proj-more="${escHtml(p.id)}">${label}</button>`);
+                }
               }
-              if (!hasSearch && p.items.length > LIMIT) {
-                const label = showAll ? "收起" : `展开全部 (${p.items.length})`;
-                html.push(`<button type="button" class="proj-more-btn" data-proj-more="${escHtml(p.id)}">${label}</button>`);
-              }
+              html.push(`</div>`);
             }
             html.push(`</div>`);
           }
-          html.push(`</div>`);
         }
       }
 
@@ -976,6 +993,14 @@
       });
     });
 
+    // 绑定「项目列表」右上角 + 新建项目
+    box.querySelectorAll("[data-new-project]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openProjectModal();
+      });
+    });
+
     // 绑定项目右侧「+」新建
     box.querySelectorAll("[data-proj-add]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
@@ -984,7 +1009,13 @@
       });
     });
 
-    // 绑定会话置顶 / 归档
+    // 绑定会话重命名 / 置顶 / 归档
+    box.querySelectorAll(".act-rename").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openRenameModal(btn.dataset.id, btn.dataset.title || "");
+      });
+    });
     box.querySelectorAll(".act-pin").forEach((btn) => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
@@ -1044,6 +1075,7 @@
       }
       state.agentapiReady = !!data.agentapi_ready;
       updateStatusPill();
+      updateTopbarRenameBtn();
       renderConvList();
 
       if (!state.activeId && state.conversations.length) {
@@ -1865,6 +1897,7 @@
 
     $("active-title").textContent = payload.title || state.activeId.slice(0, 8);
     $("active-run-dot").classList.toggle("hidden", !isRunning);
+    updateTopbarRenameBtn();
     if (isRunning) {
       const focusTxt = payload.live_focus ? ` · ${payload.live_focus}` : " · 运行中";
       $("active-meta").textContent = `${state.activeId.slice(0, 8)}${focusTxt}`;
@@ -2275,6 +2308,7 @@
 
     $("prompt-input").disabled = false;
     $("send-btn").disabled = state.sending;
+    updateTopbarRenameBtn();
     renderConvList();
 
     // 若命中前端内存缓存：0ms 瞬间上屏，后台静默带版本号检查增量更新；未命中则立刻切标题+骨架屏零白屏等待
@@ -3498,10 +3532,22 @@
   function closePopovers() {
     if ($("attach-menu")) $("attach-menu").classList.add("hidden");
     if ($("model-menu")) $("model-menu").classList.add("hidden");
+    if ($("topbar-more-menu")) $("topbar-more-menu").classList.add("hidden");
   }
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".popover-anchor")) closePopovers();
   });
+  if ($("topbar-more-btn")) {
+    $("topbar-more-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
+      const menu = $("topbar-more-menu");
+      if (!menu) return;
+      const willOpen = menu.classList.contains("hidden");
+      closePopovers();
+      if (willOpen) menu.classList.remove("hidden");
+    });
+  }
 
   if ($("attach-btn")) {
     $("attach-btn").addEventListener("click", (e) => {
@@ -3538,6 +3584,7 @@
   }
   if ($("top-fs-btn")) {
     $("top-fs-btn").addEventListener("click", () => {
+      closePopovers();
       $("fs-modal").classList.remove("hidden");
       browsePcDir(state.fsCurrentPath || "");
     });
@@ -3704,10 +3751,6 @@
     $("new-modal").classList.add("hidden");
   }
   $("new-chat-btn").addEventListener("click", () => openModal(""));
-  $("new-chat-top-btn").addEventListener("click", () => {
-    const cur = state.conversations.find((c) => c.id === state.activeId);
-    openModal(cur ? (cur.project_id || "") : "");
-  });
   const wNew = $("welcome-new-btn");
   if (wNew) wNew.addEventListener("click", () => openModal(""));
   $("close-modal-btn").addEventListener("click", closeModal);
@@ -3744,6 +3787,303 @@
       $("new-error").classList.remove("hidden");
     } finally {
       $("create-submit-btn").disabled = false;
+    }
+  });
+
+  // --- 重命名会话弹窗 ---
+  let renameTargetId = "";
+
+  function openRenameModal(convId, currentTitle) {
+    if (!convId) return;
+    renameTargetId = convId;
+    const inp = $("rename-title-input");
+    const err = $("rename-error");
+    if (err) err.classList.add("hidden");
+    if (inp) inp.value = String(currentTitle || "").trim();
+    $("rename-modal").classList.remove("hidden");
+    setTimeout(() => {
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }, 50);
+  }
+
+  function closeRenameModal() {
+    renameTargetId = "";
+    $("rename-modal").classList.add("hidden");
+  }
+
+  if ($("rename-chat-btn")) {
+    $("rename-chat-btn").addEventListener("click", () => {
+      closePopovers();
+      if (!state.activeId) return;
+      const curTitle = ($("active-title") && $("active-title").textContent) || "";
+      openRenameModal(state.activeId, curTitle);
+    });
+  }
+  if ($("active-title")) {
+    $("active-title").addEventListener("dblclick", () => {
+      if (!state.activeId || !state.hasProjectMeta) return;
+      openRenameModal(state.activeId, $("active-title").textContent || "");
+    });
+  }
+  if ($("close-rename-btn")) $("close-rename-btn").addEventListener("click", closeRenameModal);
+  if ($("cancel-rename-btn")) $("cancel-rename-btn").addEventListener("click", closeRenameModal);
+  if ($("rename-modal")) {
+    $("rename-modal").addEventListener("click", (e) => {
+      if (e.target === $("rename-modal")) closeRenameModal();
+    });
+  }
+  if ($("rename-conv-form")) {
+    $("rename-conv-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const cid = renameTargetId;
+      const nextTitle = ($("rename-title-input").value || "").replace(/[\r\n\t]+/g, " ").trim();
+      const errEl = $("rename-error");
+      if (!cid || !nextTitle) {
+        errEl.textContent = "请输入有效的会话名称";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      $("rename-submit-btn").disabled = true;
+      errEl.classList.add("hidden");
+      try {
+        await api(`/api/conversations/${encodeURIComponent(cid)}/update`, {
+          method: "POST",
+          body: JSON.stringify({ title: nextTitle }),
+        });
+        const item = state.conversations.find((c) => c.id === cid);
+        if (item) item.title = nextTitle;
+        const cached = state.convCache.get(cid);
+        if (cached) cached.title = nextTitle;
+        if (state.lastPayload && state.lastPayload.id === cid) state.lastPayload.title = nextTitle;
+        if (state.activeId === cid && $("active-title")) {
+          $("active-title").textContent = nextTitle;
+        }
+        renderConvList();
+        closeRenameModal();
+        showToast("已重命名（同步至桌面端）");
+        loadConversations(true);
+      } catch (err) {
+        errEl.textContent = err.message || "重命名失败";
+        errEl.classList.remove("hidden");
+      } finally {
+        $("rename-submit-btn").disabled = false;
+      }
+    });
+  }
+
+  // --- 新建项目弹窗 ---
+  const projModalState = {
+    mode: "scratch",
+    folderEdited: false,
+    scratchDir: "~/.gemini/antigravity/scratch",
+    gitAvailable: true,
+    candidates: [],
+    returnToNewConv: false,
+  };
+
+  function suggestProjectFolderName(rawName) {
+    return String(rawName || "")
+      .trim()
+      .replace(/[\\/:*?"<>|\x00-\x1f]+/g, "-")
+      .replace(/\s+/g, "-")
+      .replace(/^[.\s-]+|[.\s-]+$/g, "")
+      .slice(0, 64);
+  }
+
+  function updateProjPathPreview() {
+    const el = $("proj-path-preview");
+    if (!el) return;
+    const fname = ($("proj-folder-name").value || "").trim() || suggestProjectFolderName($("proj-name-input").value) || "<目录名>";
+    const sep = projModalState.scratchDir.includes("\\") ? "\\" : "/";
+    const base = projModalState.scratchDir.replace(/[\\/]+$/, "");
+    el.textContent = `将创建/绑定：${base}${sep}${fname}`;
+  }
+
+  function setProjMode(mode) {
+    const m = (mode === "existing" || mode === "none") ? mode : "scratch";
+    projModalState.mode = m;
+    document.querySelectorAll(".proj-mode-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.projMode === m);
+    });
+    if ($("proj-panel-scratch")) $("proj-panel-scratch").classList.toggle("hidden", m !== "scratch");
+    if ($("proj-panel-existing")) $("proj-panel-existing").classList.toggle("hidden", m !== "existing");
+    if ($("proj-panel-none")) $("proj-panel-none").classList.toggle("hidden", m !== "none");
+    if (m === "scratch") updateProjPathPreview();
+  }
+
+  function renderProjCandidates() {
+    const list = $("proj-candidates-list");
+    if (!list) return;
+    const cands = projModalState.candidates || [];
+    if (!cands.length) {
+      list.innerHTML = '<div class="empty-hint" style="padding:14px 10px;">暂未发现可选目录，可切换到「新建目录」直接创建</div>';
+      return;
+    }
+    const curPath = ($("proj-existing-path").value || "").trim().toLowerCase();
+    list.innerHTML = cands.map((c, idx) => {
+      const sel = curPath && c.path.toLowerCase() === curPath ? " selected" : "";
+      const badges = [];
+      if (c.is_git) badges.push('<span class="proj-cand-badge git">Git</span>');
+      if (c.already_bound) badges.push(`<span class="proj-cand-badge bound" title="已绑定到项目：${escHtml(c.bound_project_name || "")}">已绑定</span>`);
+      return (
+        `<button type="button" class="proj-cand-item${sel}" data-cand-idx="${idx}">` +
+        `<div class="proj-cand-top"><span class="proj-cand-name">${escHtml(c.name)}</span>` +
+        `<span class="proj-cand-badges">${badges.join("")}</span></div>` +
+        `<div class="proj-cand-path">${escHtml(c.path)}</div>` +
+        `</button>`
+      );
+    }).join("");
+
+    list.querySelectorAll(".proj-cand-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = cands[Number(btn.dataset.candIdx)];
+        if (!item) return;
+        $("proj-existing-path").value = item.path;
+        if (!$("proj-name-input").value.trim()) {
+          $("proj-name-input").value = item.name;
+        }
+        renderProjCandidates();
+      });
+    });
+  }
+
+  async function loadProjectCandidates() {
+    const list = $("proj-candidates-list");
+    if (list) list.innerHTML = '<div class="empty-hint" style="padding:14px 10px;">正在扫描可用工作目录...</div>';
+    try {
+      const data = await api("/api/projects/candidates");
+      if (data.scratch_dir) projModalState.scratchDir = data.scratch_dir;
+      projModalState.gitAvailable = data.git_available !== false;
+      projModalState.candidates = Array.isArray(data.candidates) ? data.candidates : [];
+      if ($("proj-git-wrap")) $("proj-git-wrap").classList.toggle("hidden", !projModalState.gitAvailable);
+      updateProjPathPreview();
+      renderProjCandidates();
+    } catch (err) {
+      if (list) list.innerHTML = `<div class="empty-hint" style="padding:14px 10px;">${escHtml(err.message || "目录扫描失败")}</div>`;
+    }
+  }
+
+  function openProjectModal(opts = {}) {
+    projModalState.returnToNewConv = Boolean(opts && opts.fromNewConvModal);
+    projModalState.folderEdited = false;
+    $("proj-error").classList.add("hidden");
+    $("proj-name-input").value = "";
+    $("proj-folder-name").value = "";
+    $("proj-existing-path").value = "";
+    if ($("proj-init-git")) $("proj-init-git").checked = true;
+    if ($("proj-open-chat")) {
+      $("proj-open-chat").checked = false;
+      const openRow = $("proj-open-chat").closest(".proj-open-chat-row");
+      if (openRow) openRow.classList.toggle("hidden", projModalState.returnToNewConv);
+    }
+    setProjMode("scratch");
+    if (projModalState.returnToNewConv) closeModal();
+    $("new-project-modal").classList.remove("hidden");
+    loadProjectCandidates();
+    setTimeout(() => $("proj-name-input").focus(), 50);
+  }
+
+  function closeProjectModal() {
+    const back = projModalState.returnToNewConv;
+    projModalState.returnToNewConv = false;
+    $("new-project-modal").classList.add("hidden");
+    if (back) openModal();
+  }
+
+  document.querySelectorAll(".proj-mode-tab").forEach((btn) => {
+    btn.addEventListener("click", () => setProjMode(btn.dataset.projMode || "scratch"));
+  });
+  if ($("proj-name-input")) {
+    $("proj-name-input").addEventListener("input", () => {
+      if (!projModalState.folderEdited && $("proj-folder-name")) {
+        $("proj-folder-name").value = suggestProjectFolderName($("proj-name-input").value);
+      }
+      updateProjPathPreview();
+    });
+  }
+  if ($("proj-folder-name")) {
+    $("proj-folder-name").addEventListener("input", () => {
+      projModalState.folderEdited = Boolean($("proj-folder-name").value.trim());
+      updateProjPathPreview();
+    });
+  }
+  if ($("proj-existing-path")) {
+    $("proj-existing-path").addEventListener("input", () => renderProjCandidates());
+  }
+  if ($("new-conv-create-proj-btn")) {
+    $("new-conv-create-proj-btn").addEventListener("click", () => openProjectModal({ fromNewConvModal: true }));
+  }
+  if ($("close-proj-modal-btn")) $("close-proj-modal-btn").addEventListener("click", closeProjectModal);
+  if ($("cancel-proj-modal-btn")) $("cancel-proj-modal-btn").addEventListener("click", closeProjectModal);
+  if ($("new-project-modal")) {
+    $("new-project-modal").addEventListener("click", (e) => {
+      if (e.target === $("new-project-modal")) closeProjectModal();
+    });
+  }
+  if ($("new-project-form")) {
+    $("new-project-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = ($("proj-name-input").value || "").replace(/[\r\n\t]+/g, " ").trim();
+      const errEl = $("proj-error");
+      if (!name) {
+        errEl.textContent = "请输入项目名称";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const mode = projModalState.mode;
+      const folder_name = ($("proj-folder-name").value || "").trim();
+      const folder_path = ($("proj-existing-path").value || "").trim();
+      if (mode === "existing" && !folder_path) {
+        errEl.textContent = "请选择或输入要绑定的本地目录";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const init_git = Boolean($("proj-init-git") && $("proj-init-git").checked);
+      const shouldOpenChat = projModalState.returnToNewConv || Boolean($("proj-open-chat") && $("proj-open-chat").checked);
+
+      $("proj-submit-btn").disabled = true;
+      errEl.classList.add("hidden");
+      try {
+        const res = await api("/api/projects", {
+          method: "POST",
+          body: JSON.stringify({ name, folder_mode: mode, folder_name, folder_path, init_git }),
+        });
+        if (Array.isArray(res.projects)) {
+          state.projects = res.projects;
+          state.hasProjectMeta = true;
+          renderProjectOptions();
+        }
+        const created = res.project || null;
+        if (created && created.id) {
+          state.collapsedProjects.delete(created.id);
+        }
+        projModalState.returnToNewConv = false;
+        $("new-project-modal").classList.add("hidden");
+        renderConvList();
+        showToast(`已创建项目「${created ? created.name : name}」（同步至桌面端）`);
+        await loadConversations(true);
+        if (shouldOpenChat && created && created.id) {
+          openModal(created.id);
+        }
+      } catch (err) {
+        errEl.textContent = err.message || "创建项目失败";
+        errEl.classList.remove("hidden");
+      } finally {
+        $("proj-submit-btn").disabled = false;
+      }
+    });
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    closePopovers();
+    if ($("rename-modal") && !$("rename-modal").classList.contains("hidden")) {
+      closeRenameModal();
+    } else if ($("new-project-modal") && !$("new-project-modal").classList.contains("hidden")) {
+      closeProjectModal();
     }
   });
 
@@ -4406,6 +4746,7 @@
   }
   $("refresh-list-btn").addEventListener("click", () => { loadConversations(false); showToast("会话列表已刷新"); });
   $("refresh-chat-btn").addEventListener("click", () => {
+    closePopovers();
     loadActiveConversation(true).then(() => {
       if (state.activeId && state.sseSupported && !state.sseConnected) connectConversationStream(state.activeId);
     });

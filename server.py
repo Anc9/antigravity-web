@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -57,6 +58,7 @@ ENV_FILE = BASE_DIR / ".env"
 GEMINI_HOME = Path.home() / ".gemini"
 PROJECTS_DIR = GEMINI_HOME / "config" / "projects"
 BRAIN_DIR = GEMINI_HOME / "antigravity" / "brain"
+SCRATCH_DIR = GEMINI_HOME / "antigravity" / "scratch"
 SIDECAR_ROOT = GEMINI_HOME / "antigravity" / "sidecar_data" / "antigravity-web"
 DATA_DIR = SIDECAR_ROOT / "data"
 EVENTS_DIR = SIDECAR_ROOT / "events"
@@ -1326,6 +1328,128 @@ def peek_first_user_title(tpath: Path) -> str:
     return ""
 
 
+_WIN_RESERVED_NAMES = {
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+}
+
+
+def _local_path_to_uri(path_obj: Path) -> str:
+    """将本地规范目录转为 Antigravity 2.0 桌面端兼容的 file:/// URI。"""
+    resolved = path_obj.resolve()
+    posix = resolved.as_posix()
+    if os.name == "nt" and len(posix) >= 2 and posix[1] == ":":
+        drive = posix[0].lower()
+        rest = urllib.parse.quote(posix[2:], safe="/")
+        return f"file:///{drive}%3A{rest}"
+    if not posix.startswith("/"):
+        posix = "/" + posix
+    return "file://" + urllib.parse.quote(posix, safe="/")
+
+
+def _extract_project_primary_folder(obj: dict[str, Any]) -> Optional[Path]:
+    resources = ((obj.get("projectResources") or {}).get("resources") or [])
+    if not isinstance(resources, list):
+        return None
+    for item in resources:
+        if not isinstance(item, dict):
+            continue
+        uri = str(item.get("folderUri") or (item.get("gitFolder") or {}).get("folderUri") or "").strip()
+        lp = _uri_to_local_path(uri)
+        if lp:
+            return lp
+    return None
+
+
+def _is_safe_project_folder_name(name: str) -> bool:
+    s = (name or "").strip()
+    if not s or len(s) > 80:
+        return False
+    if s in (".", "..") or s.startswith(".") or s.endswith(".") or s.endswith(" "):
+        return False
+    if any(ch in s for ch in '/\\:*?"<>|\x00') or any(ord(ch) < 32 for ch in s):
+        return False
+    stem = s.split(".", 1)[0].lower()
+    if stem in _WIN_RESERVED_NAMES:
+        return False
+    return True
+
+
+def _suggest_folder_name(project_name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", (project_name or "").strip())
+    cleaned = re.sub(r"\s+", "-", cleaned).strip(" .-")
+    if len(cleaned) > 64:
+        cleaned = cleaned[:64].rstrip(" .-")
+    if _is_safe_project_folder_name(cleaned):
+        return cleaned
+    return f"project-{uuid.uuid4().hex[:8]}"
+
+
+def _is_forbidden_project_dir(resolved: Path) -> bool:
+    """阻止将系统根目录、用户主目录或敏感配置目录绑定为项目工作区。"""
+    if resolved.parent == resolved:
+        return True
+    try:
+        home_real = Path.home().resolve()
+        if resolved == home_real:
+            return True
+    except OSError:
+        pass
+    try:
+        gemini_real = GEMINI_HOME.resolve()
+        scratch_real = SCRATCH_DIR.resolve()
+        # 禁止直接绑定 ~/.gemini 或其内部敏感目录（仅允许 ~/.gemini/antigravity/scratch/<子目录>）
+        if resolved == gemini_real or resolved == scratch_real:
+            return True
+        if resolved.is_relative_to(gemini_real) and not resolved.is_relative_to(scratch_real):
+            return True
+    except OSError:
+        pass
+    parts_low = [p.lower() for p in resolved.parts]
+    if any(seg in (".ssh", ".gnupg", ".aws", ".git") for seg in parts_low):
+        return True
+    return False
+
+
+def _get_project_base_roots(extra_shortcuts: str = "") -> list[tuple[str, Path, bool]]:
+    """
+    返回允许用于新建/绑定项目的安全基目录列表：(source, resolved_path, require_strict_child)。
+    - SCRATCH_DIR：允许其下任意子目录（不允许绑定 SCRATCH_DIR 自身）
+    - WEB_EXTRA_SHORTCUTS：允许该目录自身或其子目录
+    - 已有项目目录：允许其子目录
+    """
+    bases: list[tuple[str, Path, bool]] = []
+    seen: set[str] = set()
+
+    def _add(source: str, path_obj: Path, strict_child: bool) -> None:
+        try:
+            if not path_obj.is_dir():
+                return
+            resolved = path_obj.resolve(strict=True)
+        except OSError:
+            return
+        key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        if key in seen:
+            return
+        seen.add(key)
+        bases.append((source, resolved, strict_child))
+
+    if SCRATCH_DIR.is_dir():
+        _add("scratch", SCRATCH_DIR, True)
+
+    for part in (extra_shortcuts or "").split(";"):
+        part = part.strip()
+        if not part or _is_unc_or_device_path(part):
+            continue
+        _add("extra", Path(part).expanduser(), False)
+
+    for _, lp in _discover_project_folders():
+        _add("project", lp, False)
+
+    return bases
+
+
 def load_projects() -> list[dict[str, Any]]:
     """读取桌面端 `~/.gemini/config/projects/*.json` 中的用户项目（自动过滤内部 Sidecar 项目）。"""
     items: list[dict[str, Any]] = []
@@ -1344,16 +1468,258 @@ def load_projects() -> list[dict[str, Any]]:
         name = str(obj.get("name") or pid).strip()
         if not pid or pid == "outside-of-project":
             continue
+        lp = _extract_project_primary_folder(obj)
         items.append(
             {
                 "id": pid,
                 "name": name,
                 "is_cli": pid == "default-cli-project",
+                "folder": str(lp) if lp else "",
             }
         )
     # 常规项目按名称排序，CLI Project 固定置于项目列表末尾（对齐桌面端侧边栏）
     items.sort(key=lambda x: (1 if x["is_cli"] else 0, x["name"].lower()))
     return items
+
+
+def list_project_folder_candidates(extra_shortcuts: str = "") -> dict[str, Any]:
+    """列出可绑定为项目的安全候选目录（默认工作区 scratch 子目录与显式授权目录）。"""
+    bound_map: dict[str, str] = {}
+    for proj in load_projects():
+        f_raw = str(proj.get("folder") or "").strip()
+        if not f_raw:
+            continue
+        try:
+            fp = Path(f_raw).resolve()
+            key = str(fp).lower() if os.name == "nt" else str(fp)
+            bound_map[key] = str(proj.get("name") or "")
+        except OSError:
+            pass
+
+    skip_names = {".git", "__pycache__", "node_modules", "$recycle.bin", "system volume information", ".system_generated"}
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _push_dir(dir_path: Path, source: str) -> None:
+        try:
+            resolved = dir_path.resolve(strict=True)
+        except OSError:
+            return
+        if not resolved.is_dir() or _is_forbidden_project_dir(resolved):
+            return
+        key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            mtime = float(resolved.stat().st_mtime)
+        except OSError:
+            mtime = 0.0
+        bound_name = bound_map.get(key, "")
+        candidates.append(
+            {
+                "name": resolved.name or str(resolved),
+                "path": str(resolved),
+                "source": source,
+                "is_git": (resolved / ".git").exists(),
+                "already_bound": bool(bound_name),
+                "bound_project_name": bound_name,
+                "mtime": mtime,
+            }
+        )
+
+    if SCRATCH_DIR.is_dir():
+        try:
+            scratch_real = SCRATCH_DIR.resolve(strict=True)
+            for child in scratch_real.iterdir():
+                if child.name.startswith(".") or child.name.lower() in skip_names:
+                    continue
+                try:
+                    c_real = child.resolve(strict=True)
+                except OSError:
+                    continue
+                if c_real.is_dir() and c_real.is_relative_to(scratch_real) and c_real != scratch_real:
+                    _push_dir(c_real, "scratch")
+        except OSError:
+            pass
+
+    for part in (extra_shortcuts or "").split(";"):
+        part = part.strip()
+        if not part or _is_unc_or_device_path(part):
+            continue
+        lp = Path(part).expanduser()
+        if not lp.is_dir():
+            continue
+        _push_dir(lp, "extra")
+        try:
+            lp_real = lp.resolve(strict=True)
+            for child in lp_real.iterdir():
+                if child.name.startswith(".") or child.name.lower() in skip_names:
+                    continue
+                try:
+                    c_real = child.resolve(strict=True)
+                except OSError:
+                    continue
+                if c_real.is_dir() and c_real.is_relative_to(lp_real):
+                    _push_dir(c_real, "extra")
+        except OSError:
+            pass
+
+    # 未绑定的目录优先显示，再按最近修改时间倒序
+    candidates.sort(key=lambda x: (1 if x["already_bound"] else 0, -float(x["mtime"]), x["name"].lower()))
+    return {
+        "scratch_dir": str(SCRATCH_DIR),
+        "git_available": bool(shutil.which("git")),
+        "candidates": candidates[:80],
+    }
+
+
+def create_project(
+    name: str,
+    folder_mode: str = "scratch",
+    folder_name: str = "",
+    folder_path: str = "",
+    init_git: bool = True,
+    extra_shortcuts: str = "",
+    logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
+    """创建 Antigravity 2.0 项目并写入 `~/.gemini/config/projects/<uuid>.json`。"""
+    clean_name = re.sub(r"[\r\n\t]+", " ", (name or "")).strip()
+    if not clean_name:
+        raise ValueError("请输入项目名称")
+    if len(clean_name) > 80:
+        raise ValueError("项目名称不能超过 80 个字符")
+
+    existing = load_projects()
+    if any(str(p.get("name") or "").strip().lower() == clean_name.lower() for p in existing):
+        raise ValueError(f"已存在同名项目「{clean_name}」，请换一个名称")
+
+    mode = (folder_mode or "scratch").strip().lower()
+    if mode not in ("scratch", "existing", "none"):
+        raise ValueError("不支持的目录模式")
+
+    bound_dir: Optional[Path] = None
+
+    if mode == "scratch":
+        fname = (folder_name or "").strip() or _suggest_folder_name(clean_name)
+        if not _is_safe_project_folder_name(fname):
+            raise ValueError("目录名不合法（仅支持单级合法目录名，不能包含路径分隔符或特殊字符）")
+        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+        scratch_real = SCRATCH_DIR.resolve(strict=True)
+        target = scratch_real / fname
+        if target.exists():
+            if target.is_symlink():
+                try:
+                    t_real = target.resolve(strict=True)
+                except OSError:
+                    raise PermissionError("拒绝访问失效或跨根目录的符号链接")
+                if not t_real.is_relative_to(scratch_real) or t_real == scratch_real:
+                    raise PermissionError("拒绝跨目录符号链接")
+            if not target.is_dir():
+                raise ValueError(f"目标路径已存在同名文件：{fname}")
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+        bound_dir = target.resolve(strict=True)
+        if not bound_dir.is_relative_to(scratch_real) or bound_dir == scratch_real or _is_forbidden_project_dir(bound_dir):
+            raise PermissionError("目标目录超出允许范围")
+
+    elif mode == "existing":
+        raw_p = (folder_path or "").strip()
+        if not raw_p or _is_unc_or_device_path(raw_p):
+            raise PermissionError("请选择或输入有效的本地目录路径（禁止 UNC/设备路径）")
+        try:
+            resolved = Path(raw_p).expanduser().resolve(strict=True)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"目录不存在：{raw_p}")
+        except OSError as exc:
+            raise ValueError(f"目录不可访问：{exc}")
+        if not resolved.is_dir():
+            raise ValueError(f"目标不是目录：{raw_p}")
+        if _is_forbidden_project_dir(resolved):
+            raise PermissionError("出于安全保护，禁止将系统根目录、主目录或敏感配置目录设为项目")
+        bases = _get_project_base_roots(extra_shortcuts)
+        allowed = False
+        for _, base_root, strict_child in bases:
+            try:
+                if resolved.is_relative_to(base_root):
+                    if strict_child and resolved == base_root:
+                        continue
+                    allowed = True
+                    break
+            except ValueError:
+                continue
+        if not allowed:
+            raise PermissionError("目录不在允许的项目范围内（仅支持 ~/.gemini/antigravity/scratch/ 下的子目录或 .env 中 WEB_EXTRA_SHORTCUTS 授权的目录）")
+        bound_dir = resolved
+
+    is_git = False
+    if bound_dir is not None:
+        is_git = (bound_dir / ".git").exists()
+        if init_git and not is_git:
+            git_bin = shutil.which("git")
+            if git_bin:
+                try:
+                    git_env = {
+                        k: v
+                        for k, v in os.environ.items()
+                        if not k.startswith("ANTIGRAVITY_") and not k.startswith("WEB_ACCESS_")
+                    }
+                    proc = subprocess.run(
+                        [git_bin, "init"],
+                        cwd=str(bound_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                        env=git_env,
+                    )
+                    if proc.returncode == 0 and (bound_dir / ".git").exists():
+                        is_git = True
+                except Exception as exc:
+                    if logger:
+                        logger.warning("新项目 git init 失败 (%s): %s", bound_dir, exc)
+
+    proj_id = str(uuid.uuid4())
+    proj_resources: dict[str, Any] = {}
+    if bound_dir is not None:
+        uri = _local_path_to_uri(bound_dir)
+        if is_git:
+            proj_resources = {"resources": [{"gitFolder": {"folderUri": uri}}]}
+        else:
+            proj_resources = {"resources": [{"folderUri": uri}]}
+
+    proj_doc: dict[str, Any] = {
+        "id": proj_id,
+        "name": clean_name,
+        "projectResources": proj_resources,
+        "permissionGrants": {"v2Migrated": True},
+        "settings": {},
+        "isWorkspaceOnly": False,
+    }
+
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    target_json = PROJECTS_DIR / f"{proj_id}.json"
+    tmp_json = PROJECTS_DIR / f".{proj_id}.{secrets.token_hex(4)}.tmp"
+    payload_text = json.dumps(proj_doc, ensure_ascii=False, indent=2) + "\n"
+    try:
+        tmp_json.write_text(payload_text, encoding="utf-8")
+        os.replace(tmp_json, target_json)
+    finally:
+        try:
+            if tmp_json.exists():
+                tmp_json.unlink()
+        except OSError:
+            pass
+
+    if logger:
+        logger.info("已创建项目 id=%s name=%s folder=%s git=%s", proj_id[:8], clean_name, str(bound_dir) if bound_dir else "<none>", is_git)
+
+    return {
+        "id": proj_id,
+        "name": clean_name,
+        "is_cli": False,
+        "folder": str(bound_dir) if bound_dir else "",
+        "is_git": is_git,
+    }
 
 
 def list_conversations(limit: int = 100, search: str = "", include_archived: bool = False) -> list[dict[str, Any]]:
@@ -4084,6 +4450,10 @@ def make_handler(
                 self._send_file_safe(target, force_download=dl, max_size=25 * 1024 * 1024)
                 return
 
+            if path == "/api/projects/candidates":
+                self._send_json(200, list_project_folder_candidates(extra_shortcuts=extra_shortcuts))
+                return
+
             if path == "/api/models":
                 models_list, is_loading = get_available_models_with_meta()
                 self._send_json(200, {"models": models_list, "loading": is_loading})
@@ -4424,6 +4794,27 @@ def make_handler(
                 self._send_json(400, {"error": "请求体 JSON 错误"}, close_conn=True)
                 return
 
+            if path == "/api/projects":
+                try:
+                    proj = create_project(
+                        name=str(body.get("name") or ""),
+                        folder_mode=str(body.get("folder_mode") or "scratch"),
+                        folder_name=str(body.get("folder_name") or ""),
+                        folder_path=str(body.get("folder_path") or ""),
+                        init_git=bool(body.get("init_git", True)),
+                        extra_shortcuts=extra_shortcuts,
+                        logger=logger,
+                    )
+                    self._send_json(200, {"ok": True, "project": proj, "projects": load_projects()})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("创建项目失败: %s", exc)
+                    self._send_json(500, {"error": "创建项目失败，请稍后重试"})
+                return
+
             if path == "/api/conversations":
                 prompt = str(body.get("prompt") or "").strip()
                 model = str(body.get("model") or "default").strip()
@@ -4451,7 +4842,14 @@ def make_handler(
                     if k in body:
                         ann_patch[k] = bool(body[k])
                 if "title" in body and isinstance(body["title"], str):
-                    ann_patch["title"] = body["title"].strip()
+                    clean_title = re.sub(r"[\r\n\t]+", " ", body["title"]).strip()
+                    if len(clean_title) > 160:
+                        self._send_json(400, {"error": "会话标题不能超过 160 个字符"})
+                        return
+                    if not clean_title and not ann_patch:
+                        self._send_json(400, {"error": "会话标题不能为空"})
+                        return
+                    ann_patch["title"] = clean_title
                 if not ann_patch:
                     self._send_json(400, {"error": "没有需要更新的字段"})
                     return
@@ -4463,7 +4861,21 @@ def make_handler(
                 if res is None:
                     self._send_json(502, {"error": "桌面端 ConversationService 不可用"})
                     return
-                self._send_json(200, {"ok": True, "conversation": res})
+                # 同步刷新进程内标题与 LS 元数据缓存，避免 SSE / 顶栏回弹旧标题
+                conv_obj = res.get("conversation") if isinstance(res, dict) and isinstance(res.get("conversation"), dict) else res
+                with _LS_ITEM_LOCK:
+                    if isinstance(conv_obj, dict) and conv_obj.get("id"):
+                        _LS_ITEM_CACHE[cid] = (time.time(), conv_obj)
+                    else:
+                        _LS_ITEM_CACHE.pop(cid, None)
+                    if "title" in ann_patch:
+                        if ann_patch["title"]:
+                            _CONV_TITLE_CACHE[cid] = ann_patch["title"]
+                        else:
+                            _CONV_TITLE_CACHE.pop(cid, None)
+                with _META_CACHE_LOCK:
+                    _META_CACHE.pop(cid, None)
+                self._send_json(200, {"ok": True, "conversation": res, "title": ann_patch.get("title")})
                 return
 
             m_send = re.fullmatch(r"/api/conversations/([^/]+)/messages", path)

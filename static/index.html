@@ -9,12 +9,12 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
   <title>Antigravity 极速控制台</title>
-  <link rel="manifest" href="/manifest.json?v=41" />
+  <link rel="manifest" href="/manifest.json?v=46" />
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
   <script>(function(){try{var t=localStorage.getItem("agy_theme");var sysD=matchMedia("(prefers-color-scheme: dark)").matches;var isManual=t==="light"||t==="dark";var d=isManual?(t==="dark"):sysD;var c=d?"#0b0d12":"#ffffff";if(isManual){document.documentElement.setAttribute("data-theme",t);var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){ms[i].removeAttribute("media");ms[i].setAttribute("content",c);}}else{document.documentElement.removeAttribute("data-theme");}document.documentElement.style.colorScheme=isManual?(d?"dark":"light"):"light dark";document.documentElement.style.backgroundColor=c;}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=41" />
+  <link rel="stylesheet" href="/static/style.css?v=46" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -127,15 +127,31 @@
             <span>产物</span>
             <span id="artifacts-count" class="pill-count">0</span>
           </button>
-          <button id="top-fs-btn" class="top-ico-btn" title="远程浏览电脑本地文件" aria-label="浏览电脑文件">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
-          </button>
-          <button id="refresh-chat-btn" class="top-ico-btn" title="立即刷新当前会话" aria-label="刷新会话">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-          </button>
-          <button id="new-chat-top-btn" class="top-ico-btn mobile-only" title="新建会话" aria-label="新建会话">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-          </button>
+          <div class="popover-anchor">
+            <button type="button" id="topbar-more-btn" class="top-ico-btn" title="更多操作" aria-label="更多操作">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
+            </button>
+            <div id="topbar-more-menu" class="popover-menu topbar-more-menu hidden">
+              <button type="button" id="rename-chat-btn" class="top-menu-item hidden">
+                <span class="tmi-left">
+                  <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                  <span>重命名会话</span>
+                </span>
+              </button>
+              <button type="button" id="top-fs-btn" class="top-menu-item">
+                <span class="tmi-left">
+                  <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+                  <span>浏览电脑文件</span>
+                </span>
+              </button>
+              <button type="button" id="refresh-chat-btn" class="top-menu-item">
+                <span class="tmi-left">
+                  <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                  <span>刷新当前会话</span>
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -304,7 +320,10 @@
       <form id="new-conv-form">
         <div class="field-row">
           <div class="field-col">
-            <label for="new-project">所属项目</label>
+            <div class="label-with-act">
+              <label for="new-project">所属项目</label>
+              <button type="button" id="new-conv-create-proj-btn" class="inline-act-link">+ 新建项目</button>
+            </div>
             <select id="new-project">
               <option value="">无项目（独立会话）</option>
             </select>
@@ -448,12 +467,92 @@
     </div>
   </div>
 
+  <!-- 重命名会话弹窗 -->
+  <div id="rename-modal" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <div>
+          <h3>重命名会话</h3>
+          <p class="modal-sub">修改后将实时同步至电脑 Antigravity 桌面端</p>
+        </div>
+        <button type="button" id="close-rename-btn" class="icon-btn" aria-label="关闭">&times;</button>
+      </div>
+      <form id="rename-conv-form">
+        <label for="rename-title-input">会话标题</label>
+        <input id="rename-title-input" type="text" maxlength="160" placeholder="请输入新的会话名称" autocomplete="off" required />
+        <p id="rename-error" class="error-text hidden"></p>
+        <div class="modal-footer">
+          <button type="button" id="cancel-rename-btn" class="btn-ghost">取消</button>
+          <button type="submit" id="rename-submit-btn" class="btn-primary">保存名称</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 新建项目弹窗 -->
+  <div id="new-project-modal" class="modal hidden">
+    <div class="modal-card modal-project">
+      <div class="modal-header">
+        <div>
+          <h3>新建项目</h3>
+          <p class="modal-sub">写入本地 ~/.gemini/config/projects 并同步至桌面端</p>
+        </div>
+        <button type="button" id="close-proj-modal-btn" class="icon-btn" aria-label="关闭">&times;</button>
+      </div>
+      <form id="new-project-form">
+        <label for="proj-name-input">项目名称</label>
+        <input id="proj-name-input" type="text" maxlength="80" placeholder="例如：AI 助手 / my-web-app" autocomplete="off" required />
+
+        <label>工作目录方式</label>
+        <div class="proj-mode-tabs" role="tablist">
+          <button type="button" class="proj-mode-tab active" data-proj-mode="scratch">新建目录</button>
+          <button type="button" class="proj-mode-tab" data-proj-mode="existing">绑定已有目录</button>
+          <button type="button" class="proj-mode-tab" data-proj-mode="none">暂不绑定</button>
+        </div>
+
+        <div id="proj-panel-scratch" class="proj-mode-panel">
+          <label for="proj-folder-name">目录名称（位于默认工作区 scratch 下）</label>
+          <input id="proj-folder-name" type="text" maxlength="80" placeholder="留空则按项目名自动生成" autocomplete="off" />
+          <div id="proj-path-preview" class="proj-path-preview"></div>
+          <label class="proj-check-row" id="proj-git-wrap">
+            <input type="checkbox" id="proj-init-git" checked />
+            <span>同时初始化 Git 仓库（<code>git init</code>）</span>
+          </label>
+        </div>
+
+        <div id="proj-panel-existing" class="proj-mode-panel hidden">
+          <label for="proj-existing-path">选择或输入已授权目录路径</label>
+          <input id="proj-existing-path" type="text" placeholder="点击下方目录快速填入，或手动输入路径" autocomplete="off" />
+          <div id="proj-candidates-list" class="proj-candidates-list">
+            <div class="empty-hint">正在扫描可用工作目录...</div>
+          </div>
+          <div class="proj-mode-hint">出于安全边界限制，仅支持默认工作区（scratch）子目录及 .env 中 <code>WEB_EXTRA_SHORTCUTS</code> 授权的目录。</div>
+        </div>
+
+        <div id="proj-panel-none" class="proj-mode-panel hidden">
+          <div class="proj-mode-hint">创建纯会话分组项目，不关联本机工作目录，可随时在其下新建会话。</div>
+        </div>
+
+        <label class="proj-check-row proj-open-chat-row">
+          <input type="checkbox" id="proj-open-chat" />
+          <span>创建后立即在此项目下新建会话</span>
+        </label>
+
+        <p id="proj-error" class="error-text hidden"></p>
+        <div class="modal-footer">
+          <button type="button" id="cancel-proj-modal-btn" class="btn-ghost">取消</button>
+          <button type="submit" id="proj-submit-btn" class="btn-primary">创建项目</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 图片大图预览灯箱 -->
   <div id="img-lightbox" class="img-lightbox hidden" title="点击关闭">
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/qr.js?v=41"></script>
-  <script src="/static/app.js?v=41"></script>
+  <script src="/static/qr.js?v=46"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>
