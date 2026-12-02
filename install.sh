@@ -22,12 +22,14 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 mkdir -p "${STAGE_DIR}/static"
 cp -f "${REPO_DIR}/server.py" "${STAGE_DIR}/server.py"
+cp -f "${REPO_DIR}/webpush.py" "${STAGE_DIR}/webpush.py"
 cp -f "${REPO_DIR}/.env.example" "${STAGE_DIR}/.env.example"
 cp -Rf "${REPO_DIR}/static/." "${STAGE_DIR}/static/"
-"${PYTHON_BIN}" -m py_compile "${STAGE_DIR}/server.py"
+"${PYTHON_BIN}" -m py_compile "${STAGE_DIR}/server.py" "${STAGE_DIR}/webpush.py"
 
 mkdir -p "${TARGET_DIR}/static"
 cp -f "${STAGE_DIR}/server.py" "${TARGET_DIR}/server.py"
+cp -f "${STAGE_DIR}/webpush.py" "${TARGET_DIR}/webpush.py"
 cp -f "${STAGE_DIR}/.env.example" "${TARGET_DIR}/.env.example"
 cp -Rf "${STAGE_DIR}/static/." "${TARGET_DIR}/static/"
 

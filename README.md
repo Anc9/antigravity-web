@@ -20,8 +20,10 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 - **Model Picker & Remote Read-Only Workspace**
   - Discovers local `agy` models asynchronously with disk caching, grouped cleanly by model family and reasoning tier.
   - Read-only remote file browser (sortable by modified time or name), syntax-highlighted file preview, per-file diff patch viewer, and client-side image compression / attachment upload.
-- **Mobile PWA & Adaptive Themes**
+- **Mobile PWA, QR Pairing & Push Notifications**
   - Three-state theme toggle (**System / Light / Dark**) with edge-to-edge mobile drawer swipe gestures, keyboard-aware bottom anchoring, and iOS Home Screen full-screen PWA adaptation.
+  - **One-Time QR Pairing**: Generate a 120-second single-use QR code offline (built-in SVG encoder) to sign in on mobile without typing long tokens.
+  - **Zero-Dependency Web Push**: Built-in RFC 8291 (`aes128gcm`) & RFC 8292 (VAPID ES256) push engine delivers background/lock-screen notifications when a task completes or an `ask_question` prompt awaits approval.
 - **Security by Default**
   - Binds to `127.0.0.1` only by default.
   - Revocable server-side session tokens (30-day expiry, immediate invalidation on logout, automatic `Secure` cookie over HTTPS), strict `Origin` & `X-CSRF-Token` validation on writes, and atomic rate limiting.
@@ -79,6 +81,7 @@ See [.env.example](.env.example) for the full template:
 | `WEB_EXTRA_SHORTCUTS` | *(empty)* | Extra read-only directories authorized for the remote file browser, separated by `;`. |
 | `WEB_ENABLE_TUNNEL` | `false` | Let the sidecar manage a local `cloudflared` process (auto-cleaned on exit). |
 | `CLOUDFLARE_TUNNEL_TOKEN` | *(empty)* | Cloudflare Named Tunnel token (passed via env, full SSE support). When empty with tunnel enabled, falls back to Quick Tunnel + adaptive polling. |
+| `WEB_PUSH_SUBJECT` | `mailto:antigravity-web@...` | Optional VAPID contact URI (`mailto:` or `https:`) for Web Push notifications. |
 | `WEB_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 
 ---
@@ -111,10 +114,13 @@ Use `tailscale serve` or any HTTPS reverse proxy forwarding to `http://127.0.0.1
 ```text
 antigravity-web/
 ├── server.py                # Standard-library HTTP/SSE server & Antigravity bridge
+├── webpush.py               # Zero-dependency RFC 8291/8292 Web Push engine
 ├── static/
 │   ├── index.html           # PWA entry point
 │   ├── style.css            # Dual-theme UI & mobile safe-area layout
 │   ├── app.js               # SPA logic, live streaming, offline highlighter, file viewer
+│   ├── qr.js                # Offline ISO/IEC 18004 SVG QR generator for pairing
+│   ├── sw.js                # Minimal Service Worker for Web Push & notification clicks
 │   ├── manifest.json        # Web App Manifest
 │   ├── icon.png             # Favicon / browser icon
 │   ├── apple-touch-icon.png # iOS Home Screen icon

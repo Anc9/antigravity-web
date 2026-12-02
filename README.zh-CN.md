@@ -20,8 +20,10 @@
 - **模型档位选择与远程只读文件工作台**
   - 异步发现并持久化缓存本地 `agy` 可用模型，按模型家族与思考档位紧凑分组切换。
   - 支持受限授权目录的远程文件浏览（按修改时间 / 名称排序）、语法高亮只读预览、Diff 补丁按文件查看，以及客户端图片压缩与附件上传。
-- **类原生移动端 PWA 与自适应主题**
+- **类原生移动端 PWA、扫码登录与后台推送提醒**
   - 支持 **跟随系统 / 浅色 / 深色** 三态循环切换，适配全手势右滑/左滑抽屉、虚拟键盘弹起底锚跟随以及 iOS 主屏幕沉浸式全屏 PWA 模式。
+  - **一次性扫码配对**：内置零外网依赖 SVG 二维码生成器，120 秒一次性临时配对码，手机扫码免输长口令登录并立即销毁。
+  - **零依赖 Web Push 后台提醒**：内置 RFC 8291（`aes128gcm`）+ RFC 8292（VAPID ES256）推送引擎，任务跑完或遇到 `ask_question` 等待确认时自动推送锁屏/桌面通知，点击直达对应会话。
 - **默认安全边界**
   - 默认仅绑定 `127.0.0.1` 回环地址。
   - 服务端可撤销随机会话表（30 天过期、退出即刻吊销、HTTPS 下自动 `Secure` Cookie）、写操作严格校验 `Origin` 与 `X-CSRF-Token` 及原子防爆破限流。
@@ -79,6 +81,7 @@ chmod +x install.sh && ./install.sh
 | `WEB_EXTRA_SHORTCUTS` | *（空）* | 显式授权给远程文件浏览器的额外只读目录，多个路径用英文分号 `;` 分隔 |
 | `WEB_ENABLE_TUNNEL` | `false` | 是否由 Sidecar 自动托管本机 `cloudflared` 进程（退出时自动回收） |
 | `CLOUDFLARE_TUNNEL_TOKEN` | *（空）* | Cloudflare Named Tunnel Token（经环境变量传入，完整支持 SSE）；留空走 Quick Tunnel 时前端自动降级为自适应轮询 |
+| `WEB_PUSH_SUBJECT` | `mailto:antigravity-web@...` | 可选：Web Push VAPID 联系标识（需合法 `mailto:` 或 `https:` URI） |
 | `WEB_LOG_LEVEL` | `INFO` | 日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR`） |
 
 ---
@@ -111,10 +114,13 @@ chmod +x install.sh && ./install.sh
 ```text
 antigravity-web/
 ├── server.py                # 纯标准库 HTTP/SSE 后端与 Antigravity 桥接
+├── webpush.py               # 零依赖 RFC 8291/8292 Web Push 加密与推送引擎
 ├── static/
 │   ├── index.html           # PWA 单页入口
 │   ├── style.css            # 双主题 UI 与移动端安全区样式
 │   ├── app.js               # 前端交互、实时流、离线高亮与文件预览
+│   ├── qr.js                # 零依赖 ISO/IEC 18004 SVG 二维码生成器
+│   ├── sw.js                # 极简 Service Worker（仅处理推送与点击跳转）
 │   ├── manifest.json        # PWA 清单
 │   ├── icon.png             # 浏览器标签页图标
 │   ├── apple-touch-icon.png # iOS 主屏幕图标

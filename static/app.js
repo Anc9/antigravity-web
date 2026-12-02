@@ -320,7 +320,7 @@
 
   // 移动端手势：在会话主界面任意位置右滑切换项目/会话列表，打开后左滑关闭
   (function initDrawerSwipeGesture() {
-    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "img-lightbox", "login-view"];
+    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "pair-modal", "push-modal", "img-lightbox", "login-view"];
     let tracking = false;
     let mode = ""; // "open" | "close" | ""
     let startX = 0;
@@ -3579,8 +3579,395 @@
     try {
       await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers });
     } catch {}
+    closePairModal();
+    closePushModal();
     resetAppOnLogout();
   });
+
+  // --- 功能③：手机扫码一次性配对登录（离线 SVG 二维码 + 120s 倒计时） ---
+  const pairState = {
+    code: "",
+    expiresAt: 0,
+    timer: null,
+  };
+
+  function isLoopbackOrigin(originStr) {
+    try {
+      const h = new URL(originStr).hostname.toLowerCase();
+      return h === "127.0.0.1" || h === "localhost" || h === "::1";
+    } catch {
+      return false;
+    }
+  }
+
+  function normalizeBaseOrigin(raw) {
+    const s = String(raw || "").trim().replace(/\/+$/, "");
+    if (!s) return window.location.origin;
+    try {
+      const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`);
+      return u.origin;
+    } catch {
+      return "";
+    }
+  }
+
+  function currentPairUrl() {
+    if (!pairState.code) return "";
+    const inp = $("pair-origin-input");
+    const base = normalizeBaseOrigin(inp ? inp.value : window.location.origin);
+    if (!base) return "";
+    return `${base}/?pair=${encodeURIComponent(pairState.code)}`;
+  }
+
+  function renderPairQr() {
+    const box = $("pair-qr-box");
+    const tip = $("pair-origin-tip");
+    if (!box) return;
+    const url = currentPairUrl();
+    if (!url) {
+      box.innerHTML = '<div class="empty-hint">请输入合法访问地址（如 https://...）</div>';
+      if (tip) {
+        tip.textContent = "地址格式无效，请以 http:// 或 https:// 开头";
+        tip.classList.remove("hidden");
+      }
+      return;
+    }
+    const originOnly = normalizeBaseOrigin($("pair-origin-input")?.value || "");
+    if (tip) {
+      if (isLoopbackOrigin(originOnly)) {
+        tip.textContent = "当前为本机 127.0.0.1，手机无法直连；请改为你的公网域名或局域网地址";
+        tip.classList.remove("hidden");
+      } else {
+        tip.classList.add("hidden");
+      }
+    }
+    try {
+      if (window.AgyQR && typeof window.AgyQR.renderSvg === "function") {
+        box.innerHTML = window.AgyQR.renderSvg(url);
+      } else {
+        box.innerHTML = '<div class="empty-hint">二维码模块未加载</div>';
+      }
+    } catch (err) {
+      box.innerHTML = `<div class="empty-hint">${escHtml(err.message || "生成失败")}</div>`;
+    }
+  }
+
+  function updatePairCountdown() {
+    const meta = $("pair-countdown");
+    const box = $("pair-qr-box");
+    if (!meta || !pairState.expiresAt) return;
+    const left = Math.max(0, Math.ceil(pairState.expiresAt - Date.now() / 1000));
+    if (left <= 0) {
+      meta.textContent = "配对码已过期，请点击“刷新二维码”重新生成";
+      meta.classList.add("warn");
+      if (box) box.classList.add("expired");
+      clearInterval(pairState.timer);
+      pairState.timer = null;
+      return;
+    }
+    meta.textContent = `有效倒计时 ${left} 秒 · 扫码一次即自动销毁`;
+    meta.classList.toggle("warn", left <= 20);
+    if (box) box.classList.remove("expired");
+  }
+
+  async function requestPairCode() {
+    const box = $("pair-qr-box");
+    const meta = $("pair-countdown");
+    if (box) {
+      box.classList.remove("expired");
+      box.innerHTML = '<div class="empty-hint">正在生成一次性二维码...</div>';
+    }
+    if (meta) {
+      meta.textContent = "正在请求一次性配对码...";
+      meta.classList.remove("warn");
+    }
+    try {
+      const res = await api("/api/pair/create", { method: "POST", body: "{}" });
+      pairState.code = res.code || "";
+      pairState.expiresAt = Number(res.expires_at || (Date.now() / 1000 + 120));
+      renderPairQr();
+      clearInterval(pairState.timer);
+      updatePairCountdown();
+      pairState.timer = setInterval(updatePairCountdown, 1000);
+    } catch (err) {
+      if (box) box.innerHTML = `<div class="empty-hint">${escHtml(err.message || "生成失败")}</div>`;
+      if (meta) meta.textContent = "生成配对码失败";
+    }
+  }
+
+  function openPairModal() {
+    const modal = $("pair-modal");
+    if (!modal) return;
+    const inp = $("pair-origin-input");
+    if (inp) {
+      const curOrigin = window.location.origin;
+      const saved = localStorage.getItem("agy_pair_origin") || "";
+      inp.value = isLoopbackOrigin(curOrigin) && saved ? saved : curOrigin;
+    }
+    modal.classList.remove("hidden");
+    requestPairCode();
+  }
+
+  function closePairModal() {
+    const modal = $("pair-modal");
+    if (modal) modal.classList.add("hidden");
+    clearInterval(pairState.timer);
+    pairState.timer = null;
+  }
+
+  if ($("pair-btn")) $("pair-btn").addEventListener("click", openPairModal);
+  if ($("close-pair-btn")) $("close-pair-btn").addEventListener("click", closePairModal);
+  if ($("pair-modal")) $("pair-modal").addEventListener("click", (e) => { if (e.target === $("pair-modal")) closePairModal(); });
+  if ($("refresh-pair-btn")) $("refresh-pair-btn").addEventListener("click", requestPairCode);
+  if ($("pair-origin-input")) {
+    $("pair-origin-input").addEventListener("input", () => {
+      const norm = normalizeBaseOrigin($("pair-origin-input").value);
+      if (norm && !isLoopbackOrigin(norm)) {
+        try { localStorage.setItem("agy_pair_origin", norm); } catch {}
+      }
+      renderPairQr();
+    });
+  }
+  if ($("copy-pair-url-btn")) {
+    $("copy-pair-url-btn").addEventListener("click", async () => {
+      const url = currentPairUrl();
+      if (!url) { showToast("请先填写合法的访问地址"); return; }
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast("已复制一次性登录链接");
+      } catch {
+        showToast("复制失败，请直接扫码");
+      }
+    });
+  }
+
+  // --- 功能②：Web Push 后台/锁屏推送提醒（零第三方依赖 RFC 8291 + 极简 /sw.js） ---
+  const pushState = {
+    supportedServer: false,
+    vapidPublicKey: "",
+    subscribedCount: 0,
+    engine: "",
+    subscription: null,
+    busy: false,
+  };
+
+  function urlBase64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const rawData = atob(base64);
+    const outputArray = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; ++i) outputArray[i] = rawData.charCodeAt(i);
+    return outputArray;
+  }
+
+  function browserPushSupportCheck() {
+    const isSecure = window.isSecureContext ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1";
+    if (!isSecure) {
+      return { ok: false, reason: "Web Push 仅在 HTTPS 环境下可用（请通过 Cloudflare Tunnel / Tailscale HTTPS 访问）。" };
+    }
+    if (isIOS && !isStandalone) {
+      return { ok: false, reason: "iPhone 需先在 Safari 点击底部「分享 → 添加到主屏幕」，再从主屏幕图标打开后开启后台推送。" };
+    }
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+      return { ok: false, reason: "当前浏览器不支持标准 Web Push 推送接口。" };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  function updatePushBadge() {
+    const btn = $("push-btn");
+    if (!btn) return;
+    const active = Boolean(pushState.subscription);
+    btn.classList.toggle("subscribed", active);
+    btn.title = active ? "后台推送提醒（本机已开启）" : "后台推送提醒（未开启）";
+  }
+
+  async function syncPushStatusQuiet() {
+    try {
+      const cfg = await api("/api/push/config");
+      pushState.supportedServer = Boolean(cfg.supported);
+      pushState.vapidPublicKey = String(cfg.vapid_public_key || "");
+      pushState.subscribedCount = Number(cfg.subscribed_count || 0);
+      pushState.engine = String(cfg.engine || "");
+    } catch {
+      pushState.supportedServer = false;
+    }
+    pushState.subscription = null;
+    if ("serviceWorker" in navigator && "PushManager" in window) {
+      try {
+        const reg = await navigator.serviceWorker.getRegistration("/");
+        if (reg && reg.pushManager) {
+          pushState.subscription = await reg.pushManager.getSubscription();
+        }
+      } catch {}
+    }
+    updatePushBadge();
+  }
+
+  function renderPushModal() {
+    const card = $("push-status-card");
+    const titleEl = $("push-status-title");
+    const descEl = $("push-status-desc");
+    const toggleBtn = $("push-toggle-btn");
+    const testBtn = $("push-test-btn");
+    if (!card || !titleEl || !descEl || !toggleBtn || !testBtn) return;
+
+    card.classList.remove("ok", "warn");
+    const envCheck = browserPushSupportCheck();
+
+    if (!pushState.supportedServer) {
+      card.classList.add("warn");
+      titleEl.textContent = "后端尚未启用推送引擎";
+      descEl.textContent = "请确保 webpush.py 已同步至 Sidecar 目录并重启 Antigravity Web。";
+      toggleBtn.disabled = true;
+      toggleBtn.textContent = "暂不可用";
+      testBtn.classList.add("hidden");
+      return;
+    }
+    if (!envCheck.ok) {
+      card.classList.add("warn");
+      titleEl.textContent = "当前环境无法开启本机推送";
+      descEl.textContent = envCheck.reason;
+      toggleBtn.disabled = true;
+      toggleBtn.textContent = "暂不支持";
+      testBtn.classList.add("hidden");
+      return;
+    }
+    if (Notification.permission === "denied") {
+      card.classList.add("warn");
+      titleEl.textContent = "系统通知权限已被拒绝";
+      descEl.textContent = "请在系统设置或浏览器站点权限中重新允许通知后再试。";
+      toggleBtn.disabled = true;
+      toggleBtn.textContent = "已被拦截";
+      testBtn.classList.add("hidden");
+      return;
+    }
+
+    toggleBtn.disabled = pushState.busy;
+    testBtn.disabled = pushState.busy;
+    if (pushState.subscription) {
+      card.classList.add("ok");
+      titleEl.textContent = "本机已开启后台推送";
+      descEl.textContent = `当前已订阅设备：${Math.max(1, pushState.subscribedCount)} 台 · 加密引擎：${pushState.engine || "ready"}`;
+      toggleBtn.textContent = pushState.busy ? "处理中..." : "关闭本机通知";
+      toggleBtn.classList.remove("btn-primary");
+      toggleBtn.classList.add("btn-ghost");
+      testBtn.classList.remove("hidden");
+    } else {
+      titleEl.textContent = "本机尚未开启推送";
+      descEl.textContent = `服务端推送引擎已就绪（当前已订阅 ${pushState.subscribedCount} 台设备）。点击下方按钮即可订阅。`;
+      toggleBtn.textContent = pushState.busy ? "正在订阅..." : "开启本机推送";
+      toggleBtn.classList.remove("btn-ghost");
+      toggleBtn.classList.add("btn-primary");
+      testBtn.classList.add("hidden");
+    }
+  }
+
+  async function openPushModal() {
+    const modal = $("push-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    await syncPushStatusQuiet();
+    renderPushModal();
+  }
+
+  function closePushModal() {
+    const modal = $("push-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  async function togglePushSubscription() {
+    if (pushState.busy) return;
+    pushState.busy = true;
+    renderPushModal();
+    try {
+      if (pushState.subscription) {
+        const ep = pushState.subscription.endpoint || "";
+        try { await pushState.subscription.unsubscribe(); } catch {}
+        const res = await api("/api/push/unsubscribe", {
+          method: "POST",
+          body: JSON.stringify({ endpoint: ep }),
+        });
+        pushState.subscription = null;
+        pushState.subscribedCount = Number(res.subscribed_count || 0);
+        updatePushBadge();
+        showToast("已关闭本机后台推送");
+      } else {
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") {
+          showToast("未授予通知权限");
+          return;
+        }
+        const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+        await navigator.serviceWorker.ready;
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(pushState.vapidPublicKey),
+          });
+        }
+        const subJson = sub.toJSON ? sub.toJSON() : JSON.parse(JSON.stringify(sub));
+        const res = await api("/api/push/subscribe", {
+          method: "POST",
+          body: JSON.stringify({
+            subscription: subJson,
+            label: isIOS ? "iOS PWA" : (navigator.platform || "Web"),
+          }),
+        });
+        pushState.subscription = sub;
+        pushState.subscribedCount = Number(res.subscribed_count || 1);
+        updatePushBadge();
+        showToast("已开启后台推送提醒");
+      }
+    } catch (err) {
+      showToast("操作失败：" + (err.message || err));
+    } finally {
+      pushState.busy = false;
+      renderPushModal();
+    }
+  }
+
+  async function sendPushTest() {
+    if (pushState.busy || !pushState.subscription) return;
+    pushState.busy = true;
+    renderPushModal();
+    try {
+      const res = await api("/api/push/test", {
+        method: "POST",
+        body: JSON.stringify({ endpoint: pushState.subscription.endpoint || "" }),
+      });
+      if (res.ok) {
+        showToast("测试推送已发出，请留意系统通知弹窗", 3000);
+      } else {
+        showToast("推送失败：" + (res.error || "未知错误"), 3500);
+      }
+    } catch (err) {
+      showToast("推送失败：" + (err.message || err), 3500);
+    } finally {
+      pushState.busy = false;
+      renderPushModal();
+    }
+  }
+
+  if ($("push-btn")) $("push-btn").addEventListener("click", openPushModal);
+  if ($("close-push-btn")) $("close-push-btn").addEventListener("click", closePushModal);
+  if ($("push-modal")) $("push-modal").addEventListener("click", (e) => { if (e.target === $("push-modal")) closePushModal(); });
+  if ($("push-toggle-btn")) $("push-toggle-btn").addEventListener("click", togglePushSubscription);
+  if ($("push-test-btn")) $("push-test-btn").addEventListener("click", sendPushTest);
+
+  // 点击后台推送通知时，若 App 已打开则直接切到对应会话
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+      const data = event && event.data;
+      if (data && data.type === "OPEN_CONV" && data.conv_id && state.authenticated) {
+        selectConversation(data.conv_id);
+        setDrawer(false);
+      }
+    });
+  }
 
   $("search-input").addEventListener("input", () => loadConversations(true));
   if ($("toggle-archived-btn")) {
@@ -3651,9 +4038,47 @@
         if (state.authenticated && !document.hidden) loadConversations(true);
       }, 6000);
     }
+    syncPushStatusQuiet();
   }
 
   async function init() {
+    // 优先处理 URL 中的一次性扫码配对码 ?pair=... 与推送跳转 ?conv=...，第一时间抹除地址栏参数防泄露
+    const params = new URLSearchParams(window.location.search);
+    const pairCode = (params.get("pair") || "").trim();
+    const jumpConv = (params.get("conv") || "").trim();
+    if (pairCode || jumpConv) {
+      params.delete("pair");
+      params.delete("conv");
+      const cleanQs = params.toString();
+      const cleanUrl = window.location.pathname + (cleanQs ? `?${cleanQs}` : "") + window.location.hash;
+      try { window.history.replaceState(null, "", cleanUrl); } catch {}
+    }
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jumpConv)) {
+      state.activeId = jumpConv;
+      try { localStorage.setItem("agy_last_conv", jumpConv); } catch {}
+    }
+
+    let pairErrMsg = "";
+    if (pairCode) {
+      try {
+        const claimRes = await fetch("/api/pair/claim", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: pairCode }),
+        }).then(async (r) => {
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(d.error || "扫码登录失败");
+          return d;
+        });
+        if (claimRes && claimRes.ok) {
+          showToast("扫码登录成功", 2600);
+        }
+      } catch (err) {
+        pairErrMsg = err.message || "二维码已失效或已被使用，请重新生成";
+      }
+    }
+
     try {
       const st = await fetch("/api/auth/status", { credentials: "same-origin" }).then((r) => r.json());
       if (st.authenticated) {
@@ -3670,6 +4095,10 @@
         await bootAuthenticated();
       } else {
         showLogin();
+        if (pairErrMsg) {
+          $("login-error").textContent = pairErrMsg;
+          $("login-error").classList.remove("hidden");
+        }
       }
     } catch {
       showLogin();

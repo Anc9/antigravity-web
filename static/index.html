@@ -9,12 +9,12 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
   <title>Antigravity 极速控制台</title>
-  <link rel="manifest" href="/manifest.json?v=36" />
+  <link rel="manifest" href="/manifest.json?v=37" />
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
   <script>(function(){try{var t=localStorage.getItem("agy_theme");var sysD=matchMedia("(prefers-color-scheme: dark)").matches;var isManual=t==="light"||t==="dark";var d=isManual?(t==="dark"):sysD;var c=d?"#0b0d12":"#ffffff";if(isManual){document.documentElement.setAttribute("data-theme",t);var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){ms[i].removeAttribute("media");ms[i].setAttribute("content",c);}}else{document.documentElement.removeAttribute("data-theme");}document.documentElement.style.colorScheme=isManual?(d?"dark":"light"):"light dark";document.documentElement.style.backgroundColor=c;}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=36" />
+  <link rel="stylesheet" href="/static/style.css?v=37" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -90,7 +90,15 @@
           <span class="status-dot"></span>
           <span class="status-text">检测连接中...</span>
         </div>
-        <button id="logout-btn" class="link-btn">退出登录</button>
+        <div class="footer-actions">
+          <button id="push-btn" class="mini-icon-btn footer-ico-btn" title="后台推送提醒" aria-label="后台推送提醒">
+            <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          </button>
+          <button id="pair-btn" class="mini-icon-btn footer-ico-btn" title="手机扫码登录" aria-label="手机扫码登录">
+            <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM21 14h-1M14 21h1"/></svg>
+          </button>
+          <button id="logout-btn" class="link-btn">退出</button>
+        </div>
       </div>
     </aside>
 
@@ -307,11 +315,64 @@
     </div>
   </div>
 
+  <!-- 手机扫码配对登录弹窗 -->
+  <div id="pair-modal" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <div>
+          <h3>手机扫码登录</h3>
+          <p class="modal-sub">一次性临时配对码，120 秒有效，扫码后自动登录并立即销毁</p>
+        </div>
+        <button id="close-pair-btn" class="icon-btn" aria-label="关闭">&times;</button>
+      </div>
+      <div class="pair-origin-box">
+        <label for="pair-origin-input">手机访问地址</label>
+        <input id="pair-origin-input" type="url" placeholder="https://your-domain.example.com" autocomplete="off" />
+        <p id="pair-origin-tip" class="pair-origin-tip hidden"></p>
+      </div>
+      <div id="pair-qr-box" class="qr-stage">
+        <div class="empty-hint">正在生成一次性二维码...</div>
+      </div>
+      <div id="pair-countdown" class="qr-meta">正在准备配对码...</div>
+      <div class="modal-footer">
+        <button type="button" id="copy-pair-url-btn" class="btn-ghost">复制链接</button>
+        <button type="button" id="refresh-pair-btn" class="btn-primary">刷新二维码</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 后台 Web Push 推送提醒弹窗 -->
+  <div id="push-modal" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <div>
+          <h3>后台推送提醒</h3>
+          <p class="modal-sub">任务完成或等待你确认问题时，在手机锁屏 / 桌面弹出系统通知</p>
+        </div>
+        <button id="close-push-btn" class="icon-btn" aria-label="关闭">&times;</button>
+      </div>
+      <div id="push-status-card" class="push-status-card">
+        <div class="push-status-title" id="push-status-title">正在检测通知支持...</div>
+        <div class="push-status-desc" id="push-status-desc"></div>
+      </div>
+      <ul class="push-feature-list">
+        <li>桌面端会话执行完毕（运行态结束）自动发送摘要提醒</li>
+        <li>遇到交互式提问卡片（<code>ask_question</code>）等待审批时立即通知</li>
+        <li>点击通知直达对应会话；iOS 需在主屏幕独立 PWA（HTTPS）中开启</li>
+      </ul>
+      <div class="modal-footer push-footer">
+        <button type="button" id="push-test-btn" class="btn-ghost hidden">发送测试推送</button>
+        <button type="button" id="push-toggle-btn" class="btn-primary">开启本机推送</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 图片大图预览灯箱 -->
   <div id="img-lightbox" class="img-lightbox hidden" title="点击关闭">
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/app.js?v=36"></script>
+  <script src="/static/qr.js?v=37"></script>
+  <script src="/static/app.js?v=37"></script>
 </body>
 </html>

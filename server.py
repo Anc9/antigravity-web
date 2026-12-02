@@ -44,6 +44,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
+try:
+    import webpush as _webpush
+except Exception:
+    _webpush = None  # type: ignore[assignment]
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 ENV_FILE = BASE_DIR / ".env"
@@ -885,6 +890,7 @@ def load_config() -> dict[str, str]:
         "CLOUDFLARE_TUNNEL_TOKEN": "",
         "WEB_EXTRA_SHORTCUTS": "",
         "WEB_ALLOWED_ROOTS": "",
+        "WEB_PUSH_SUBJECT": "mailto:antigravity-web@users.noreply.github.com",
         "WEB_LOG_LEVEL": "INFO",
     }
     if ENV_FILE.exists():
@@ -2551,6 +2557,8 @@ _STATIC_ALLOWED_FILES = {
     "index.html",
     "style.css",
     "app.js",
+    "qr.js",
+    "sw.js",
     "manifest.json",
     "icon.png",
     "apple-touch-icon.png",
@@ -2558,7 +2566,362 @@ _STATIC_ALLOWED_FILES = {
 }
 
 
-def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionStore):
+class PairingStore:
+    """一次性短期扫码配对码管理器（纯内存，120 秒过期，验证一次即焚）。"""
+
+    PAIR_TTL = 120
+    MAX_ACTIVE = 6
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._codes: dict[str, float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [k for k, exp in self._codes.items() if exp <= now]
+        for k in expired:
+            self._codes.pop(k, None)
+
+    def create(self, ttl: int = PAIR_TTL) -> tuple[str, int]:
+        now = time.time()
+        exp = now + max(30, min(ttl, 300))
+        code = secrets.token_urlsafe(24)
+        with self._lock:
+            self._prune_locked(now)
+            while len(self._codes) >= self.MAX_ACTIVE:
+                oldest = min(self._codes.items(), key=lambda kv: kv[1])[0]
+                self._codes.pop(oldest, None)
+            self._codes[code] = exp
+        return code, int(exp)
+
+    def claim(self, code: str) -> bool:
+        c = str(code or "").strip()
+        if not c or len(c) < 16 or len(c) > 128:
+            return False
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            exp = self._codes.pop(c, None)
+            return exp is not None and exp > now
+
+
+class PushManager:
+    """Web Push 订阅持久化与桌面端任务完成 / ask_question 后台监听推送器。"""
+
+    MAX_SUBS = 16
+    POLL_INTERVAL = 3.5
+    DEDUP_WINDOW = 25.0
+
+    def __init__(self, data_dir: Path, subject: str, logger: logging.Logger) -> None:
+        self._logger = logger
+        self._subs_path = data_dir / "push_subscriptions.json"
+        self._vapid_path = data_dir / "vapid_keys.json"
+        self._lock = threading.Lock()
+        self._subs: dict[str, dict[str, Any]] = {}
+        self._vapid: Optional[dict[str, Any]] = None
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._dedup: dict[str, float] = {}
+
+        if _webpush is not None:
+            try:
+                self._vapid = _webpush.load_or_create_vapid_keys(self._vapid_path, subject=subject)
+            except Exception as exc:
+                self._logger.warning("初始化 VAPID 密钥失败: %s", exc)
+        self._load_subs()
+
+    @property
+    def supported(self) -> bool:
+        return _webpush is not None and self._vapid is not None
+
+    @property
+    def vapid_public_key(self) -> str:
+        return str(self._vapid["public_key_b64"]) if self._vapid else ""
+
+    @property
+    def engine_name(self) -> str:
+        return _webpush.active_engine_name() if _webpush is not None else "unavailable"
+
+    def _load_subs(self) -> None:
+        if not self._subs_path.exists():
+            return
+        try:
+            raw = json.loads(self._subs_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                for item in raw[: self.MAX_SUBS]:
+                    ep = str(item.get("endpoint") or "").strip()
+                    keys = item.get("keys") or {}
+                    if ep and keys.get("p256dh") and keys.get("auth"):
+                        self._subs[ep] = {
+                            "endpoint": ep,
+                            "keys": {"p256dh": str(keys["p256dh"]), "auth": str(keys["auth"])},
+                            "label": str(item.get("label") or "")[:80],
+                            "updated_at": float(item.get("updated_at") or time.time()),
+                        }
+        except Exception as exc:
+            self._logger.warning("读取推送订阅失败: %s", exc)
+
+    def _save_subs_locked(self) -> None:
+        items = list(self._subs.values())
+        try:
+            _write_restricted_text(self._subs_path, json.dumps(items, ensure_ascii=False, indent=2) + "\n")
+        except OSError as exc:
+            self._logger.warning("写入推送订阅失败: %s", exc)
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._subs)
+
+    def subscribe(self, sub: dict[str, Any], label: str = "") -> int:
+        if not self.supported or _webpush is None:
+            raise RuntimeError("当前后端未启用 Web Push 引擎")
+        endpoint = _webpush.validate_push_endpoint(str(sub.get("endpoint") or ""))
+        keys = sub.get("keys") or {}
+        p256dh = str(keys.get("p256dh") or "").strip()
+        auth = str(keys.get("auth") or "").strip()
+        if not p256dh or not auth:
+            raise ValueError("订阅对象缺少 keys.p256dh 或 keys.auth")
+        # 校验公钥与 auth 密钥合法性
+        pub_bytes = _webpush.b64u_decode(p256dh)
+        auth_bytes = _webpush.b64u_decode(auth)
+        _webpush._p256_parse_uncompressed(pub_bytes)
+        if len(auth_bytes) < 16:
+            raise ValueError("无效的 auth 密钥长度")
+
+        with self._lock:
+            if endpoint not in self._subs and len(self._subs) >= self.MAX_SUBS:
+                oldest_ep = min(self._subs.items(), key=lambda kv: kv[1].get("updated_at", 0))[0]
+                self._subs.pop(oldest_ep, None)
+            self._subs[endpoint] = {
+                "endpoint": endpoint,
+                "keys": {"p256dh": p256dh, "auth": auth},
+                "label": str(label or "")[:80],
+                "updated_at": time.time(),
+            }
+            self._save_subs_locked()
+            cnt = len(self._subs)
+        self._wake_event.set()
+        return cnt
+
+    def unsubscribe(self, endpoint: str) -> int:
+        ep = str(endpoint or "").strip()
+        with self._lock:
+            if ep in self._subs:
+                self._subs.pop(ep, None)
+                self._save_subs_locked()
+            return len(self._subs)
+
+    def send_notification(
+        self,
+        title: str,
+        body: str,
+        *,
+        conv_id: str = "",
+        tag: str = "",
+        target_endpoint: str = "",
+    ) -> dict[str, Any]:
+        if not self.supported or _webpush is None or self._vapid is None:
+            return {"ok": False, "sent": 0, "failed": 0, "removed": 0, "error": "Web Push 不可用"}
+        with self._lock:
+            if target_endpoint:
+                s = self._subs.get(target_endpoint)
+                targets = [dict(s)] if s else []
+            else:
+                targets = [dict(v) for v in self._subs.values()]
+        if not targets:
+            return {"ok": False, "sent": 0, "failed": 0, "removed": 0, "error": "当前暂无已订阅设备"}
+
+        payload = {
+            "title": str(title or "Antigravity 提醒")[:100],
+            "body": str(body or "")[:240],
+            "conv_id": conv_id,
+            "url": f"/?conv={conv_id}" if conv_id else "/",
+            "tag": tag or (f"agy-{conv_id}" if conv_id else "agy-notice"),
+        }
+        sent = 0
+        failed = 0
+        stale_eps: list[str] = []
+        last_err = ""
+        for sub in targets:
+            try:
+                ok, code, detail = _webpush.send_webpush(sub, payload, self._vapid)
+                if ok:
+                    sent += 1
+                else:
+                    failed += 1
+                    last_err = f"HTTP {code}: {detail}" if code else detail
+                    if code in (404, 410):
+                        stale_eps.append(sub["endpoint"])
+            except Exception as exc:
+                failed += 1
+                last_err = str(exc)
+
+        if stale_eps:
+            with self._lock:
+                for ep in stale_eps:
+                    self._subs.pop(ep, None)
+                self._save_subs_locked()
+        return {
+            "ok": sent > 0,
+            "sent": sent,
+            "failed": failed,
+            "removed": len(stale_eps),
+            "error": "" if sent > 0 else last_err,
+        }
+
+    def _should_fire(self, key: str) -> bool:
+        now = time.time()
+        last = self._dedup.get(key, 0.0)
+        if now - last < self.DEDUP_WINDOW:
+            return False
+        self._dedup[key] = now
+        if len(self._dedup) > 256:
+            cutoff = now - 300.0
+            self._dedup = {k: v for k, v in self._dedup.items() if v >= cutoff}
+        return True
+
+    @staticmethod
+    def _extract_alert_state(cid: str) -> tuple[str, str, str]:
+        """返回 (pending_question_id, pending_question_text, latest_assistant_snippet)。"""
+        tpath = find_transcript_path(cid)
+        if not tpath:
+            return "", "", ""
+        raw = _parse_transcript_raw(cid, tpath)
+        msgs = raw.get("messages") or []
+        pending_qid = ""
+        pending_qtxt = ""
+        last_reply = ""
+        for m in reversed(msgs):
+            if not pending_qid and m.get("role") == "question_card" and not m.get("answered"):
+                pending_qid = str(m.get("id") or "")
+                qs = m.get("questions") or []
+                if qs and isinstance(qs[0], dict):
+                    pending_qtxt = str(qs[0].get("question") or "").strip()
+            if not last_reply and m.get("role") == "assistant" and not m.get("intermediate"):
+                txt = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
+                if txt:
+                    last_reply = txt
+            if pending_qid and last_reply:
+                break
+        return pending_qid, pending_qtxt, last_reply
+
+    def start(self) -> None:
+        if not self.supported:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+
+        def _watch_loop() -> None:
+            known_state: dict[str, str] = {}
+            known_qids: dict[str, str] = {}
+            known_sig: dict[str, tuple[int, int]] = {}
+            initialized = False
+
+            while not self._stop_event.is_set():
+                if self.count() == 0:
+                    initialized = False
+                    known_state.clear()
+                    known_qids.clear()
+                    known_sig.clear()
+                    self._wake_event.wait(timeout=15.0)
+                    self._wake_event.clear()
+                    continue
+
+                try:
+                    convs = list_conversations(limit=12, include_archived=False)
+                    if not initialized:
+                        for c in convs:
+                            cid = str(c.get("id") or "")
+                            if not cid:
+                                continue
+                            known_state[cid] = str(c.get("run_state") or "RUN_STATE_IDLE")
+                            tpath = find_transcript_path(cid)
+                            if tpath:
+                                try:
+                                    st = tpath.stat()
+                                    known_sig[cid] = (st.st_mtime_ns, st.st_size)
+                                except OSError:
+                                    pass
+                            qid, _, _ = self._extract_alert_state(cid)
+                            if qid:
+                                known_qids[cid] = qid
+                        initialized = True
+                    else:
+                        for idx, c in enumerate(convs):
+                            cid = str(c.get("id") or "")
+                            if not cid:
+                                continue
+                            title = str(c.get("title") or cid[:8]).strip()
+                            cur_rs = str(c.get("run_state") or "RUN_STATE_IDLE")
+                            prev_rs = known_state.get(cid, "")
+                            known_state[cid] = cur_rs
+
+                            # 检查 transcript 文件是否发生变化（仅对前 6 个最活跃或刚状态跳变的会话解析）
+                            tpath = find_transcript_path(cid)
+                            sig_changed = False
+                            if tpath and (idx < 6 or prev_rs == "RUN_STATE_RUNNING"):
+                                try:
+                                    st = tpath.stat()
+                                    cur_sig = (st.st_mtime_ns, st.st_size)
+                                    if known_sig.get(cid) != cur_sig:
+                                        known_sig[cid] = cur_sig
+                                        sig_changed = True
+                                except OSError:
+                                    pass
+
+                            pending_qid = ""
+                            pending_qtxt = ""
+                            last_reply = ""
+                            if sig_changed or (prev_rs == "RUN_STATE_RUNNING" and cur_rs != "RUN_STATE_RUNNING"):
+                                pending_qid, pending_qtxt, last_reply = self._extract_alert_state(cid)
+
+                            # 事件 1：出现新的未回答 ask_question 交互提问
+                            if pending_qid and known_qids.get(cid) != pending_qid:
+                                known_qids[cid] = pending_qid
+                                if self._should_fire(f"q:{cid}:{pending_qid}"):
+                                    snippet = (pending_qtxt or "有新的确认问题等待你选择").strip()[:110]
+                                    res = self.send_notification(
+                                        f"需要你的确认 · {title}",
+                                        snippet,
+                                        conv_id=cid,
+                                        tag=f"agy-q-{cid}",
+                                    )
+                                    self._logger.info("已推送提问提醒 conv=%s sent=%s", cid[:8], res.get("sent"))
+                                continue
+
+                            # 事件 2：运行中任务执行完毕（RUNNING -> IDLE 且当前不在等待提问）
+                            if prev_rs == "RUN_STATE_RUNNING" and cur_rs != "RUN_STATE_RUNNING" and not pending_qid:
+                                if self._should_fire(f"done:{cid}"):
+                                    snippet = (last_reply or "桌面端任务已执行完毕，点击查看详情。").strip()[:110]
+                                    res = self.send_notification(
+                                        f"任务已完成 · {title}",
+                                        snippet,
+                                        conv_id=cid,
+                                        tag=f"agy-done-{cid}",
+                                    )
+                                    self._logger.info("已推送完成提醒 conv=%s sent=%s", cid[:8], res.get("sent"))
+                except Exception as exc:
+                    self._logger.debug("后台推送监听周期异常: %s", exc)
+
+                self._stop_event.wait(self.POLL_INTERVAL)
+
+        self._thread = threading.Thread(target=_watch_loop, name="push-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+
+
+def make_handler(
+    cfg: dict[str, str],
+    logger: logging.Logger,
+    sessions: SessionStore,
+    pairing: Optional[PairingStore] = None,
+    push_mgr: Optional[PushManager] = None,
+):
+    pairing_store = pairing or PairingStore()
     access_token = cfg["WEB_ACCESS_TOKEN"]
     extra_shortcuts = cfg.get("WEB_EXTRA_SHORTCUTS", "")
     enable_tunnel = cfg.get("WEB_ENABLE_TUNNEL", "false").lower() in ("1", "true", "yes")
@@ -2764,6 +3127,8 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
+            if clean == "sw.js":
+                self.send_header("Service-Worker-Allowed", "/")
             self.end_headers()
             self.wfile.write(data)
 
@@ -2874,7 +3239,7 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 self._send_static("apple-touch-icon.png")
                 return
 
-            if path.startswith("/static/") or path in ("/manifest.json", "/icon.svg"):
+            if path.startswith("/static/") or path in ("/manifest.json", "/icon.svg", "/sw.js"):
                 fname = path[len("/static/") :] if path.startswith("/static/") else path.lstrip("/")
                 self._send_static(fname)
                 return
@@ -2898,6 +3263,7 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                         "agentapi_ready": bool(get_agentapi_cmd()),
                         "ls_ready": bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")),
                         "sse_supported": sse_supported,
+                        "push_supported": bool(push_mgr and push_mgr.supported),
                     },
                 )
                 return
@@ -3097,6 +3463,21 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 self._send_json(200, {"models": models_list, "loading": is_loading})
                 return
 
+            if path == "/api/push/config":
+                if not push_mgr or not push_mgr.supported:
+                    self._send_json(200, {"supported": False, "vapid_public_key": "", "subscribed_count": 0, "engine": "unavailable"})
+                else:
+                    self._send_json(
+                        200,
+                        {
+                            "supported": True,
+                            "vapid_public_key": push_mgr.vapid_public_key,
+                            "subscribed_count": push_mgr.count(),
+                            "engine": push_mgr.engine_name,
+                        },
+                    )
+                return
+
             if path == "/api/fs/list":
                 req_p = (qs.get("path") or [""])[0]
                 sort_by = (qs.get("sort") or ["mtime"])[0]
@@ -3183,6 +3564,39 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                 )
                 return
 
+            if path == "/api/pair/claim":
+                ip = self._client_ip()
+                if self._check_or_record_fail(ip, record=False):
+                    self._send_json(429, {"error": "尝试次数过多，请 5 分钟后再试"}, close_conn=True)
+                    return
+                origin_hdr = self.headers.get("Origin", "").strip()
+                if origin_hdr:
+                    host_hdr = (self.headers.get("Host") or "").strip().lower()
+                    orig_host = (urllib.parse.urlparse(origin_hdr).netloc or "").strip().lower()
+                    if host_hdr and orig_host and orig_host != host_hdr:
+                        self._send_json(403, {"error": "跨站配对请求被拒绝"}, close_conn=True)
+                        return
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024)
+                except Exception:
+                    self._send_json(400, {"error": "请求格式错误"}, close_conn=True)
+                    return
+                pair_code = str(body.get("code") or "").strip()
+                if not pairing_store.claim(pair_code):
+                    self._check_or_record_fail(ip, record=True)
+                    logger.warning("一次性扫码配对码无效或已过期 ip=%s", ip)
+                    self._send_json(401, {"error": "二维码已失效或已被使用，请重新生成"})
+                    return
+                self._clear_login_fail(ip)
+                sid, csrf = sessions.create()
+                logger.info("扫码配对登录成功 ip=%s", ip)
+                self._send_json(
+                    200,
+                    {"ok": True, "csrf_token": csrf},
+                    extra_headers={"Set-Cookie": self._cookie_header(sid, SessionStore.SESSION_TTL)},
+                )
+                return
+
             authed, auth_method, sid, csrf_token = self._authenticate()
             if not authed:
                 code = 429 if auth_method == "rate_limited" else 401
@@ -3204,6 +3618,64 @@ def make_handler(cfg: dict[str, str], logger: logging.Logger, sessions: SessionS
                     {"ok": True},
                     extra_headers={"Set-Cookie": self._cookie_header("", 0)},
                 )
+                return
+
+            if path == "/api/pair/create":
+                code, exp_ts = pairing_store.create()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "code": code,
+                        "expires_in": PairingStore.PAIR_TTL,
+                        "expires_at": exp_ts,
+                    },
+                )
+                return
+
+            if path == "/api/push/subscribe":
+                if not push_mgr or not push_mgr.supported:
+                    self._send_json(503, {"error": "当前服务端未启用 Web Push"})
+                    return
+                try:
+                    body = self._read_json_body(max_bytes=16 * 1024)
+                    sub_obj = body.get("subscription") if isinstance(body.get("subscription"), dict) else body
+                    label = str(body.get("label") or self.headers.get("User-Agent") or "")[:80]
+                    cnt = push_mgr.subscribe(sub_obj, label=label)
+                    self._send_json(200, {"ok": True, "subscribed_count": cnt})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/push/unsubscribe":
+                if not push_mgr:
+                    self._send_json(200, {"ok": True, "subscribed_count": 0})
+                    return
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024)
+                except Exception:
+                    body = {}
+                ep = str(body.get("endpoint") or "").strip()
+                cnt = push_mgr.unsubscribe(ep)
+                self._send_json(200, {"ok": True, "subscribed_count": cnt})
+                return
+
+            if path == "/api/push/test":
+                if not push_mgr or not push_mgr.supported:
+                    self._send_json(503, {"error": "当前服务端未启用 Web Push"})
+                    return
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024)
+                except Exception:
+                    body = {}
+                target_ep = str(body.get("endpoint") or "").strip()
+                res = push_mgr.send_notification(
+                    "Antigravity 推送测试",
+                    "后台通知通道已就绪：任务完成或等待你确认时将自动提醒。",
+                    tag="agy-test",
+                    target_endpoint=target_ep,
+                )
+                self._send_json(200 if res.get("ok") else 502, res)
                 return
 
             # 原生二进制极速直传（避免 Base64 33% 膨胀，严格读满精确字节数）
@@ -3460,15 +3932,23 @@ def main() -> None:
             DATA_DIR / "generated_token.txt",
         )
     sessions = SessionStore(DATA_DIR / "sessions.json")
+    pairing = PairingStore()
+    push_mgr = PushManager(
+        DATA_DIR,
+        subject=cfg.get("WEB_PUSH_SUBJECT", "mailto:antigravity-web@users.noreply.github.com"),
+        logger=logger,
+    )
     host = cfg["WEB_HOST"]
     port = int(cfg["WEB_PORT"])
-    server = ThreadingHTTPServer((host, port), make_handler(cfg, logger, sessions))
+    server = ThreadingHTTPServer((host, port), make_handler(cfg, logger, sessions, pairing=pairing, push_mgr=push_mgr))
     server.daemon_threads = True
 
     cf_mgr = CloudflaredManager(cfg, port, logger)
     atexit.register(cf_mgr.stop)
+    atexit.register(push_mgr.stop)
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        push_mgr.stop()
         cf_mgr.stop()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
@@ -3479,21 +3959,24 @@ def main() -> None:
             except (ValueError, OSError):
                 pass
 
-    # 启动后台静默预热模型清单（不阻塞首次切会话与启动）
+    # 启动后台静默预热模型清单与 Web Push 监听线程（零订阅时自动休眠）
     trigger_models_refresh_async()
+    push_mgr.start()
     cf_mgr.start()
     logger.info(
-        "Antigravity Web 控制台已启动: http://%s:%s (agentapi=%s, ls=%s)",
+        "Antigravity Web 控制台已启动: http://%s:%s (agentapi=%s, ls=%s, push=%s)",
         host,
         port,
         bool(get_agentapi_cmd()),
         bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS")),
+        push_mgr.engine_name if push_mgr.supported else "off",
     )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        push_mgr.stop()
         cf_mgr.stop()
         server.server_close()
 

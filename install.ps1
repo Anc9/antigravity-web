@@ -21,9 +21,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 先做语法校验再覆盖部署，避免中途失败留下半安装状态
-& $PythonExe -m py_compile (Join-Path $RepoDir "server.py")
+& $PythonExe -m py_compile (Join-Path $RepoDir "server.py") (Join-Path $RepoDir "webpush.py")
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "server.py 语法校验未通过，已中止安装。"
+    Write-Error "server.py / webpush.py 语法校验未通过，已中止安装。"
 }
 
 Write-Host "目标 Sidecar 目录: $TargetDir" -ForegroundColor Cyan
@@ -32,6 +32,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "static") | Out-
 
 # 复制程序与静态资源（绝不覆盖用户已有的 .env 与手工维护的 sidecar.json）
 Copy-Item -Force (Join-Path $RepoDir "server.py") (Join-Path $TargetDir "server.py")
+Copy-Item -Force (Join-Path $RepoDir "webpush.py") (Join-Path $TargetDir "webpush.py")
 Copy-Item -Force (Join-Path $RepoDir ".env.example") (Join-Path $TargetDir ".env.example")
 Copy-Item -Force -Recurse (Join-Path $RepoDir "static\*") (Join-Path $TargetDir "static\")
 
