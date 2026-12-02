@@ -8,6 +8,16 @@
 
 ---
 
+## 界面预览
+
+![桌面端深色主界面](docs/screenshots/desktop-dark.png)
+
+| 移动端 PWA（深色对话 / 浅色项目抽屉） | 浅色主题与手机扫码登录 |
+| :---: | :---: |
+| ![移动端 PWA 预览](docs/screenshots/mobile-pwa.png) | ![手机扫码登录弹窗](docs/screenshots/desktop-light-qr.png) |
+
+---
+
 ## 核心特性
 
 - **零依赖与毫秒级切会话**
@@ -66,6 +76,27 @@ chmod +x install.sh && ./install.sh
 2. 访问 `sidecar://dashboard`；
 3. 开启 **`Antigravity Web`**；
 4. 浏览器打开 `http://127.0.0.1:18788`，输入 `.env` 中的 `WEB_ACCESS_TOKEN` 即可登录。
+
+---
+
+## 日常操作流程
+
+### 手机扫码快速登录
+
+1. 在已登录的电脑 Web 端点击侧边栏底部的 **二维码图标**；
+2. 若当前通过 `http://127.0.0.1:18788` 打开，在弹窗顶部「手机访问地址」填入你的公网 HTTPS 域名或局域网地址（会自动记忆）；
+3. 用手机相机扫码打开即可自动完成登录——一次性配对码 120 秒有效，使用一次后立刻销毁，无需手输长口令。
+
+### 开启后台 / 锁屏推送提醒
+
+1. **iPhone（iOS 16.4+）**：需通过 **HTTPS** 域名在 Safari 打开，点底部 **分享 → 添加到主屏幕**，再从主屏幕图标启动（Apple 仅允许主屏幕独立 PWA 接收 Web Push）；
+2. 点击侧边栏底部的 **铃铛图标** → 点击 **开启本机推送** 并允许系统通知权限；
+3. 点击 **发送测试推送** 即可当场验证系统通知。后续桌面端任务执行完毕或出现 `ask_question` 待确认提问时自动推送，点击通知直达对应会话。
+
+### 日常升级与重启
+
+1. 在本地仓库执行 `git pull` 后重新运行 `.\install.ps1`（Windows）或 `./install.sh`（macOS / Linux），脚本会自动校验语法并保留已有 `.env` 与 `sidecar.json`；
+2. 在 Google Antigravity 桌面端打开 `sidecar://dashboard`，重启一次 **`Antigravity Web`** 即可加载新版后端（仅更新静态前端时直接刷新网页即可）。
 
 ---
 
@@ -129,6 +160,7 @@ antigravity-web/
 ├── sidecar.example.json     # Sidecar 配置模板
 ├── install.ps1              # Windows 一键安装脚本
 ├── install.sh               # macOS / Linux 一键安装脚本
+├── docs/screenshots/        # 脱敏界面预览截图
 ├── README.md                # 英文说明文档
 ├── README.zh-CN.md          # 中文说明文档
 └── LICENSE                  # MIT 开源协议

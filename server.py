@@ -2783,7 +2783,7 @@ class PushManager:
     @staticmethod
     def _extract_alert_state(cid: str) -> tuple[str, str, str]:
         """返回 (pending_question_id, pending_question_text, latest_assistant_snippet)。"""
-        tpath = find_transcript_path(cid)
+        tpath = resolve_transcript(cid)
         if not tpath:
             return "", "", ""
         raw = _parse_transcript_raw(cid, tpath)
@@ -2792,11 +2792,13 @@ class PushManager:
         pending_qtxt = ""
         last_reply = ""
         for m in reversed(msgs):
-            if not pending_qid and m.get("role") == "question_card" and not m.get("answered"):
-                pending_qid = str(m.get("id") or "")
-                qs = m.get("questions") or []
-                if qs and isinstance(qs[0], dict):
-                    pending_qtxt = str(qs[0].get("question") or "").strip()
+            q_card = m.get("question_card")
+            if not pending_qid and isinstance(q_card, dict) and not q_card.get("answered"):
+                qs = q_card.get("questions") or []
+                if qs:
+                    pending_qid = str(m.get("id") or "")
+                    if isinstance(qs[0], dict):
+                        pending_qtxt = str(qs[0].get("question") or "").strip()
             if not last_reply and m.get("role") == "assistant" and not m.get("intermediate"):
                 txt = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
                 if txt:
@@ -2836,7 +2838,7 @@ class PushManager:
                             if not cid:
                                 continue
                             known_state[cid] = str(c.get("run_state") or "RUN_STATE_IDLE")
-                            tpath = find_transcript_path(cid)
+                            tpath = resolve_transcript(cid)
                             if tpath:
                                 try:
                                     st = tpath.stat()
@@ -2858,7 +2860,7 @@ class PushManager:
                             known_state[cid] = cur_rs
 
                             # 检查 transcript 文件是否发生变化（仅对前 6 个最活跃或刚状态跳变的会话解析）
-                            tpath = find_transcript_path(cid)
+                            tpath = resolve_transcript(cid)
                             sig_changed = False
                             if tpath and (idx < 6 or prev_rs == "RUN_STATE_RUNNING"):
                                 try:

@@ -8,6 +8,16 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 
 ---
 
+## Screenshots
+
+![Desktop Dark Console](docs/screenshots/desktop-dark.png)
+
+| Mobile PWA (Dark & Light) | One-Time QR Pairing (Light) |
+| :---: | :---: |
+| ![Mobile PWA Preview](docs/screenshots/mobile-pwa.png) | ![QR Code Pairing Modal](docs/screenshots/desktop-light-qr.png) |
+
+---
+
 ## Key Features
 
 - **Zero Dependencies & Fast Switching**
@@ -66,6 +76,27 @@ The installer deploys files to `~/.gemini/config/sidecars/antigravity-web/`, gen
 2. Navigate to `sidecar://dashboard`.
 3. Enable **`Antigravity Web`**.
 4. Open `http://127.0.0.1:18788` in your browser and sign in with `WEB_ACCESS_TOKEN` from `.env`.
+
+---
+
+## Usage Workflows
+
+### Sign In on Mobile via One-Time QR Code
+
+1. In an authenticated desktop browser, click the **QR icon** in the bottom-right of the sidebar.
+2. If you opened the console via `http://127.0.0.1:18788`, enter your mobile-reachable HTTPS or LAN URL in the address field (saved automatically for next time).
+3. Scan the QR code with your phone camera — the single-use code expires in 120 seconds and is burned immediately after signing you in.
+
+### Enable Background Push Notifications
+
+1. **iPhone (iOS 16.4+)**: Open your **HTTPS** URL in Safari, tap **Share → Add to Home Screen**, then launch from the Home Screen icon (required by Apple for Web Push).
+2. Click the **Bell icon** in the sidebar footer, tap **Enable Push**, and grant notification permission.
+3. Click **Send Test Push** to verify immediately. You will automatically receive notifications when a desktop run completes or an `ask_question` card awaits your confirmation — tapping jumps straight to that conversation.
+
+### Updating & Restarting the Sidecar
+
+1. Pull the latest changes and re-run the installer (`.\install.ps1` on Windows or `./install.sh` on macOS/Linux). Existing `.env` and `sidecar.json` files are preserved.
+2. Open `sidecar://dashboard` in Google Antigravity and restart **`Antigravity Web`** to activate backend updates (static-only frontend updates take effect on page reload).
 
 ---
 
@@ -129,6 +160,7 @@ antigravity-web/
 ├── sidecar.example.json     # Sidecar manifest template
 ├── install.ps1              # Windows installer
 ├── install.sh               # macOS / Linux installer
+├── docs/screenshots/        # Desensitized UI preview screenshots
 ├── README.md                # English documentation
 ├── README.zh-CN.md          # Chinese documentation
 └── LICENSE                  # MIT License
