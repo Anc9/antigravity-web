@@ -16,6 +16,10 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 | :---: | :---: |
 | ![Mobile PWA Preview](docs/screenshots/mobile-pwa.png) | ![QR Code Pairing Modal](docs/screenshots/desktop-light-qr.png) |
 
+| Context & Local Quota Pools (Dark) | Create New Project (Light) |
+| :---: | :---: |
+| ![Context and Quota Panel](docs/screenshots/desktop-usage.png) | ![Create New Project Modal](docs/screenshots/desktop-new-project.png) |
+
 ---
 
 ## Key Features
@@ -23,21 +27,21 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 - **Zero Dependencies & Fast Switching**
   - Backend uses only the Python 3.10+ standard library; frontend has zero external CDN dependencies with built-in Markdown rendering and offline syntax highlighting.
   - LRU transcript parsing cache, automatic Gzip compression, tail slicing (`?tail=40`) for initial load, and in-memory frontend caching deliver instant conversation switching.
-- **1:1 Desktop Sync & Live Streaming**
+- **1:1 Desktop Sync, Project Management & Live Streaming**
   - Organizes conversations by **Projects** and **Standalone Sessions** (synced directly with `~/.gemini/config/projects/*.json` and Antigravity `ConversationService`), automatically filtering out internal subagents.
-  - Supports creating, pinning, archiving, and searching conversations, plus browsing generated **Artifacts**.
-  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), and a live **Context & Local Usage** pill (context window usage ring, prompt cache hit rate, and offline 5h / today / 7d token breakdown with one-click `/compact` fill).
-- **Model Picker & Remote Read-Only Workspace**
+  - Supports **creating new projects** directly from the Web/PWA console (auto-create a folder under `~/.gemini/antigravity/scratch/` with optional `git init`, bind an existing authorized folder, or create a folder-less project group), and creating, **renaming**, pinning, archiving, and searching conversations, plus browsing generated **Artifacts**.
+  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and one-click `/compact` fill) with a clean `···` overflow menu.
+- **Model Picker & Remote Workspace**
   - Discovers local `agy` models asynchronously with disk caching, grouped cleanly by model family and reasoning tier.
-  - Read-only remote file browser (sortable by modified time or name), syntax-highlighted file preview, per-file diff patch viewer, and client-side image compression / attachment upload.
+  - Read-only remote file browser (sortable by modified time or name), syntax-highlighted file preview, per-file diff patch viewer, client-side image compression, Gzip text upload compression, and **80 MB chunked file uploads** with XHR progress, cancellation, and per-chunk retries.
 - **Mobile PWA, QR Pairing & Push Notifications**
-  - Three-state theme toggle (**System / Light / Dark**) with edge-to-edge mobile drawer swipe gestures, keyboard-aware bottom anchoring, and iOS Home Screen full-screen PWA adaptation.
+  - Three-state theme toggle (**System / Light / Dark**) with edge-to-edge mobile drawer swipe gestures, keyboard-aware bottom anchoring, uncluttered mobile topbar (`Context %` + `Artifacts` + `···`), and iOS Home Screen full-screen PWA adaptation.
   - **One-Time QR Pairing**: Generate a 120-second single-use QR code offline (built-in SVG encoder) to sign in on mobile without typing long tokens.
   - **Zero-Dependency Web Push**: Built-in RFC 8291 (`aes128gcm`) & RFC 8292 (VAPID ES256) push engine delivers background/lock-screen notifications when a task completes or an `ask_question` prompt awaits approval.
 - **Security by Default**
   - Binds to `127.0.0.1` only by default.
   - Revocable server-side session tokens (30-day expiry, immediate invalidation on logout, automatic `Secure` cookie over HTTPS), strict `Origin` & `X-CSRF-Token` validation on writes, and atomic rate limiting.
-  - File access is strictly restricted to configured Antigravity project roots and explicitly authorized folders (`WEB_EXTRA_SHORTCUTS`), blocking symlink escapes, UNC paths, and same-origin XSS via sandboxed attachment downloads.
+  - File access and project folder creation/binding are strictly restricted to configured Antigravity workspace roots (`~/.gemini/antigravity/scratch/` and `WEB_EXTRA_SHORTCUTS`), blocking system/home/sensitive directories, symlink escapes, UNC paths, and same-origin XSS via sandboxed attachment downloads.
 
 ---
 
@@ -92,6 +96,11 @@ The installer deploys files to `~/.gemini/config/sidecars/antigravity-web/`, gen
 1. **iPhone (iOS 16.4+)**: Open your **HTTPS** URL in Safari, tap **Share → Add to Home Screen**, then launch from the Home Screen icon (required by Apple for Web Push).
 2. Click the **Bell icon** in the sidebar footer, tap **Enable Push**, and grant notification permission.
 3. Click **Send Test Push** to verify immediately. You will automatically receive notifications when a desktop run completes or an `ask_question` card awaits your confirmation — tapping jumps straight to that conversation.
+
+### Create Projects & Rename Conversations
+
+- **New Project**: Click **`+`** next to **Projects** in the sidebar (or **`+ New Project`** inside the New Conversation modal) to create a new project folder under `~/.gemini/antigravity/scratch/` (with optional `git init`), bind an existing authorized folder, or create a folder-less project group. The project config is written atomically to `~/.gemini/config/projects/<uuid>.json` and syncs directly with Antigravity desktop.
+- **Rename Conversation**: Click the pencil icon on any sidebar conversation row, open **`···` → Rename Conversation** in the top bar, or double-click the conversation title on desktop.
 
 ### Updating & Restarting the Sidecar
 
