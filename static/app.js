@@ -119,12 +119,14 @@
     document.documentElement.classList.toggle("kb-open", kbOpen);
 
     const safe = readSafeInsets();
+    const isTranslucentPwa = isIOS && isStandalone && safe.top > 16;
+    document.documentElement.classList.toggle("ios-translucent-pwa", isTranslucentPwa);
     let targetH = rawVvH;
     let screenH = 0;
     let missingGap = 0;
 
-    // 仅当确实处于旧版 black-translucent 模式（safe.top > 16）且视口缺失高度时才做补偿
-    if (!kbOpen && isIOS && isStandalone && safe.top > 16) {
+    // 当处于 black-translucent 沉浸式 PWA（safe.top > 16）且视口缺失高度时做精准满屏高度补偿
+    if (!kbOpen && isTranslucentPwa) {
       const sw = window.screen ? window.screen.width : 0;
       const sh = window.screen ? window.screen.height : 0;
       const screenW = landscape ? Math.max(sw, sh) : Math.min(sw, sh);
@@ -275,11 +277,16 @@
   $("theme-btn").addEventListener("click", () => {
     const curMode = getThemeMode();
     const nextMode = THEME_CYCLE[curMode] || "auto";
+    const legacyIosIcon = isIOS && isStandalone && readSafeInsets().top <= 16;
     if (nextMode === "auto") {
       document.documentElement.removeAttribute("data-theme");
       localStorage.removeItem("agy_theme");
       syncThemeColor(true);
-      showToast("已恢复跟随系统主题（状态栏自动同步）", 2600);
+      if (legacyIosIcon && darkMql.matches) {
+        showToast("已跟随系统；若顶栏仍为白色，请删旧图标后从 Safari 重新添加到主屏幕", 4200);
+      } else {
+        showToast("已恢复跟随系统主题", 2200);
+      }
       return;
     }
     document.documentElement.setAttribute("data-theme", nextMode);
@@ -287,10 +294,8 @@
     syncThemeColor(true);
     // 下一帧补一次轻触发，确保 Safari 标签页顶栏即时重绘
     requestAnimationFrame(() => syncThemeColor(true));
-    const oppositeToSystem = (nextMode === "dark") !== darkMql.matches;
-    if (isIOS && isStandalone && oppositeToSystem) {
-      const label = nextMode === "dark" ? "深色" : "浅色";
-      showToast(`已切换${label}主题（iOS 主屏幕顶栏随系统外观，再点可跟随系统）`, 3600);
+    if (legacyIosIcon && nextMode === "dark") {
+      showToast("已切换深色；若顶栏仍为白色，请删旧图标后从 Safari 重新添加到主屏幕", 4200);
     } else {
       showToast(nextMode === "dark" ? "已切换深色主题" : "已切换浅色主题");
     }
