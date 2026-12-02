@@ -51,6 +51,7 @@ try:
 except Exception:
     _webpush = None  # type: ignore[assignment]
 
+APP_VERSION = "0.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 ENV_FILE = BASE_DIR / ".env"
@@ -97,11 +98,35 @@ _SSE_LOCK = threading.Lock()
 _SSE_ACTIVE_COUNT = 0
 MAX_SSE_CONNECTIONS = 24
 
-# 模型列表缓存（ts, is_real, list[{"id", "label", "family", "tier", "group"}]）+ 磁盘持久化缓存
+# 模型列表缓存（ts, is_real, source, list[{"id", "label", "family", "tier", "group"}]）+ 磁盘持久化缓存
 _MODELS_CACHE_LOCK = threading.Lock()
-_MODELS_CACHE: tuple[float, bool, list[dict[str, str]]] = (0.0, False, [])
+_MODELS_CACHE: tuple[float, bool, str, list[dict[str, str]]] = (0.0, False, "", [])
 _MODELS_REFRESHING = False
 _MODELS_DISK_CACHE = DATA_DIR / "models_cache.json"
+
+# 官方 Antigravity 2.0 常用模型目录（无 `agy` CLI 时仍可完整显示并与 ConversationService/CreateConversation 对齐）
+BUILTIN_OFFICIAL_MODELS: list[dict[str, str]] = [
+    {"id": "gemini-4-neon-low", "label": "Gemini 4 Neon (Low)", "family": "Gemini 4 Neon", "tier": "Low", "group": "main"},
+    {"id": "gemini-4-neon-medium", "label": "Gemini 4 Neon (Medium)", "family": "Gemini 4 Neon", "tier": "Medium", "group": "main"},
+    {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "family": "Gemini 4 Neon", "tier": "High", "group": "main"},
+    {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (Extra High)", "family": "Gemini 4 Neon", "tier": "Extra High", "group": "main"},
+    {"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)", "family": "Gemini 4 Carbon", "tier": "Low", "group": "main"},
+    {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)", "family": "Gemini 4 Carbon", "tier": "Medium", "group": "main"},
+    {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)", "family": "Gemini 4 Carbon", "tier": "High", "group": "main"},
+    {"id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen (Low)", "family": "Gemini 4 Hydrogen", "tier": "Low", "group": "main"},
+    {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)", "family": "Gemini 4 Hydrogen", "tier": "Medium", "group": "main"},
+    {"id": "gemini-4-hydrogen-high", "label": "Gemini 4 Hydrogen (High)", "family": "Gemini 4 Hydrogen", "tier": "High", "group": "main"},
+    {"id": "gemini-4-hydrogen-xhigh", "label": "Gemini 4 Hydrogen (Extra High)", "family": "Gemini 4 Hydrogen", "tier": "Extra High", "group": "main"},
+    {"id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 (Low)", "family": "Claude Opus 5.5", "tier": "Low", "group": "main"},
+    {"id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 (Medium)", "family": "Claude Opus 5.5", "tier": "Medium", "group": "main"},
+    {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)", "family": "Claude Opus 5.5", "tier": "High", "group": "main"},
+    {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)", "family": "Claude Sonnet 5.5", "tier": "Low", "group": "main"},
+    {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)", "family": "Claude Sonnet 5.5", "tier": "Medium", "group": "main"},
+    {"id": "claude-sonnet-5-5-high", "label": "Claude Sonnet 5.5 (High)", "family": "Claude Sonnet 5.5", "tier": "High", "group": "main"},
+    {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)", "family": "Orchestrator", "tier": "Neon", "group": "orchestrator"},
+    {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)", "family": "Orchestrator", "tier": "Carbon", "group": "orchestrator"},
+    {"id": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)", "family": "Orchestrator", "tier": "Argon", "group": "orchestrator"},
+]
 
 DEFAULT_MODELS_FALLBACK = [
     {"id": "pro", "label": "Pro", "family": "默认档位", "tier": "Pro", "group": "main"},
@@ -115,9 +140,19 @@ _TIER_ORDER = {
     "high": 3,
     "extra high": 4,
     "xhigh": 4,
+    "max": 5,
     "neon": 1,
     "carbon": 2,
     "argon": 3,
+}
+
+_TIER_PRETTY = {
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra High",
+    "max": "Max",
+    "thinking": "Thinking",
 }
 
 _FAMILY_ORDER = {
@@ -128,6 +163,30 @@ _FAMILY_ORDER = {
     "claude sonnet 5.5": 5,
     "orchestrator": 90,
 }
+
+_BUILTIN_MODEL_LABEL_MAP = {m["id"].lower(): m["label"] for m in BUILTIN_OFFICIAL_MODELS}
+
+
+def _discover_agy_binary() -> Optional[str]:
+    """查找本机已安装的 Antigravity CLI (`agy`) 可执行文件路径。"""
+    found = shutil.which("agy")
+    if found and Path(found).is_file():
+        return found
+    home = Path.home()
+    candidates = [
+        home / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+        home / ".local" / "bin" / "agy.exe",
+        home / ".local" / "bin" / "agy",
+        Path("/usr/local/bin/agy"),
+        Path("/opt/homebrew/bin/agy"),
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return None
 
 
 def _normalize_model_entry(mid: str, raw_label: str) -> dict[str, str]:
@@ -198,13 +257,13 @@ def _save_models_disk_cache(items: list[dict[str, str]]) -> None:
 
 
 def _refresh_models_worker() -> None:
-    """后台线程刷新本机 `agy models` 真实可用模型清单，避免阻塞切会话与接口响应。"""
+    """后台线程刷新本机 `agy models` 真实可用模型清单；若未安装 `agy` CLI 则回退内置官方目录。"""
     global _MODELS_REFRESHING, _MODELS_CACHE
     try:
         real_items: list[dict[str, str]] = []
         seen: set[str] = set()
-        agy_bin = shutil.which("agy") or str(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
-        if agy_bin and Path(agy_bin).is_file():
+        agy_bin = _discover_agy_binary()
+        if agy_bin:
             try:
                 proc = subprocess.run(
                     [agy_bin, "models"],
@@ -231,7 +290,14 @@ def _refresh_models_worker() -> None:
             sorted_items = _sort_model_entries(real_items)
             _save_models_disk_cache(sorted_items)
             with _MODELS_CACHE_LOCK:
-                _MODELS_CACHE = (time.time(), True, sorted_items)
+                _MODELS_CACHE = (time.time(), True, "agy", sorted_items)
+        else:
+            with _MODELS_CACHE_LOCK:
+                _, _, cur_src, cur_cached = _MODELS_CACHE
+                if cur_cached and cur_src in ("agy", "cache"):
+                    _MODELS_CACHE = (time.time(), True, cur_src, cur_cached)
+                else:
+                    _MODELS_CACHE = (time.time(), True, "builtin", _sort_model_entries(list(BUILTIN_OFFICIAL_MODELS)))
     finally:
         with _MODELS_CACHE_LOCK:
             _MODELS_REFRESHING = False
@@ -250,28 +316,47 @@ def trigger_models_refresh_async() -> None:
 def get_available_models_with_meta() -> tuple[list[dict[str, str]], bool]:
     """
     非阻塞获取真实模型清单 `(models, loading)`：
-    - 优先返回内存缓存或磁盘持久化真实清单，绝不把假兜底档位硬拼到真实模型顶部；
-    - 过期或首次冷启动时后台异步刷新，返回 `loading=True` 供前端自动复查更新。
+    - 优先返回 `agy models` 实时清单或磁盘持久化缓存；
+    - 未安装 `agy` CLI（纯 Antigravity 2.0 桌面端环境）时立即返回内置官方模型目录，
+      不再长期停留在 `Pro / Flash / Flash Lite` 占位项。
     """
     global _MODELS_CACHE
     now = time.time()
     need_refresh = False
     with _MODELS_CACHE_LOCK:
-        ts, is_real, cached = _MODELS_CACHE
-        if cached and is_real and (now - ts) < 1800:
+        ts, is_real, src, cached = _MODELS_CACHE
+        ttl = 1800 if src == "agy" else 300
+        if cached and is_real and (now - ts) < ttl:
             return cached, False
         if not cached:
             disk_items = _load_models_disk_cache()
             if disk_items:
-                _MODELS_CACHE = (0.0, True, disk_items)
+                _MODELS_CACHE = (0.0, True, "cache", disk_items)
                 cached = disk_items
                 is_real = True
-        need_refresh = True
-        result = cached if cached else list(DEFAULT_MODELS_FALLBACK)
-        still_loading = not is_real
+                src = "cache"
+        has_agy = bool(_discover_agy_binary())
+        if not cached:
+            builtin_items = _sort_model_entries(list(BUILTIN_OFFICIAL_MODELS))
+            if not has_agy:
+                _MODELS_CACHE = (now, True, "builtin", builtin_items)
+                return builtin_items, False
+            result = builtin_items
+            still_loading = True
+            need_refresh = True
+        else:
+            result = cached
+            still_loading = False
+            need_refresh = has_agy or src == "cache"
     if need_refresh:
         trigger_models_refresh_async()
     return result, still_loading
+
+
+def get_models_source() -> str:
+    """返回当前模型清单来源（agy / cache / builtin）。"""
+    with _MODELS_CACHE_LOCK:
+        return _MODELS_CACHE[2] or "builtin"
 
 
 def get_available_models() -> list[dict[str, str]]:
@@ -284,7 +369,61 @@ def _canonical_model_id(model_id: str) -> str:
     low = str(model_id or "").strip().lower()
     if not low:
         return ""
-    return low.replace("-tiered-", "-")
+    low = low.replace("-tiered-", "-")
+    if low.endswith("-tiered"):
+        low = low[: -len("-tiered")]
+    return low
+
+
+def _prettify_model_id(model_id: str) -> str:
+    """将常见 Antigravity 内部模型 slug 转为与桌面端一致的人类可读名称。"""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    canon = _canonical_model_id(raw)
+
+    for key in (low, canon):
+        if key in _BUILTIN_MODEL_LABEL_MAP:
+            return _BUILTIN_MODEL_LABEL_MAP[key]
+
+    static_map = {
+        "pro": "Pro",
+        "flash": "Flash",
+        "flash_lite": "Flash Lite",
+        "claude-opus-4-6-thinking": "Claude Opus 4.6 (Thinking)",
+        "claude-sonnet-4-6": "Claude Sonnet 4.6",
+        "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+        "gemini-3.8-flash": "Gemini 3.8 Flash",
+    }
+    for key in (low, canon):
+        if key in static_map:
+            return static_map[key]
+
+    m_orch = re.fullmatch(r"gemini-pro-orchestrator(?:-([a-z0-9]+))?", canon)
+    if m_orch:
+        planner = (m_orch.group(1) or "carbon").capitalize()
+        return f"Orchestrator ({planner})"
+
+    m_claude = re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)(?:-(low|medium|high|xhigh|max|thinking))?", canon)
+    if m_claude:
+        fam = m_claude.group(1).capitalize()
+        ver = f"{m_claude.group(2)}.{m_claude.group(3)}"
+        tier_raw = m_claude.group(4) or ""
+        if tier_raw:
+            return f"Claude {fam} {ver} ({_TIER_PRETTY.get(tier_raw, tier_raw.capitalize())})"
+        return f"Claude {fam} {ver}"
+
+    m_gem = re.fullmatch(r"gemini-([0-9]+(?:\.[0-9]+)?)-([a-z0-9-]+?)(?:-(low|medium|high|xhigh|max|thinking))?", canon)
+    if m_gem:
+        ver = m_gem.group(1)
+        mid_words = " ".join(w.capitalize() for w in m_gem.group(2).split("-") if w)
+        tier_raw = m_gem.group(3) or ""
+        if tier_raw:
+            return f"Gemini {ver} {mid_words} ({_TIER_PRETTY.get(tier_raw, tier_raw.capitalize())})"
+        return f"Gemini {ver} {mid_words}"
+
+    return raw
 
 
 def resolve_model_label(model_id: str) -> str:
@@ -299,14 +438,7 @@ def resolve_model_label(model_id: str) -> str:
         mid_low = m["id"].lower()
         if mid_low == low or mid_low == canon:
             return m["label"]
-    # 对历史旧模型或未出现在当前列表的 ID 做可读化美化
-    pretty_map = {
-        "claude-opus-4-6-thinking": "Claude Opus 4.6 (Thinking)",
-        "claude-sonnet-4-6": "Claude Sonnet 4.6",
-    }
-    if low in pretty_map:
-        return pretty_map[low]
-    return raw
+    return _prettify_model_id(raw)
 
 
 def _uri_to_local_path(uri: str) -> Optional[Path]:
@@ -1157,12 +1289,14 @@ def get_agentapi_cmd() -> Optional[list[str]]:
     return None
 
 
-def call_ls_service(method: str, body: dict[str, Any], timeout: int = 3) -> Optional[dict[str, Any]]:
-    """若当前运行环境具备官方 Language Server 凭证，调用 ConversationService。"""
+def call_ls_service_detailed(
+    method: str, body: dict[str, Any], timeout: float = 3
+) -> tuple[Optional[dict[str, Any]], int, str]:
+    """若当前运行环境具备官方 Language Server 凭证，调用 ConversationService 并返回 `(data, status, err_msg)`。"""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not addr or not csrf:
-        return None
+        return None, 0, ""
     url = f"http://{addr}/product.v1.ConversationService/{method}"
     req = urllib.request.Request(
         url,
@@ -1176,9 +1310,27 @@ def call_ls_service(method: str, body: dict[str, Any], timeout: int = 3) -> Opti
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception:
-        return None
+            return json.loads(resp.read().decode("utf-8", errors="replace")), int(resp.status), ""
+    except urllib.error.HTTPError as exc:
+        err_msg = ""
+        try:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            parsed_err = json.loads(raw_err)
+            if isinstance(parsed_err, dict):
+                err_msg = str(parsed_err.get("message") or parsed_err.get("error") or raw_err)
+            else:
+                err_msg = raw_err
+        except Exception:
+            err_msg = str(exc)
+        return None, int(exc.code or 0), err_msg.strip()
+    except Exception as exc:
+        return None, 0, str(exc)
+
+
+def call_ls_service(method: str, body: dict[str, Any], timeout: float = 3) -> Optional[dict[str, Any]]:
+    """若当前运行环境具备官方 Language Server 凭证，调用 ConversationService。"""
+    data, _, _ = call_ls_service_detailed(method, body, timeout=timeout)
+    return data
 
 
 def fetch_meta_via_agentapi(conv_id: str) -> tuple[str, Optional[bool]]:
@@ -3348,7 +3500,7 @@ def send_message_to_conv(conv_id: str, prompt: str, logger: logging.Logger) -> N
 
 
 def create_new_conv(prompt: str, model: str, title: str, logger: logging.Logger, project_id: str = "") -> str:
-    # 优先通过官方 ConversationService/CreateConversation 创建（原生支持指定 projectId）
+    # 优先通过官方 ConversationService/CreateConversation 创建（原生支持指定 projectId 与 model）
     ls_payload: dict[str, Any] = {"prompt": [{"text": prompt}]}
     if project_id and project_id != "outside-of-project":
         ls_payload["projectId"] = project_id
@@ -3356,12 +3508,23 @@ def create_new_conv(prompt: str, model: str, title: str, logger: logging.Logger,
         ls_payload["title"] = title
     if model and model != "default":
         ls_payload["model"] = model
-    ls_res = call_ls_service("CreateConversation", ls_payload, timeout=15.0)
+    ls_res, ls_code, ls_err = call_ls_service_detailed("CreateConversation", ls_payload, timeout=15.0)
     if ls_res and isinstance(ls_res.get("conversation"), dict):
         new_cid = str(ls_res["conversation"].get("id") or "").strip()
         if new_cid:
-            logger.info("CreateConversation via LS ok cid=%s proj=%s", new_cid[:8], project_id or "<none>")
+            logger.info(
+                "CreateConversation via LS ok cid=%s proj=%s model=%s",
+                new_cid[:8],
+                project_id or "<none>",
+                model or "default",
+            )
             return new_cid
+    if ls_code == 400 and ls_err:
+        logger.warning("CreateConversation via LS rejected (400) model=%s err=%s", model, ls_err[:240])
+        if "unknown model" in ls_err.lower() or "model" in ls_err.lower():
+            label = resolve_model_label(model) or model
+            raise ValueError(f"当前账号或客户端暂不支持模型「{label}」，请改选其他模型或使用默认模型。")
+        raise ValueError(f"创建会话参数无效：{ls_err[:180]}")
 
     before_brain = (
         {c.name for c in BRAIN_DIR.iterdir() if c.is_dir() and UUID_RE.match(c.name)}
@@ -3505,6 +3668,49 @@ _STATIC_ALLOWED_FILES = {
     "apple-touch-icon.png",
     "icon.svg",
 }
+
+_STATIC_HASH_LOCK = threading.Lock()
+_STATIC_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_STATIC_ASSET_REF_RE = re.compile(
+    r"""(["'])(/static/[A-Za-z0-9._-]+|/manifest\.json)(?:\?[^"']*)?\1"""
+)
+
+
+def _get_static_asset_hash(fname: str) -> str:
+    """按文件 (mtime_ns, size) 缓存 8 位 SHA-256 内容指纹，变更自动刷新缓存，零手工版本号。"""
+    if fname not in _STATIC_ALLOWED_FILES:
+        return ""
+    target = STATIC_DIR / fname
+    try:
+        st = target.stat()
+    except OSError:
+        return ""
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    with _STATIC_HASH_LOCK:
+        cached = _STATIC_HASH_CACHE.get(fname)
+        if cached and cached[0] == sig[0] and cached[1] == sig[1]:
+            return cached[2]
+    try:
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()[:8]
+    except OSError:
+        return ""
+    with _STATIC_HASH_LOCK:
+        _STATIC_HASH_CACHE[fname] = (sig[0], sig[1], digest)
+    return digest
+
+
+def _inject_static_asset_hashes(text: str) -> str:
+    """自动为 index.html / sw.js 中引用的本地静态资源追加 ?h=<sha256[:8]> 内容指纹。"""
+
+    def _repl(m: re.Match[str]) -> str:
+        quote, url = m.group(1), m.group(2)
+        fname = url.rsplit("/", 1)[-1]
+        h = _get_static_asset_hash(fname)
+        if not h:
+            return m.group(0)
+        return f"{quote}{url}?h={h}{quote}"
+
+    return _STATIC_ASSET_REF_RE.sub(_repl, text)
 
 
 class PairingStore:
@@ -4037,7 +4243,7 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_static(self, rel_name: str) -> None:
+        def _send_static(self, rel_name: str, req_hash: str = "") -> None:
             clean = rel_name.lstrip("/")
             if clean not in _STATIC_ALLOWED_FILES:
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
@@ -4052,6 +4258,8 @@ def make_handler(
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
             data = target.read_bytes()
+            if clean in ("index.html", "sw.js"):
+                data = _inject_static_asset_hashes(data.decode("utf-8")).encode("utf-8")
             ctype, _ = mimetypes.guess_type(str(target))
             compressible = False
             if target.suffix == ".js":
@@ -4079,7 +4287,13 @@ def make_handler(
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
+            is_fingerprinted = (
+                clean not in ("index.html", "sw.js", "manifest.json")
+                and bool(req_hash)
+                and req_hash == _get_static_asset_hash(clean)
+            )
+            cache_ctrl = "public, max-age=31536000, immutable" if is_fingerprinted else "no-cache"
+            self.send_header("Cache-Control", cache_ctrl)
             if clean == "sw.js":
                 self.send_header("Service-Worker-Allowed", "/")
             self.end_headers()
@@ -4233,7 +4447,8 @@ def make_handler(
 
             if path.startswith("/static/") or path in ("/manifest.json", "/icon.svg", "/sw.js"):
                 fname = path[len("/static/") :] if path.startswith("/static/") else path.lstrip("/")
-                self._send_static(fname)
+                req_h = (qs.get("h") or [""])[0].strip()
+                self._send_static(fname, req_hash=req_h)
                 return
 
             if path == "/api/health":
@@ -4250,6 +4465,7 @@ def make_handler(
                     200,
                     {
                         "authenticated": True,
+                        "version": APP_VERSION,
                         "csrf_token": csrf_token,
                         "hostname": socket.gethostname(),
                         "agentapi_ready": bool(get_agentapi_cmd()),
@@ -4456,7 +4672,10 @@ def make_handler(
 
             if path == "/api/models":
                 models_list, is_loading = get_available_models_with_meta()
-                self._send_json(200, {"models": models_list, "loading": is_loading})
+                self._send_json(
+                    200,
+                    {"models": models_list, "loading": is_loading, "source": get_models_source()},
+                )
                 return
 
             if path == "/api/usage/summary":
@@ -4826,6 +5045,8 @@ def make_handler(
                 try:
                     cid = create_new_conv(prompt, model, title, logger, project_id=project_id)
                     self._send_json(200, {"ok": True, "conversation_id": cid})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
                 except Exception as exc:
                     logger.warning("创建会话失败: %s", exc)
                     self._send_json(500, {"error": "创建桌面端会话失败，请稍后重试"})

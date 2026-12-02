@@ -29,8 +29,8 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
-      icon: "/static/apple-touch-icon.png?v=13",
-      badge: "/static/icon.png?v=11",
+      icon: "/static/apple-touch-icon.png",
+      badge: "/static/icon.png",
       tag,
       renotify: true,
       data: { url, conv_id: convId },

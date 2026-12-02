@@ -9,16 +9,22 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
   <title>Antigravity 极速控制台</title>
-  <link rel="manifest" href="/manifest.json?v=46" />
-  <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
-  <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
-  <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" href="/static/icon.png" />
+  <link rel="shortcut icon" type="image/png" href="/static/icon.png" />
+  <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png" />
   <script>(function(){try{var t=localStorage.getItem("agy_theme");var sysD=matchMedia("(prefers-color-scheme: dark)").matches;var isManual=t==="light"||t==="dark";var d=isManual?(t==="dark"):sysD;var c=d?"#0b0d12":"#ffffff";if(isManual){document.documentElement.setAttribute("data-theme",t);var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){ms[i].removeAttribute("media");ms[i].setAttribute("content",c);}}else{document.documentElement.removeAttribute("data-theme");}document.documentElement.style.colorScheme=isManual?(d?"dark":"light"):"light dark";document.documentElement.style.backgroundColor=c;}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=46" />
+  <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <!-- 顶部轻提示 Toast -->
-  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <!-- 顶部轻提示 Toast（毛砂胶囊 + 状态图标 + 丝滑淡入淡出） -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite" title="点击关闭提示">
+    <span id="toast-icon" class="toast-icon" aria-hidden="true"></span>
+    <span class="toast-body">
+      <span id="toast-msg" class="toast-msg"></span>
+      <span id="toast-meta" class="toast-meta hidden"></span>
+    </span>
+  </div>
 
   <!-- 口令登录遮罩 -->
   <div id="login-view" class="login-overlay hidden">
@@ -26,7 +32,7 @@
     <div class="login-card">
       <div class="login-logo">
         <div class="logo-ring">
-          <img src="/static/icon.png?v=11" alt="Antigravity" width="40" height="40" />
+          <img src="/static/icon.png" alt="Antigravity" width="40" height="40" />
         </div>
         <div>
           <h1>Antigravity</h1>
@@ -50,7 +56,7 @@
     <aside id="sidebar" class="sidebar">
       <div class="sidebar-header">
         <div class="brand">
-          <img src="/static/icon.png?v=11" alt="Antigravity" width="26" height="26" class="brand-icon" />
+          <img src="/static/icon.png" alt="Antigravity" width="26" height="26" class="brand-icon" />
           <div class="brand-text">
             <span class="brand-name">Antigravity</span>
             <span id="host-badge" class="host-sub">本地桌面</span>
@@ -160,7 +166,7 @@
         <section id="messages" class="messages">
           <div class="welcome-box">
             <div class="welcome-icon">
-              <img src="/static/icon.png?v=11" alt="Antigravity" width="44" height="44" />
+              <img src="/static/icon.png" alt="Antigravity" width="44" height="44" />
             </div>
             <h2>Antigravity 极速控制台</h2>
             <p>直连本机 Antigravity 2.0 桌面端，同步主会话、思考与工具过程，手机免代理极速续聊。</p>
@@ -181,29 +187,49 @@
       <!-- 官方 Antigravity 2.0 同心圆角双层嵌套悬浮 Composer -->
       <footer class="composer-wrap">
         <div id="send-banner" class="send-banner hidden"></div>
-        <!-- 隐藏的本地/手机文件选择器（置于表单外，彻底杜绝点击冒泡触发输入框聚焦唤起输入法） -->
+        <!-- 隐藏的图片/文件选择器（置于表单外，彻底杜绝点击冒泡触发输入框聚焦唤起输入法） -->
+        <input id="image-upload-input" type="file" accept="image/*" multiple class="hidden" />
         <input id="file-upload-input" type="file" multiple class="hidden" />
         <div class="composer-tray">
           <form id="composer" class="composer-card">
             <!-- 已添加附件预览区 -->
             <div id="attachments-bar" class="attachments-bar hidden"></div>
 
-            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="问点什么，点击 + 传图或引用文件"></textarea>
+            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="发消息，或点 + 添加图片与文件"></textarea>
             <div class="composer-bar">
               <div class="composer-tools">
-                <!-- + 极简无框附件按钮 -->
+                <!-- + 附件入口按钮 -->
                 <div class="popover-anchor">
-                  <button type="button" id="attach-btn" class="plus-btn" title="上传文件/图片或浏览电脑本地文件" aria-label="添加文件">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                  <button type="button" id="attach-btn" class="plus-btn" title="添加图片、文件或引用电脑目录" aria-label="添加附件">
+                    <svg width="15.5" height="15.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
                   </button>
-                  <div id="attach-menu" class="popover-menu hidden">
-                    <button type="button" id="act-upload-file" class="menu-item">
-                      <span>📎 上传手机/本机文件或图片</span>
-                      <small>保存到当前会话供 AI 查看</small>
+                  <div id="attach-menu" class="popover-menu attach-menu hidden">
+                    <button type="button" id="act-upload-image" class="attach-menu-item">
+                      <span class="am-ico img" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="9" cy="9" r="1.8"/><path d="m21 15-4.3-4.3a1.5 1.5 0 0 0-2.12 0L6 19.3"/></svg>
+                      </span>
+                      <span class="am-text">
+                        <strong>添加图片</strong>
+                        <small>相册或拍照，自动优化体积</small>
+                      </span>
                     </button>
-                    <button type="button" id="act-browse-pc" class="menu-item">
-                      <span>📁 浏览电脑本地文件/目录</span>
-                      <small>远程选中电脑路径直接引用</small>
+                    <button type="button" id="act-upload-file" class="attach-menu-item">
+                      <span class="am-ico file" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2Z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><path d="m9.5 14.5 2.5-2.5 2.5 2.5"/></svg>
+                      </span>
+                      <span class="am-text">
+                        <strong>上传文件</strong>
+                        <small>文档、代码或压缩包，最大 80 MB</small>
+                      </span>
+                    </button>
+                    <button type="button" id="act-browse-pc" class="attach-menu-item">
+                      <span class="am-ico pc" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="M12 10v6"/><path d="m15 13-3-3-3 3"/></svg>
+                      </span>
+                      <span class="am-text">
+                        <strong>引用电脑文件</strong>
+                        <small>浏览已授权项目目录并直接引用</small>
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -218,7 +244,7 @@
                   <div id="model-menu" class="popover-menu model-menu hidden">
                     <div class="menu-head">
                       <span>选择模型</span>
-                      <small id="model-menu-hint">新会话将使用所选模型</small>
+                      <small id="model-menu-hint">仅对新会话生效（不支持中途切换）</small>
                     </div>
                     <div id="model-list" class="model-list"></div>
                     <button type="button" id="model-menu-usage-btn" class="model-menu-usage-btn">
@@ -331,7 +357,7 @@
           <div class="field-col">
             <label for="new-model">模型档位</label>
             <select id="new-model">
-              <option value="default">跟随桌面端默认模型</option>
+              <option value="default">跟随默认模型（服务端默认）</option>
             </select>
           </div>
         </div>
@@ -548,11 +574,13 @@
   </div>
 
   <!-- 图片大图预览灯箱 -->
-  <div id="img-lightbox" class="img-lightbox hidden" title="点击关闭">
+  <div id="img-lightbox" class="img-lightbox hidden" role="dialog" aria-modal="true" aria-label="图片预览">
+    <button type="button" id="lightbox-close-btn" class="lightbox-close" aria-label="关闭预览" title="关闭">✕</button>
     <img id="lightbox-img" alt="附件预览" />
+    <div id="lightbox-cap" class="lightbox-cap hidden"></div>
   </div>
 
-  <script src="/static/qr.js?v=46"></script>
-  <script src="/static/app.js?v=46"></script>
+  <script src="/static/qr.js"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>

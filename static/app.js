@@ -177,13 +177,98 @@
     setTimeout(syncViewportHeight, 320);
   });
 
-  // --- Toast 轻提示 ---
-  function showToast(msg, duration = 2000) {
+  // --- Toast 轻提示（语义图标 + 紧凑元信息 + 平滑进出场 + 点击即关） ---
+  const TOAST_ICONS = {
+    success: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+    error: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>',
+    warn: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    info: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>',
+  };
+
+  function inferToastType(msg) {
+    const s = String(msg || "");
+    if (/失败|错误|异常|超时|超过|无法|非法|拒绝|失效/.test(s)) return "error";
+    if (/请先|稍候|正在|未检测到|尚未/.test(s)) return "warn";
+    if (/已上传|已极速|已重命名|已创建|已置顶|已取消置顶|已归档|已恢复|已复制|已引用|已同步|已开启|已保存|成功/.test(s)) return "success";
+    return "info";
+  }
+
+  let toastHideAnimTimer = null;
+  function hideToastNow() {
     const el = $("toast");
-    el.textContent = msg;
-    el.classList.remove("hidden");
+    if (!el || el.classList.contains("hidden")) return;
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
+    clearTimeout(toastHideAnimTimer);
+    el.classList.add("leaving");
+    toastHideAnimTimer = setTimeout(() => {
+      el.classList.add("hidden");
+      el.classList.remove("leaving");
+    }, 180);
+  }
+
+  function showToast(msg, duration = 2200, opts = null) {
+    const el = $("toast");
+    if (!el) return;
+    const text = String(msg || "").trim();
+    if (!text) return;
+    const type = (opts && opts.type) || inferToastType(text);
+    const meta = opts && opts.meta ? String(opts.meta).trim() : "";
+
+    clearTimeout(state.toastTimer);
+    clearTimeout(toastHideAnimTimer);
+    el.classList.remove("hidden", "leaving", "toast-success", "toast-error", "toast-warn", "toast-info", "toast-pop");
+    el.classList.add(`toast-${type}`);
+
+    const icoEl = $("toast-icon");
+    const msgEl = $("toast-msg");
+    const metaEl = $("toast-meta");
+    if (icoEl) icoEl.innerHTML = TOAST_ICONS[type] || TOAST_ICONS.info;
+    if (msgEl) msgEl.textContent = text;
+    else el.textContent = text;
+    if (metaEl) {
+      metaEl.textContent = meta;
+      metaEl.classList.toggle("hidden", !meta);
+    }
+
+    // 强制重排使连续弹出的通知也能触发细腻脉冲进场
+    void el.offsetWidth;
+    el.classList.add("toast-pop");
+
+    state.toastTimer = setTimeout(hideToastNow, Math.max(900, Number(duration) || 2200));
+  }
+  if ($("toast")) {
+    $("toast").addEventListener("click", hideToastNow);
+  }
+
+  function cleanUploadName(rawName) {
+    return String(rawName || "").replace(/^web_\d+_(?:[0-9a-f]{4,12}_)?/i, "");
+  }
+
+  function openImageLightbox(src, caption = "") {
+    const box = $("img-lightbox");
+    const img = $("lightbox-img");
+    const cap = $("lightbox-cap");
+    if (!box || !img || !src) return;
+    img.src = src;
+    const cleanCap = cleanUploadName(caption).trim();
+    if (cap) {
+      cap.textContent = cleanCap;
+      cap.classList.toggle("hidden", !cleanCap);
+    }
+    box.classList.remove("hidden");
+  }
+
+  function closeImageLightbox() {
+    const box = $("img-lightbox");
+    const img = $("lightbox-img");
+    const cap = $("lightbox-cap");
+    if (!box) return;
+    box.classList.add("hidden");
+    if (img) img.src = "";
+    if (cap) {
+      cap.textContent = "";
+      cap.classList.add("hidden");
+    }
   }
 
   // --- 主题三态切换（跟随系统 auto ↔ 浅色 light ↔ 深色 dark）与双 media 状态栏同步 ---
@@ -487,6 +572,19 @@
       return `\u0000T${id}\u0000`;
     };
 
+    // JSON / JSONC 专属高亮：区分键名（tok-key）与字符串值（tok-str），正确处理转义引号与科学计数法
+    if (l === "json" || l === "jsonc") {
+      if (l === "jsonc") {
+        s = s.replace(/(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g, (c) => stash("tok-com", c));
+      }
+      s = s.replace(/(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;)([ \t]*:)/g, (_, key, colon) => stash("tok-key", key) + colon);
+      s = s.replace(/&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;/g, (m) => stash("tok-str", m));
+      s = s.replace(/(^|[^A-Za-z0-9_])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![A-Za-z0-9_])/g, (_, pre, num) => pre + stash("tok-num", num));
+      s = s.replace(/\b(true|false|null)\b/g, (m) => stash("tok-kw", m));
+      s = s.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
+      return s;
+    }
+
     // 1. 注释
     if (["py", "python", "sh", "bash", "ps1", "powershell", "yaml", "yml", "toml", "ini"].includes(l)) {
       s = s.replace(/(^|\s)(#[^\n]*)/g, (_, pre, c) => pre + stash("tok-com", c));
@@ -524,7 +622,22 @@
 
   function renderInline(text) {
     let s = escHtml(text);
-    s = s.replace(/`([^`\n]+)`/g, '<code class="inline">$1</code>');
+    // 先保护行内代码（支持多反引号如 ```json``` 或 `` `foo` ``，避免内部星号/链接被二次解析）
+    const inlineCodes = [];
+    const stashInline = (inner) => {
+      let body = inner;
+      if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
+        body = body.slice(1, -1);
+      }
+      const id = inlineCodes.length;
+      inlineCodes.push(`<code class="inline">${body}</code>`);
+      return `\u0002IC_${id}\u0002`;
+    };
+    s = s.replace(/(`+)([^\n]+?)\1/g, (m, ticks, inner) => {
+      // 确保内容不含同长度反引号碰撞，且非空
+      if (!inner) return m;
+      return stashInline(inner);
+    });
     // 行内文件链接（官方风格无框纯内联链接 + 按语言自动配彩色微标）
     s = s.replace(/\[([^\]]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, label, uri) => {
       const cleanPath = safeDecodeFileUri(uri);
@@ -552,25 +665,67 @@
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+    s = s.replace(/\u0002IC_(\d+)\u0002/g, (_, idx) => inlineCodes[Number(idx)]);
     return s;
+  }
+
+  function extractFencedCodeBlocks(src) {
+    // 严格遵循 CommonMark 围栏规则：仅认行首 0-3 空格起头的 ```/~~~（支持 4+ 反引号嵌套），
+    // 行内 ```json``` 绝不会误闭合外层围栏导致后续代码块全部错位
+    const rawLines = src.split("\n");
+    const codeBlocks = [];
+    const outLines = [];
+    let inFence = false;
+    let fenceChar = "";
+    let fenceLen = 0;
+    let curLang = "text";
+    let curBuf = [];
+
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      const ln = rawLines[idx];
+      if (!inFence) {
+        const openM = ln.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+        if (openM) {
+          const fence = openM[1];
+          const info = openM[2] || "";
+          // CommonMark §4.5：反引号围栏的 info 字符串不能包含反引号（行内 ```json``` 非围栏）
+          if (!(fence[0] === "`" && info.includes("`"))) {
+            inFence = true;
+            fenceChar = fence[0];
+            fenceLen = fence.length;
+            const tok = info.trim().split(/\s+/)[0] || "";
+            curLang = /^[a-zA-Z0-9_+#.-]+$/.test(tok) ? tok : "text";
+            curBuf = [];
+            continue;
+          }
+        }
+        outLines.push(ln);
+      } else {
+        const closeM = ln.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (closeM && closeM[1][0] === fenceChar && closeM[1].length >= fenceLen) {
+          const cbIdx = codeBlocks.length;
+          codeBlocks.push({ lang: curLang || "text", code: curBuf.join("\n") });
+          outLines.push(`\u0001CB_${cbIdx}\u0001`);
+          inFence = false;
+          curBuf = [];
+          continue;
+        }
+        curBuf.push(ln);
+      }
+    }
+
+    // 兜底流式输出尚未闭合的代码块
+    if (inFence) {
+      const cbIdx = codeBlocks.length;
+      codeBlocks.push({ lang: curLang || "text", code: curBuf.join("\n") });
+      outLines.push(`\u0001CB_${cbIdx}\u0001`);
+    }
+    return { lines: outLines, codeBlocks };
   }
 
   function renderMarkdown(md) {
     const src = String(md || "").replace(/\r\n/g, "\n");
-    const codeBlocks = [];
-    // 使用控制符保护标记避免与正文碰撞；同时处理闭合围栏与流式/截断产生的未闭合围栏
-    let placeholderSrc = src.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```/g, (_, lang, code) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push({ lang: lang || "text", code: code.replace(/\n$/, "") });
-      return `\n\u0001CB_${idx}\u0001\n`;
-    });
-    placeholderSrc = placeholderSrc.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*)$/, (_, lang, code) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push({ lang: lang || "text", code: code.replace(/\n$/, "") });
-      return `\n\u0001CB_${idx}\u0001\n`;
-    });
-
-    const lines = placeholderSrc.split("\n");
+    const { lines, codeBlocks } = extractFencedCodeBlocks(src);
     const out = [];
     let i = 0;
 
@@ -1129,7 +1284,7 @@
       .filter(Boolean);
     const attachments = paths.map((p) => {
       const rawName = p.split(/[\\/]/).pop() || p;
-      const displayName = rawName.replace(/^web_\d+_/, "");
+      const displayName = cleanUploadName(rawName);
       const isImage = /\.(png|jpe?g|webp|gif|bmp)$/i.test(rawName);
       const upMatch = p.match(/[\\/]\.user_uploaded[\\/]([^\\/]+)$/);
       let previewUrl = state.localPreviewMap.get(p) || "";
@@ -1306,12 +1461,12 @@
           method: "POST",
           body: JSON.stringify({ prompt: reply }),
         });
-        showToast("已将选择发送至当前会话");
+        showToast("已排队发为补充消息（交互提问仍需在桌面端或官方远程控制确认）", { tone: "info" });
         setTimeout(() => loadActiveConversation(false), 260);
       } catch (err) {
-        showToast("发送失败：" + err.message);
+        showToast("发送失败：" + err.message, { tone: "error" });
       } finally {
-        qSendBtn.textContent = "发送所选回复";
+        qSendBtn.textContent = "排队发为补充消息";
         syncQuestionCardButtons(card);
       }
       return;
@@ -1385,8 +1540,7 @@
     if (imgCard) {
       const src = imgCard.dataset.imgSrc || "";
       if (src) {
-        $("lightbox-img").src = src;
-        $("img-lightbox").classList.remove("hidden");
+        openImageLightbox(src, imgCard.dataset.imgCap || imgCard.title || "");
       } else {
         const fp = imgCard.dataset.filePath || "";
         try {
@@ -1488,7 +1642,7 @@
 
     const headHtml = answered
       ? `<div class="q-head"><span class="q-status"><span class="q-done-mark">✓</span><span>已确认选择</span></span><span class="q-badge">${qs.length} 项提问</span></div>`
-      : `<div class="q-head"><span class="q-status"><span class="q-dot-wait"></span><span>等待你的确认</span></span><span class="q-badge">${qs.length} 项提问</span></div>`;
+      : `<div class="q-head"><span class="q-status"><span class="q-dot-wait"></span><span>等待桌面端确认</span></span><span class="q-badge">${qs.length} 项提问</span></div>`;
 
     const blocksHtml = qs.map((q, qIdx) => {
       const numPrefix = qs.length > 1 ? `${qIdx + 1}. ` : "";
@@ -1534,11 +1688,12 @@
       const hasDraft = Boolean(composeQuestionReply(msgId));
       footHtml =
         `<div class="q-foot">` +
+        `<div class="q-limit-note"><span class="q-limit-ico" aria-hidden="true">!</span><span>Sidecar 官方接口暂不支持直接提交交互提问，请在电脑桌面端或官方 Remote Control 点击 <strong>Submit / Skip</strong>。</span></div>` +
         `<div class="q-foot-acts">` +
-        `<button type="button" class="q-send-btn"${hasDraft ? "" : " disabled"}>发送所选回复</button>` +
+        `<button type="button" class="q-send-btn"${hasDraft ? "" : " disabled"}>排队发为补充消息</button>` +
         `<button type="button" class="q-copy-btn">复制选择</button>` +
         `</div>` +
-        `<div class="q-hint">提示：点击发送将作为补充消息推送至会话；若桌面端弹窗仍在等待，请在电脑端点击确认。</div>` +
+        `<div class="q-hint">提示：点击左侧按钮仅会将所选内容作为后续消息排队发送，无法直接解除当前提问等待态。</div>` +
         `</div>`;
     }
 
@@ -1606,12 +1761,14 @@
 
       let attHtml = "";
       if (parsed.attachments.length) {
+        const imgCount = parsed.attachments.filter((a) => a.isImage && a.previewUrl).length;
+        const isSingleImg = imgCount === 1 && parsed.attachments.length === 1;
         const cards = parsed.attachments.map((a) => {
           if (a.isImage && a.previewUrl) {
             return (
-              `<button type="button" class="user-img-card" data-img-src="${escHtml(a.previewUrl)}" data-file-path="${escHtml(a.path)}" title="${escHtml(a.displayName)}">` +
+              `<button type="button" class="user-img-card${isSingleImg ? " single" : ""}" data-img-src="${escHtml(a.previewUrl)}" data-img-cap="${escHtml(a.displayName)}" data-file-path="${escHtml(a.path)}" title="点击放大查看：${escHtml(a.displayName)}">` +
               `<img src="${escHtml(a.previewUrl)}" alt="${escHtml(a.displayName)}" loading="lazy" />` +
-              `<span class="user-img-cap">🖼️ ${escHtml(a.displayName)}</span>` +
+              `<span class="user-img-cap">${escHtml(a.displayName)}</span>` +
               `</button>`
             );
           }
@@ -1622,7 +1779,7 @@
             `</button>`
           );
         }).join("");
-        attHtml = `<div class="user-att-list">${cards}</div>`;
+        attHtml = `<div class="user-att-list${isSingleImg ? " single-img" : (imgCount > 1 ? " multi-img" : "")}">${cards}</div>`;
       }
       const bubbleHtml = parsed.text ? `<div class="bubble">${escHtml(parsed.text)}</div>` : "";
       const copyBtn = parsed.text
@@ -1633,11 +1790,13 @@
         `<div class="msg-actions-row">${rel ? `<span>${escHtml(rel)}</span>` : ""}${copyBtn}</div>`;
 
       wrap.querySelectorAll(".user-img-card img").forEach((img) => {
+        if (img.complete && img.naturalWidth > 0) img.classList.add("loaded");
+        img.addEventListener("load", () => img.classList.add("loaded"));
         img.addEventListener("error", () => {
           const card = img.closest(".user-img-card");
           img.remove();
           if (card) {
-            card.classList.remove("user-img-card");
+            card.classList.remove("user-img-card", "single");
             card.classList.add("user-file-pill");
             card.dataset.imgSrc = "";
           }
@@ -2429,10 +2588,8 @@
           .join("");
         return `<optgroup label="${escHtml(g.family)}">${opts}</optgroup>`;
       }).join("");
-      sel.innerHTML = `<option value="default">跟随桌面端默认模型</option>${optGroupsHtml}`;
-      if (state.preferredNewModel === "default" || state.models.some((m) => m.id === state.preferredNewModel)) {
-        sel.value = state.preferredNewModel;
-      }
+      sel.innerHTML = `<option value="default">跟随默认模型（服务端默认）</option>${optGroupsHtml}`;
+      syncNewModelSelect();
     }
     updateModelButton();
     renderModelMenu();
@@ -2442,6 +2599,19 @@
     if (isLoading && retryCount < 4) {
       modelsRetryTimer = setTimeout(() => loadModels(retryCount + 1), 2500);
     }
+  }
+
+  function syncNewModelSelect(preferredId) {
+    const sel = $("new-model");
+    if (!sel) return;
+    const want = String(preferredId !== undefined ? preferredId : (state.preferredNewModel || "default")).trim() || "default";
+    if (want === "default") {
+      sel.value = "default";
+      return;
+    }
+    const wantCanon = canonicalModelId(want);
+    const matched = state.models.find((m) => m.id === want || canonicalModelId(m.id) === wantCanon);
+    sel.value = matched ? matched.id : "default";
   }
 
   function renderModelMenu() {
@@ -2484,7 +2654,7 @@
         const chosen = btn.dataset.modelId;
         state.preferredNewModel = chosen;
         localStorage.setItem("agy_pref_model", chosen);
-        if ($("new-model")) $("new-model").value = chosen;
+        syncNewModelSelect(chosen);
         $("model-menu").classList.add("hidden");
         const mObj = state.models.find((x) => x.id === chosen);
         const label = mObj ? mObj.label : chosen;
@@ -2492,11 +2662,14 @@
         if (state.activeId && canonicalModelId(chosen) !== canonicalModelId(state.activeModelId)) {
           const draft = $("prompt-input").value.trim();
           if (draft && !$("new-prompt").value.trim()) $("new-prompt").value = draft;
-          showToast(`已选 ${label}（新会话生效）`);
-          openModal();
+          const activeConv = state.conversations.find((c) => c.id === state.activeId);
+          const activeProjId = activeConv && activeConv.project_id ? String(activeConv.project_id) : "";
+          showToast(`已选 ${label}（暂不支持中途切换，已打开新建会话）`, { tone: "info" });
+          openModal(activeProjId);
         } else {
-          showToast(`已设为默认模型：${label}`);
+          showToast(`已设为新建会话默认模型：${label}`, { tone: "success" });
         }
+        updateModelButton();
         renderModelMenu();
       });
     });
@@ -2520,6 +2693,8 @@
     }
   }
 
+  const ATT_CHECK_SVG = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>';
+
   function renderAttachments() {
     const bar = $("attachments-bar");
     syncSendReady();
@@ -2532,21 +2707,55 @@
     bar.classList.remove("hidden");
     bar.innerHTML = state.attachments
       .map((a, idx) => {
-        const icon = a.isImage && a.previewUrl
-          ? `<img class="att-thumb" src="${a.previewUrl}" alt="" />`
-          : `<span>${a.kind === "dir" ? "📁" : "📄"}</span>`;
+        const dispName = cleanUploadName(a.name || "");
+        const pct = Math.max(0, Math.min(100, Number(a.progress || 0)));
+        if (a.isImage && (a.previewUrl || a.serverPreviewUrl)) {
+          const imgSrc = a.previewUrl || a.serverPreviewUrl;
+          const overlayHtml = a.uploading
+            ? (
+              `<span class="att-img-overlay">` +
+              `<span class="spinner"></span>` +
+              `<span class="att-img-status">${escHtml(a.statusText || "上传中")}</span>` +
+              `</span>` +
+              `<span class="att-progress-track"><span class="att-progress-bar" style="width:${pct}%"></span></span>`
+            )
+            : `<span class="att-done-badge" title="上传完成">${ATT_CHECK_SVG}</span>`;
+          return (
+            `<div class="att-img-card${a.uploading ? " uploading" : " ready"}" data-att-preview="${idx}" title="${escHtml(dispName)}${a.size ? ` (${fmtBytes(a.size)})` : ""} · 点击预览">` +
+            `<img class="att-img-preview" src="${escHtml(imgSrc)}" alt="${escHtml(dispName)}" />` +
+            `${overlayHtml}` +
+            `<button type="button" class="att-img-del" data-att-idx="${idx}" aria-label="移除" title="移除">✕</button>` +
+            `</div>`
+          );
+        }
+        const icon = `<span>${a.kind === "dir" ? "📁" : (a.isImage ? "🖼️" : "📄")}</span>`;
         const statusHtml = a.uploading
           ? `<span class="spinner"></span><span class="att-status">${escHtml(a.statusText || "上传中")}</span>`
+          : (a.size ? `<span class="att-size">${escHtml(fmtBytes(a.size))}</span>` : "");
+        const progHtml = a.uploading && pct > 0
+          ? `<span class="att-chip-prog" style="width:${pct}%"></span>`
           : "";
         return (
-          `<span class="att-chip${a.uploading ? " uploading" : ""}" title="${escHtml(a.path || a.name)}">${icon}` +
-          `<span class="att-name">${escHtml(a.name)}</span>${statusHtml}` +
+          `<span class="att-chip${a.uploading ? " uploading" : ""}" title="${escHtml(a.path || dispName)}">${progHtml}${icon}` +
+          `<span class="att-name">${escHtml(dispName)}</span>${statusHtml}` +
           `<button type="button" class="att-del" data-att-idx="${idx}" aria-label="移除">✕</button></span>`
         );
       })
       .join("");
-    bar.querySelectorAll(".att-del").forEach((b) => {
-      b.addEventListener("click", () => {
+
+    bar.querySelectorAll(".att-img-card[data-att-preview]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest(".att-img-del")) return;
+        const a = state.attachments[Number(card.dataset.attPreview)];
+        if (!a) return;
+        const src = a.previewUrl || a.serverPreviewUrl;
+        if (src) openImageLightbox(src, cleanUploadName(a.name));
+      });
+    });
+
+    bar.querySelectorAll(".att-del, .att-img-del").forEach((b) => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
         const idx = Number(b.dataset.attIdx);
         const [removed] = state.attachments.splice(idx, 1);
         if (removed) {
@@ -2784,7 +2993,8 @@
                 const overall = Math.min(99, Math.round(((offset + loaded) * 100) / totalSize));
                 if (now - lastPctRender < 120) return;
                 lastPctRender = now;
-                item.statusText = `上传 ${overall}% (${idx + 1}/${totalChunks})`;
+                item.progress = overall;
+                item.statusText = `${overall}%`;
                 if (state.activeId === targetConvId) renderAttachments();
               },
               (fn) => { activeAbort = fn; }
@@ -2817,7 +3027,8 @@
         if (lastErr) throw lastErr;
       }
 
-      item.statusText = "合并保存中...";
+      item.progress = 99;
+      item.statusText = "保存中";
       if (state.activeId === targetConvId) renderAttachments();
       const fin = await api(`/api/conversations/${encodeURIComponent(targetConvId)}/upload-finish`, {
         method: "POST",
@@ -2842,12 +3053,15 @@
 
     // 0ms 瞬间挂上缩略图占位与状态，严格绑定到目标会话草稿，切会话绝不串附件
     const item = {
-      name: file.name,
+      name: cleanUploadName(file.name),
       path: "",
+      size: file.size || 0,
       isImage: isImg,
       previewUrl: localPreview,
+      serverPreviewUrl: "",
       kind: "uploaded",
       uploading: true,
+      progress: 4,
       statusText: (isImg && file.size >= 220 * 1024) || isLargeText ? "压缩中" : "上传中",
       cancelled: false,
       abortFn: null,
@@ -2870,8 +3084,10 @@
       if (prepared.blob.size > MAX_UPLOAD_BYTES) {
         throw new Error("单个文件不能超过 80MB 限制");
       }
-      item.name = prepared.filename;
-      item.statusText = `上传中 ${fmtBytes(prepared.blob.size)}`;
+      item.name = cleanUploadName(prepared.filename);
+      item.size = prepared.blob.size;
+      item.progress = 10;
+      item.statusText = "上传中";
       if (state.activeId === targetConvId) renderAttachments();
 
       let f = null;
@@ -2893,7 +3109,8 @@
             const pct = Math.min(100, Math.round((loaded * 100) / total));
             if (pct < 100 && now - lastPctRender < 120) return;
             lastPctRender = now;
-            item.statusText = pct >= 100 ? "保存中..." : `上传 ${pct}%`;
+            item.progress = pct;
+            item.statusText = pct >= 100 ? "保存中" : `${pct}%`;
             if (state.activeId === targetConvId) renderAttachments();
           },
           (fn) => { item.abortFn = fn; }
@@ -2913,18 +3130,24 @@
         return;
       }
 
-      item.name = f.name;
+      const cleanName = cleanUploadName(f.name || item.name);
+      item.name = cleanName;
       item.path = f.path;
+      item.size = Number(f.size || prepared.blob.size || 0);
       item.isImage = !!f.is_image;
+      if (item.isImage && f.stored_name) {
+        item.serverPreviewUrl = `/api/conversations/${encodeURIComponent(targetConvId)}/uploads/${encodeURIComponent(f.stored_name)}`;
+        if (!item.previewUrl) item.previewUrl = item.serverPreviewUrl;
+      }
       item.uploading = false;
+      item.progress = 100;
       item.statusText = "";
       if (state.activeId === targetConvId) renderAttachments();
 
-      if (prepared.compressed && origSize > prepared.blob.size) {
-        showToast(`已极速上传 ${f.name}（${fmtBytes(origSize)} → ${fmtBytes(prepared.blob.size)}）`, 2800);
-      } else {
-        showToast(`已上传 ${f.name}`);
-      }
+      const metaTag = prepared.compressed && origSize > prepared.blob.size
+        ? `${fmtBytes(origSize)} → ${fmtBytes(prepared.blob.size)}`
+        : (item.size ? fmtBytes(item.size) : "");
+      showToast(`已上传 ${cleanName}`, 2300, { type: "success", meta: metaTag });
     } catch (err) {
       item.abortFn = null;
       const idx = targetList.indexOf(item);
@@ -3254,8 +3477,7 @@
       const pImg = $("fv-preview-img");
       if (pImg) {
         pImg.addEventListener("click", () => {
-          $("lightbox-img").src = data.raw_url;
-          $("img-lightbox").classList.remove("hidden");
+          openImageLightbox(data.raw_url, data.name || "");
         });
       }
       return;
@@ -3531,6 +3753,7 @@
 
   function closePopovers() {
     if ($("attach-menu")) $("attach-menu").classList.add("hidden");
+    if ($("attach-btn")) $("attach-btn").classList.remove("open");
     if ($("model-menu")) $("model-menu").classList.add("hidden");
     if ($("topbar-more-menu")) $("topbar-more-menu").classList.add("hidden");
   }
@@ -3555,7 +3778,26 @@
       if (document.activeElement === promptInput) promptInput.blur();
       const willOpen = $("attach-menu").classList.contains("hidden");
       closePopovers();
-      if (willOpen) $("attach-menu").classList.remove("hidden");
+      if (willOpen) {
+        $("attach-menu").classList.remove("hidden");
+        $("attach-btn").classList.add("open");
+      }
+    });
+  }
+  if ($("act-upload-image")) {
+    $("act-upload-image").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
+      closePopovers();
+      if ($("image-upload-input")) $("image-upload-input").click();
+      else if ($("file-upload-input")) $("file-upload-input").click();
+    });
+  }
+  if ($("image-upload-input")) {
+    $("image-upload-input").addEventListener("click", (e) => e.stopPropagation());
+    $("image-upload-input").addEventListener("change", (e) => {
+      uploadBrowserFiles(e.target.files);
+      e.target.value = "";
     });
   }
   if ($("act-upload-file")) {
@@ -3736,10 +3978,11 @@
     }
   });
 
-  // --- 新建会话弹窗（支持自动预选所属项目） ---
+  // --- 新建会话弹窗（支持自动预选所属项目与模型档位） ---
   function openModal(presetProjectId) {
     $("new-error").classList.add("hidden");
     renderProjectOptions();
+    syncNewModelSelect();
     const projSel = $("new-project");
     if (projSel && typeof presetProjectId === "string") {
       projSel.value = presetProjectId;
@@ -3756,18 +3999,21 @@
   $("close-modal-btn").addEventListener("click", closeModal);
   $("cancel-modal-btn").addEventListener("click", closeModal);
   $("new-modal").addEventListener("click", (e) => { if (e.target === $("new-modal")) closeModal(); });
-  $("img-lightbox").addEventListener("click", () => {
-    $("img-lightbox").classList.add("hidden");
-    $("lightbox-img").src = "";
+  $("img-lightbox").addEventListener("click", (e) => {
+    if (e.target === $("img-lightbox") || e.target === $("lightbox-img") || e.target.closest("#lightbox-close-btn")) {
+      closeImageLightbox();
+    }
   });
 
   $("new-conv-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const prompt = $("new-prompt").value.trim();
-    const model = $("new-model").value;
+    const model = $("new-model").value || "default";
     const title = $("new-title").value.trim();
     const project_id = $("new-project") ? $("new-project").value : "";
     if (!prompt) return;
+    state.preferredNewModel = model;
+    localStorage.setItem("agy_pref_model", model);
     $("create-submit-btn").disabled = true;
     $("new-error").classList.add("hidden");
     try {
@@ -3779,7 +4025,9 @@
       $("new-title").value = "";
       closeModal();
       setDrawer(false);
-      showToast("已在桌面端创建新会话");
+      const chosenObj = state.models.find((m) => m.id === model);
+      showToast(chosenObj ? `已创建新会话（${chosenObj.label}）` : "已在桌面端创建新会话", { tone: "success" });
+      renderModelMenu();
       await loadConversations(true);
       if (res.conversation_id) selectConversation(res.conversation_id);
     } catch (err) {
@@ -4080,7 +4328,9 @@
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     closePopovers();
-    if ($("rename-modal") && !$("rename-modal").classList.contains("hidden")) {
+    if ($("img-lightbox") && !$("img-lightbox").classList.contains("hidden")) {
+      closeImageLightbox();
+    } else if ($("rename-modal") && !$("rename-modal").classList.contains("hidden")) {
       closeRenameModal();
     } else if ($("new-project-modal") && !$("new-project-modal").classList.contains("hidden")) {
       closeProjectModal();
