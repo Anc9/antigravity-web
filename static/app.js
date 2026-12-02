@@ -320,7 +320,7 @@
 
   // 移动端手势：在会话主界面任意位置右滑切换项目/会话列表，打开后左滑关闭
   (function initDrawerSwipeGesture() {
-    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "pair-modal", "push-modal", "img-lightbox", "login-view"];
+    const MODAL_IDS = ["file-viewer-modal", "artifacts-modal", "fs-modal", "new-modal", "pair-modal", "push-modal", "usage-modal", "img-lightbox", "login-view"];
     let tracking = false;
     let mode = ""; // "open" | "close" | ""
     let startX = 0;
@@ -1875,6 +1875,7 @@
     state.activeModelId = payload.current_model || "";
     state.activeModelLabel = payload.current_model_label || payload.current_model || "";
     updateModelButton(isRunning);
+    updateContextPill(payload.context_usage);
     syncSendReady();
 
     // 若刚从运行中切换为空闲，顺带刷新侧边栏与产物清单
@@ -3670,6 +3671,8 @@
     } catch {}
     closePairModal();
     closePushModal();
+    closeUsageModal();
+    updateContextPill(null);
     resetAppOnLogout();
   });
 
@@ -4054,6 +4057,163 @@
       if (data && data.type === "OPEN_CONV" && data.conv_id && state.authenticated) {
         selectConversation(data.conv_id);
         setDrawer(false);
+      }
+    });
+  }
+
+  // --- 上下文窗口与本机离线用量统计面板 ---
+  const usageState = {
+    windowKey: "5h",
+    summary: null,
+  };
+
+  function fmtTokens(n) {
+    const num = Number(n || 0);
+    if (!num || num <= 0) return "0";
+    if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2).replace(/\.00$/, "")}M`;
+    if (num >= 1_000) return `${(num / 1_000).toFixed(num >= 100_000 ? 0 : 1).replace(/\.0$/, "")}K`;
+    return String(Math.round(num));
+  }
+
+  function updateContextPill(ctx) {
+    const btn = $("context-pill-btn");
+    const fg = $("ctx-ring-fg");
+    const txt = $("ctx-pill-text");
+    if (!btn || !fg || !txt) return;
+    const circ = 47.12;
+    btn.classList.remove("warn", "danger");
+    if (!ctx || !ctx.context_tokens) {
+      fg.style.strokeDashoffset = String(circ);
+      txt.textContent = "用量";
+      btn.title = "查看上下文占用与本地用量统计";
+      return;
+    }
+    const pct = Math.max(0, Math.min(100, Number(ctx.context_pct || 0)));
+    fg.style.strokeDashoffset = String((circ * (1 - pct / 100)).toFixed(2));
+    txt.textContent = `${Math.round(pct)}%`;
+    if (pct >= 80) btn.classList.add("danger");
+    else if (pct >= 60) btn.classList.add("warn");
+    btn.title = `上下文 ${fmtTokens(ctx.context_tokens)} / ${fmtTokens(ctx.context_window)} (${pct}%) | 缓存命中 ${ctx.cache_hit_rate || 0}%`;
+  }
+
+  function renderUsageContextSection() {
+    const ctx = state.lastPayload && state.lastPayload.context_usage;
+    const modelEl = $("usage-ctx-model");
+    const barEl = $("usage-ctx-bar");
+    const pctEl = $("usage-ctx-pct");
+    const detailEl = $("usage-ctx-detail");
+    const compactBtn = $("usage-compact-btn");
+    if (!barEl || !pctEl || !detailEl) return;
+
+    barEl.classList.remove("warn", "danger");
+    if (!state.activeId || !ctx || !ctx.context_tokens) {
+      if (modelEl) modelEl.textContent = state.activeId ? (state.activeModelLabel || "") : "未选择会话";
+      barEl.style.width = "0%";
+      pctEl.textContent = "0%";
+      detailEl.textContent = state.activeId ? "当前会话暂无 Token 统计记录" : "请先选择一个会话查看上下文窗口占用";
+      if (compactBtn) compactBtn.classList.add("hidden");
+      $("usage-kpi-hit").textContent = "-";
+      $("usage-kpi-calls").textContent = "0";
+      $("usage-kpi-in").textContent = "0";
+      $("usage-kpi-out").textContent = "0";
+      return;
+    }
+
+    const pct = Math.max(0, Math.min(100, Number(ctx.context_pct || 0)));
+    if (modelEl) modelEl.textContent = ctx.model_label || state.activeModelLabel || "";
+    barEl.style.width = `${pct}%`;
+    if (pct >= 80) barEl.classList.add("danger");
+    else if (pct >= 60) barEl.classList.add("warn");
+    pctEl.textContent = `${pct.toFixed(1)}%`;
+    detailEl.textContent = `${fmtTokens(ctx.context_tokens)} / ${fmtTokens(ctx.context_window)} tokens`;
+    if (compactBtn) compactBtn.classList.toggle("hidden", !ctx.suggest_compact);
+    $("usage-kpi-hit").textContent = `${ctx.cache_hit_rate || 0}%`;
+    $("usage-kpi-calls").textContent = String(ctx.total_calls || 0);
+    $("usage-kpi-in").textContent = fmtTokens(ctx.total_input);
+    $("usage-kpi-out").textContent = fmtTokens(ctx.total_output);
+  }
+
+  function renderUsageWindowSection() {
+    const listEl = $("usage-model-list");
+    if (!listEl) return;
+    const summary = usageState.summary;
+    const win = summary && summary.windows ? summary.windows[usageState.windowKey] : null;
+    document.querySelectorAll(".usage-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.usageWin === usageState.windowKey);
+    });
+    if (!win) {
+      $("usage-win-calls").textContent = "-";
+      $("usage-win-convs").textContent = "-";
+      $("usage-win-hit").textContent = "-";
+      $("usage-win-out").textContent = "-";
+      listEl.innerHTML = '<div class="empty-hint">正在汇总本地日志...</div>';
+      return;
+    }
+    $("usage-win-calls").textContent = String(win.calls || 0);
+    $("usage-win-convs").textContent = String(win.active_convs || 0);
+    $("usage-win-hit").textContent = `${win.cache_hit_rate || 0}%`;
+    $("usage-win-out").textContent = fmtTokens(win.output_tokens);
+
+    const models = win.by_model || [];
+    if (!models.length) {
+      listEl.innerHTML = '<div class="empty-hint">该时间窗口内暂无本地调用记录</div>';
+      return;
+    }
+    const maxCalls = Math.max(1, ...models.map((m) => Number(m.calls || 0)));
+    listEl.innerHTML = models
+      .map((m) => {
+        const w = Math.max(6, Math.round((Number(m.calls || 0) * 100) / maxCalls));
+        return (
+          `<div class="usage-model-item">` +
+          `<div class="usage-model-row">` +
+          `<span class="usage-model-name">${escHtml(m.label || m.model)}</span>` +
+          `<span class="usage-model-nums">${m.calls} 步 | 输出 ${fmtTokens(m.output_tokens)} | 缓存 ${m.cache_hit_rate || 0}%</span>` +
+          `</div>` +
+          `<div class="usage-model-bar"><i style="width:${w}%"></i></div>` +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
+  async function openUsageModal() {
+    const modal = $("usage-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    renderUsageContextSection();
+    renderUsageWindowSection();
+    try {
+      usageState.summary = await api("/api/usage/summary");
+      renderUsageWindowSection();
+    } catch (err) {
+      const listEl = $("usage-model-list");
+      if (listEl) listEl.innerHTML = `<div class="empty-hint">加载失败：${escHtml(err.message || err)}</div>`;
+    }
+  }
+
+  function closeUsageModal() {
+    const modal = $("usage-modal");
+    if (modal) modal.classList.add("hidden");
+  }
+
+  if ($("context-pill-btn")) $("context-pill-btn").addEventListener("click", openUsageModal);
+  if ($("close-usage-btn")) $("close-usage-btn").addEventListener("click", closeUsageModal);
+  if ($("usage-modal")) $("usage-modal").addEventListener("click", (e) => { if (e.target === $("usage-modal")) closeUsageModal(); });
+  document.querySelectorAll(".usage-tab").forEach((b) => {
+    b.addEventListener("click", () => {
+      usageState.windowKey = b.dataset.usageWin || "5h";
+      renderUsageWindowSection();
+    });
+  });
+  if ($("usage-compact-btn")) {
+    $("usage-compact-btn").addEventListener("click", () => {
+      closeUsageModal();
+      const inp = $("prompt-input");
+      if (inp && !inp.disabled) {
+        inp.value = "/compact";
+        inp.focus();
+        syncSendReady();
+        showToast("已填入 /compact，点击发送即可压缩上下文");
       }
     });
   }

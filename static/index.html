@@ -9,12 +9,12 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
   <title>Antigravity 极速控制台</title>
-  <link rel="manifest" href="/manifest.json?v=38" />
+  <link rel="manifest" href="/manifest.json?v=39" />
   <link rel="icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="shortcut icon" type="image/png" href="/static/icon.png?v=11" />
   <link rel="apple-touch-icon" sizes="512x512" href="/static/apple-touch-icon.png?v=13" />
   <script>(function(){try{var t=localStorage.getItem("agy_theme");var sysD=matchMedia("(prefers-color-scheme: dark)").matches;var isManual=t==="light"||t==="dark";var d=isManual?(t==="dark"):sysD;var c=d?"#0b0d12":"#ffffff";if(isManual){document.documentElement.setAttribute("data-theme",t);var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){ms[i].removeAttribute("media");ms[i].setAttribute("content",c);}}else{document.documentElement.removeAttribute("data-theme");}document.documentElement.style.colorScheme=isManual?(d?"dark":"light"):"light dark";document.documentElement.style.backgroundColor=c;}catch(e){}})();</script>
-  <link rel="stylesheet" href="/static/style.css?v=38" />
+  <link rel="stylesheet" href="/static/style.css?v=39" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast -->
@@ -116,6 +116,13 @@
           <div id="active-meta" class="topbar-meta">实时同步本地 Antigravity 2.0 桌面端</div>
         </div>
         <div class="topbar-actions">
+          <button id="context-pill-btn" class="ctx-pill-btn" title="查看当前上下文占用与本地用量统计" aria-label="上下文与用量统计">
+            <svg class="ctx-ring" width="15" height="15" viewBox="0 0 20 20" aria-hidden="true">
+              <circle class="ctx-ring-bg" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" />
+              <circle id="ctx-ring-fg" class="ctx-ring-fg" cx="10" cy="10" r="7.5" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="47.12" stroke-dashoffset="47.12" transform="rotate(-90 10 10)" />
+            </svg>
+            <span id="ctx-pill-text" class="ctx-pill-text">用量</span>
+          </button>
           <button id="artifacts-btn" class="pill-btn hidden" title="查看本会话产物文档">
             <span>产物</span>
             <span id="artifacts-count" class="pill-count">0</span>
@@ -367,12 +374,71 @@
     </div>
   </div>
 
+  <!-- 上下文窗口与本机用量统计弹窗 -->
+  <div id="usage-modal" class="modal hidden">
+    <div class="modal-card modal-usage">
+      <div class="modal-header">
+        <div>
+          <h3>上下文与本地用量</h3>
+          <p class="modal-sub">基于本机离线会话日志实时统计，零外部请求</p>
+        </div>
+        <button id="close-usage-btn" class="icon-btn" aria-label="关闭">&times;</button>
+      </div>
+      <div class="usage-body">
+        <section id="usage-ctx-section" class="usage-section">
+          <div class="usage-sec-head">
+            <span class="usage-sec-title">当前会话上下文</span>
+            <span id="usage-ctx-model" class="usage-model-tag"></span>
+          </div>
+          <div class="usage-bar-row">
+            <div class="usage-bar-track"><div id="usage-ctx-bar" class="usage-bar-fill"></div></div>
+            <span id="usage-ctx-pct" class="usage-bar-pct">0%</span>
+          </div>
+          <div class="usage-bar-sub">
+            <span id="usage-ctx-detail">暂无上下文统计</span>
+            <button type="button" id="usage-compact-btn" class="usage-compact-btn hidden">填入 /compact</button>
+          </div>
+          <div class="usage-kpi-grid">
+            <div class="usage-kpi"><span class="usage-kpi-label">缓存命中率</span><strong id="usage-kpi-hit">-</strong></div>
+            <div class="usage-kpi"><span class="usage-kpi-label">调用步数</span><strong id="usage-kpi-calls">0</strong></div>
+            <div class="usage-kpi"><span class="usage-kpi-label">新增输入</span><strong id="usage-kpi-in">0</strong></div>
+            <div class="usage-kpi"><span class="usage-kpi-label">模型输出</span><strong id="usage-kpi-out">0</strong></div>
+          </div>
+        </section>
+
+        <section class="usage-section">
+          <div class="usage-sec-head">
+            <span class="usage-sec-title">本机近期消耗</span>
+            <div class="usage-tabs" role="tablist">
+              <button type="button" class="usage-tab active" data-usage-win="5h">近 5 小时</button>
+              <button type="button" class="usage-tab" data-usage-win="today">今日</button>
+              <button type="button" class="usage-tab" data-usage-win="7d">近 7 天</button>
+            </div>
+          </div>
+          <div id="usage-win-kpis" class="usage-kpi-grid">
+            <div class="usage-kpi"><span class="usage-kpi-label">调用步数</span><strong id="usage-win-calls">-</strong></div>
+            <div class="usage-kpi"><span class="usage-kpi-label">活跃会话</span><strong id="usage-win-convs">-</strong></div>
+            <div class="usage-kpi"><span class="usage-kpi-label">缓存命中率</span><strong id="usage-win-hit">-</strong></div>
+            <div class="usage-kpi"><span class="usage-kpi-label">总输出</span><strong id="usage-win-out">-</strong></div>
+          </div>
+          <div id="usage-model-list" class="usage-model-list">
+            <div class="empty-hint">正在汇总本地日志...</div>
+          </div>
+        </section>
+
+        <div class="usage-note">
+          纯本地离线日志统计（不向外部发送请求，无封号风险）。官方账户剩余额度与重置时间请在桌面端 <strong>Models &amp; Usage</strong> 中查看。
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 图片大图预览灯箱 -->
   <div id="img-lightbox" class="img-lightbox hidden" title="点击关闭">
     <img id="lightbox-img" alt="附件预览" />
   </div>
 
-  <script src="/static/qr.js?v=38"></script>
-  <script src="/static/app.js?v=38"></script>
+  <script src="/static/qr.js?v=39"></script>
+  <script src="/static/app.js?v=39"></script>
 </body>
 </html>

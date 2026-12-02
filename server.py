@@ -1858,6 +1858,13 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
     active_bg_tasks = 0
     pending_tool_count = 0
     received_tool_results = 0
+    usage_total_in = 0
+    usage_total_cache = 0
+    usage_total_out = 0
+    usage_calls = 0
+    usage_last_in = 0
+    usage_last_cache = 0
+    usage_last_out = 0
     pending_question_idx: Optional[int] = None
     last_planner_ts = ""
     last_event_ts = ""
@@ -2007,6 +2014,17 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                     rec_model = str(rec.get("model") or "").strip()
                     if rec_model:
                         last_model = rec_model
+                    in_tok = int(rec.get("input_tokens") or 0)
+                    cache_tok = int(rec.get("cache_read_tokens") or 0)
+                    out_tok = int(rec.get("output_tokens") or 0)
+                    if in_tok > 0 or cache_tok > 0 or out_tok > 0:
+                        usage_total_in += max(0, in_tok)
+                        usage_total_cache += max(0, cache_tok)
+                        usage_total_out += max(0, out_tok)
+                        usage_calls += 1
+                        usage_last_in = max(0, in_tok)
+                        usage_last_cache = max(0, cache_tok)
+                        usage_last_out = max(0, out_tok)
 
                     step_focus = ""
                     real_tools: list[dict[str, Any]] = []
@@ -2221,6 +2239,15 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
         "last_model": last_model,
         "fallback_title": fallback_title,
         "file_mtime": f_mtime,
+        "usage": {
+            "total_input": usage_total_in,
+            "total_cache_read": usage_total_cache,
+            "total_output": usage_total_out,
+            "total_calls": usage_calls,
+            "last_input": usage_last_in,
+            "last_cache_read": usage_last_cache,
+            "last_output": usage_last_out,
+        },
     }
     with _TRANSCRIPT_CACHE_LOCK:
         _TRANSCRIPT_CACHE[conv_id] = (f_mtime_ns, f_size, parsed_raw)
@@ -2228,6 +2255,212 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
         while len(_TRANSCRIPT_CACHE) > MAX_TRANSCRIPT_CACHE:
             _TRANSCRIPT_CACHE.popitem(last=False)
     return parsed_raw
+
+
+def _estimate_context_window(model_id: str, current_tokens: int = 0) -> int:
+    """按模型家族估算上下文窗口上限，并在实测超出基线时平滑自适应。"""
+    low = str(model_id or "").lower()
+    if any(k in low for k in ("gemini", "neon", "carbon", "hydrogen", "pro", "flash")):
+        win = 1_000_000
+    elif any(k in low for k in ("claude", "sonnet", "opus", "haiku")):
+        win = 200_000
+    elif any(k in low for k in ("gpt", "codex", "o1", "o3", "o4")):
+        win = 200_000
+    else:
+        win = 200_000
+    if current_tokens > win:
+        win = 1_000_000 if current_tokens <= 1_000_000 else 2_000_000
+    return win
+
+
+def _build_context_usage(raw_usage: dict[str, int] | None, model_id: str) -> dict[str, Any]:
+    u = raw_usage or {}
+    last_in = int(u.get("last_input") or 0)
+    last_cache = int(u.get("last_cache_read") or 0)
+    last_out = int(u.get("last_output") or 0)
+    total_in = int(u.get("total_input") or 0)
+    total_cache = int(u.get("total_cache_read") or 0)
+    total_out = int(u.get("total_output") or 0)
+    calls = int(u.get("total_calls") or 0)
+    ctx_tokens = last_in + last_cache + last_out
+    win = _estimate_context_window(model_id, ctx_tokens)
+    pct = round(min(100.0, (ctx_tokens * 100.0) / win), 1) if win > 0 and ctx_tokens > 0 else 0.0
+    total_prompt = total_in + total_cache
+    hit_rate = round((total_cache * 100.0) / total_prompt, 1) if total_prompt > 0 else 0.0
+    last_prompt = last_in + last_cache
+    last_hit = round((last_cache * 100.0) / last_prompt, 1) if last_prompt > 0 else 0.0
+    return {
+        "context_tokens": ctx_tokens,
+        "context_window": win,
+        "context_pct": pct,
+        "last_input": last_in,
+        "last_cache_read": last_cache,
+        "last_output": last_out,
+        "last_cache_hit_rate": last_hit,
+        "total_input": total_in,
+        "total_cache_read": total_cache,
+        "total_output": total_out,
+        "total_calls": calls,
+        "cache_hit_rate": hit_rate,
+        "model_label": resolve_model_label(model_id),
+        "suggest_compact": bool(pct >= 50.0 or ctx_tokens >= 300_000),
+    }
+
+
+_USAGE_FILE_CACHE_LOCK = threading.Lock()
+_USAGE_FILE_CACHE: dict[str, tuple[int, int, list[tuple[float, str, int, int, int]]]] = {}
+_USAGE_SUMMARY_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+
+
+def _parse_iso_ts_fast(s: str) -> float:
+    if not s:
+        return 0.0
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _read_usage_events_cached(tpath: Path) -> list[tuple[float, str, int, int, int]]:
+    """按 (mtime_ns, size) 缓存单个日志文件的精简 Token 消耗事件列表。"""
+    key = str(tpath)
+    try:
+        st = tpath.stat()
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return []
+    with _USAGE_FILE_CACHE_LOCK:
+        hit = _USAGE_FILE_CACHE.get(key)
+        if hit and hit[0] == sig[0] and hit[1] == sig[1]:
+            return hit[2]
+
+    events: list[tuple[float, str, int, int, int]] = []
+    try:
+        with open(tpath, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"PLANNER_RESPONSE"' not in line or '"input_tokens"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "PLANNER_RESPONSE":
+                    continue
+                in_t = max(0, int(rec.get("input_tokens") or 0))
+                ca_t = max(0, int(rec.get("cache_read_tokens") or 0))
+                ou_t = max(0, int(rec.get("output_tokens") or 0))
+                if in_t == 0 and ca_t == 0 and ou_t == 0:
+                    continue
+                ts = _parse_iso_ts_fast(str(rec.get("created_at") or ""))
+                if ts <= 0:
+                    ts = float(st.st_mtime)
+                model = str(rec.get("model") or "").strip() or "unknown"
+                events.append((ts, model, in_t, ca_t, ou_t))
+    except OSError:
+        return []
+
+    with _USAGE_FILE_CACHE_LOCK:
+        if len(_USAGE_FILE_CACHE) > 400:
+            _USAGE_FILE_CACHE.clear()
+        _USAGE_FILE_CACHE[key] = (sig[0], sig[1], events)
+    return events
+
+
+def get_local_usage_summary() -> dict[str, Any]:
+    """离线聚合近 5 小时 / 今日 / 近 7 天本机会话 Token 消耗（0 外部请求，20s 缓存）。"""
+    global _USAGE_SUMMARY_CACHE
+    now = time.time()
+    with _USAGE_FILE_CACHE_LOCK:
+        ts_c, cached = _USAGE_SUMMARY_CACHE
+        if cached and (now - ts_c) < 20.0:
+            return cached
+
+    local_now = datetime.now()
+    today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    cutoffs = {
+        "5h": now - 5 * 3600,
+        "today": today_start,
+        "7d": now - 7 * 86400,
+    }
+    oldest_cut = min(cutoffs.values())
+
+    def _new_bucket() -> dict[str, Any]:
+        return {
+            "calls": 0,
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "convs": set(),
+            "models": {},
+        }
+
+    buckets = {k: _new_bucket() for k in cutoffs}
+    if BRAIN_DIR.is_dir():
+        try:
+            for cdir in BRAIN_DIR.iterdir():
+                if not cdir.is_dir() or cdir.is_symlink() or not UUID_RE.match(cdir.name):
+                    continue
+                tpath = cdir / ".system_generated" / "logs" / "transcript_full.jsonl"
+                if not tpath.is_file() or tpath.is_symlink():
+                    continue
+                try:
+                    if tpath.stat().st_mtime < oldest_cut:
+                        continue
+                except OSError:
+                    continue
+                for ts, model, in_t, ca_t, ou_t in _read_usage_events_cached(tpath):
+                    if ts < oldest_cut:
+                        continue
+                    for wkey, cut in cutoffs.items():
+                        if ts >= cut:
+                            b = buckets[wkey]
+                            b["calls"] += 1
+                            b["input_tokens"] += in_t
+                            b["cache_read_tokens"] += ca_t
+                            b["output_tokens"] += ou_t
+                            b["convs"].add(cdir.name)
+                            m_stat = b["models"].get(model)
+                            if m_stat is None:
+                                m_stat = {"model": model, "label": resolve_model_label(model), "calls": 0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
+                                b["models"][model] = m_stat
+                            m_stat["calls"] += 1
+                            m_stat["input_tokens"] += in_t
+                            m_stat["cache_read_tokens"] += ca_t
+                            m_stat["output_tokens"] += ou_t
+        except OSError:
+            pass
+
+    windows_out: dict[str, Any] = {}
+    for wkey, b in buckets.items():
+        prompt_sum = b["input_tokens"] + b["cache_read_tokens"]
+        hit_rate = round((b["cache_read_tokens"] * 100.0) / prompt_sum, 1) if prompt_sum > 0 else 0.0
+        models_sorted = sorted(
+            b["models"].values(),
+            key=lambda x: (x["calls"], x["output_tokens"] + x["input_tokens"]),
+            reverse=True,
+        )[:8]
+        for m in models_sorted:
+            mp = m["input_tokens"] + m["cache_read_tokens"]
+            m["cache_hit_rate"] = round((m["cache_read_tokens"] * 100.0) / mp, 1) if mp > 0 else 0.0
+        windows_out[wkey] = {
+            "calls": b["calls"],
+            "input_tokens": b["input_tokens"],
+            "cache_read_tokens": b["cache_read_tokens"],
+            "output_tokens": b["output_tokens"],
+            "total_tokens": b["input_tokens"] + b["cache_read_tokens"] + b["output_tokens"],
+            "cache_hit_rate": hit_rate,
+            "active_convs": len(b["convs"]),
+            "by_model": models_sorted,
+        }
+
+    result = {
+        "updated_at": int(now),
+        "account_quota_available": False,
+        "windows": windows_out,
+    }
+    with _USAGE_FILE_CACHE_LOCK:
+        _USAGE_SUMMARY_CACHE = (now, result)
+    return result
 
 
 def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]:
@@ -2281,6 +2514,7 @@ def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]
             "has_more": False,
             "remaining_count": 0,
             "tail": eff_tail,
+            "context_usage": _build_context_usage(None, ""),
         }
 
     raw = _parse_transcript_raw(conv_id, tpath)
@@ -2387,6 +2621,7 @@ def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]
         "has_more": remaining > 0,
         "remaining_count": remaining,
         "tail": eff_tail,
+        "context_usage": _build_context_usage(raw.get("usage"), last_model),
     }
 
 
@@ -3533,6 +3768,10 @@ def make_handler(
             if path == "/api/models":
                 models_list, is_loading = get_available_models_with_meta()
                 self._send_json(200, {"models": models_list, "loading": is_loading})
+                return
+
+            if path == "/api/usage/summary":
+                self._send_json(200, get_local_usage_summary())
                 return
 
             if path == "/api/push/config":

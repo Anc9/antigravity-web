@@ -26,7 +26,7 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 - **1:1 Desktop Sync & Live Streaming**
   - Organizes conversations by **Projects** and **Standalone Sessions** (synced directly with `~/.gemini/config/projects/*.json` and Antigravity `ConversationService`), automatically filtering out internal subagents.
   - Supports creating, pinning, archiving, and searching conversations, plus browsing generated **Artifacts**.
-  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, and interactive `ask_question` cards (single/multi-select and custom replies).
+  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), and a live **Context & Local Usage** pill (context window usage ring, prompt cache hit rate, and offline 5h / today / 7d token breakdown with one-click `/compact` fill).
 - **Model Picker & Remote Read-Only Workspace**
   - Discovers local `agy` models asynchronously with disk caching, grouped cleanly by model family and reasoning tier.
   - Read-only remote file browser (sortable by modified time or name), syntax-highlighted file preview, per-file diff patch viewer, and client-side image compression / attachment upload.
