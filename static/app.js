@@ -176,47 +176,124 @@
   });
 
   // --- Toast 轻提示 ---
-  function showToast(msg) {
+  function showToast(msg, duration = 2000) {
     const el = $("toast");
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2000);
+    state.toastTimer = setTimeout(() => el.classList.add("hidden"), duration);
   }
 
-  // --- 主题切换（销毁重建 meta[name="theme-color"] + 同步 color-scheme 与实色背景，强制 iOS Safari / PWA 状态栏即刻变色） ---
-  function syncThemeColor() {
-    const attr = document.documentElement.getAttribute("data-theme");
-    const isDark = attr ? attr === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const color = isDark ? "#0b0d12" : "#ffffff";
-    const scheme = isDark ? "dark" : "light";
+  // --- 主题三态切换（跟随系统 auto ↔ 浅色 light ↔ 深色 dark）与双 media 状态栏同步 ---
+  const THEME_ICONS = {
+    auto: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>',
+    light: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+    dark: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+  };
+  const THEME_TITLES = {
+    auto: "主题：跟随系统（点击切浅色）",
+    light: "主题：浅色模式（点击切深色）",
+    dark: "主题：深色模式（点击恢复跟随系统）",
+  };
+  const THEME_CYCLE = { auto: "light", light: "dark", dark: "auto" };
+  const darkMql = window.matchMedia("(prefers-color-scheme: dark)");
 
-    document.documentElement.style.colorScheme = scheme;
+  function getThemeMode() {
+    const attr = document.documentElement.getAttribute("data-theme");
+    return attr === "light" || attr === "dark" ? attr : "auto";
+  }
+
+  function hasStandardDualThemeMeta() {
+    const metas = Array.from(document.querySelectorAll('meta[name="theme-color"]'));
+    if (metas.length !== 2) return false;
+    const hasLight = metas.some(
+      (m) => m.getAttribute("media") === "(prefers-color-scheme: light)" && m.getAttribute("content") === "#ffffff"
+    );
+    const hasDark = metas.some(
+      (m) => m.getAttribute("media") === "(prefers-color-scheme: dark)" && m.getAttribute("content") === "#0b0d12"
+    );
+    return hasLight && hasDark;
+  }
+
+  function syncThemeColor(forceMetaRebuild = true) {
+    const mode = getThemeMode();
+    const isDark = mode === "auto" ? darkMql.matches : mode === "dark";
+    const color = isDark ? "#0b0d12" : "#ffffff";
+
+    document.documentElement.style.colorScheme = mode === "auto" ? "light dark" : (isDark ? "dark" : "light");
     document.documentElement.style.backgroundColor = color;
     if (document.body) document.body.style.backgroundColor = color;
 
-    // iOS Safari / WebKit 对已有 theme-color meta 仅改 content 属性常不重采样，必须移除后重新插入新节点
+    const btn = $("theme-btn");
+    if (btn) {
+      btn.dataset.mode = mode;
+      btn.innerHTML = THEME_ICONS[mode];
+      btn.title = THEME_TITLES[mode];
+      btn.setAttribute("aria-label", THEME_TITLES[mode]);
+    }
+
+    if (mode === "auto") {
+      // 跟随系统态保留/恢复标准双 media 标签，确保 iOS Standalone PWA 顶栏与系统深浅色原生联动
+      if (!hasStandardDualThemeMeta() || forceMetaRebuild) {
+        document.querySelectorAll('meta[name="theme-color"]').forEach((node) => node.remove());
+        const lightMeta = document.createElement("meta");
+        lightMeta.name = "theme-color";
+        lightMeta.media = "(prefers-color-scheme: light)";
+        lightMeta.content = "#ffffff";
+        const darkMeta = document.createElement("meta");
+        darkMeta.name = "theme-color";
+        darkMeta.media = "(prefers-color-scheme: dark)";
+        darkMeta.content = "#0b0d12";
+        document.head.appendChild(lightMeta);
+        document.head.appendChild(darkMeta);
+      }
+      return;
+    }
+
+    // 手动固定主题时销毁重建单条实色 meta，兼顾 Safari 与桌面浏览器顶栏即时变色
     document.querySelectorAll('meta[name="theme-color"]').forEach((node) => node.remove());
     const nextMeta = document.createElement("meta");
-    nextMeta.id = "meta-theme-color";
     nextMeta.name = "theme-color";
     nextMeta.content = color;
     document.head.appendChild(nextMeta);
   }
+
   const savedTheme = localStorage.getItem("agy_theme");
-  if (savedTheme) document.documentElement.setAttribute("data-theme", savedTheme);
-  syncThemeColor();
-  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeColor);
+  if (savedTheme === "light" || savedTheme === "dark") {
+    document.documentElement.setAttribute("data-theme", savedTheme);
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+  }
+  // 首次初始化不无谓破坏静态双 media meta
+  syncThemeColor(false);
+  if (darkMql.addEventListener) {
+    darkMql.addEventListener("change", () => syncThemeColor(false));
+  } else if (darkMql.addListener) {
+    darkMql.addListener(() => syncThemeColor(false));
+  }
+
   $("theme-btn").addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme") ||
-      (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem("agy_theme", next);
-    syncThemeColor();
-    // 下一帧补一次轻触发，确保部分 iOS WebKit 版本完成顶栏重绘
-    requestAnimationFrame(() => syncThemeColor());
-    showToast(next === "dark" ? "已切换深色主题" : "已切换浅色主题");
+    const curMode = getThemeMode();
+    const nextMode = THEME_CYCLE[curMode] || "auto";
+    if (nextMode === "auto") {
+      document.documentElement.removeAttribute("data-theme");
+      localStorage.removeItem("agy_theme");
+      syncThemeColor(true);
+      showToast("已恢复跟随系统主题（状态栏自动同步）", 2600);
+      return;
+    }
+    document.documentElement.setAttribute("data-theme", nextMode);
+    localStorage.setItem("agy_theme", nextMode);
+    syncThemeColor(true);
+    // 下一帧补一次轻触发，确保 Safari 标签页顶栏即时重绘
+    requestAnimationFrame(() => syncThemeColor(true));
+    const oppositeToSystem = (nextMode === "dark") !== darkMql.matches;
+    if (isIOS && isStandalone && oppositeToSystem) {
+      const label = nextMode === "dark" ? "深色" : "浅色";
+      showToast(`已切换${label}主题（iOS 主屏幕顶栏随系统外观，再点可跟随系统）`, 3600);
+    } else {
+      showToast(nextMode === "dark" ? "已切换深色主题" : "已切换浅色主题");
+    }
   });
 
   // --- 侧边栏抽屉（支持点击 + 移动端原生跟手右滑拉出 / 左滑收起） ---
