@@ -8,11 +8,13 @@ sidecar.json
 bin/
 *.exe
 
-# Python 缓存与运行数据
+# Runtime data & caches / Python 缓存与运行数据
 __pycache__/
 *.py[cod]
 .venv/
 data/
+generated_token.txt
+models_cache.json
 *.log
 tunnel_url.txt
 

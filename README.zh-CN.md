@@ -1,0 +1,140 @@
+# Antigravity Web
+
+[English](README.md) | **简体中文**
+
+轻量、极速、零第三方依赖的 **Google Antigravity 2.0** 本地 Web / 手机 PWA 远程控制台 Sidecar。
+
+完全基于 Python 标准库与原生前端实现（无任何外部 CDN），直接挂载为 Antigravity 2.0 原生 Sidecar：本机与局域网即开即用，亦可配合 Cloudflare Tunnel 或 Tailscale，在手机端随时随地无缝续聊电脑上的桌面端会话。
+
+---
+
+## 核心特性
+
+- **零依赖与毫秒级切会话**
+  - 后端 100% 使用 Python 3.10+ 标准库，前端零外部 CDN，内置 Markdown 渲染与离线语法高亮。
+  - 后端内置会话 LRU 解析缓存、自动 Gzip 压缩与首屏尾部切片（`?tail=40`），配合前端内存缓存，超大历史会话亦可瞬间切换。
+- **与桌面端 1:1 同步与实时流**
+  - 直接对接 `~/.gemini/config/projects/*.json` 与 `ConversationService`，按 **项目列表 + 独立会话** 紧凑分组，自动过滤内部子代理。
+  - 支持新建、置顶、归档、搜索会话以及在线预览会话产物文档（Artifacts）。
+  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计，并完整支持交互式提问卡片（`ask_question` 单选/多选与自定义回复）。
+- **模型档位选择与远程只读文件工作台**
+  - 异步发现并持久化缓存本地 `agy` 可用模型，按模型家族与思考档位紧凑分组切换。
+  - 支持受限授权目录的远程文件浏览（按修改时间 / 名称排序）、语法高亮只读预览、Diff 补丁按文件查看，以及客户端图片压缩与附件上传。
+- **类原生移动端 PWA 与自适应主题**
+  - 支持 **跟随系统 / 浅色 / 深色** 三态循环切换，适配全手势右滑/左滑抽屉、虚拟键盘弹起底锚跟随以及 iOS 主屏幕沉浸式全屏 PWA 模式。
+- **默认安全边界**
+  - 默认仅绑定 `127.0.0.1` 回环地址。
+  - 服务端可撤销随机会话表（30 天过期、退出即刻吊销、HTTPS 下自动 `Secure` Cookie）、写操作严格校验 `Origin` 与 `X-CSRF-Token` 及原子防爆破限流。
+  - 远程文件访问严格限定在 Antigravity 已配置的项目目录与 `WEB_EXTRA_SHORTCUTS` 显式授权范围内，阻断符号链接逃逸、UNC 路径及非图像文件同源 XSS。
+
+---
+
+## 环境要求
+
+- **Google Antigravity 2.0** 桌面端
+- **Python 3.10+**（无需安装任何第三方依赖包）
+
+---
+
+## 快速开始
+
+### 1. 安装为 Antigravity 2.0 Sidecar
+
+**Windows（PowerShell）：**
+
+```powershell
+git clone https://github.com/Anc9/antigravity-web.git
+cd antigravity-web
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+**macOS / Linux：**
+
+```bash
+git clone https://github.com/Anc9/antigravity-web.git
+cd antigravity-web
+chmod +x install.sh && ./install.sh
+```
+
+安装脚本会将程序部署至 `~/.gemini/config/sidecars/antigravity-web/`，自动生成适配本机 Python 路径的 `sidecar.json`，并在首次安装时生成包含高熵随机口令的 `.env`（重复运行升级时不会覆盖已有 `.env` 与 `sidecar.json`）。
+
+### 2. 在桌面端启用
+
+1. 打开 **Google Antigravity 2.0** 桌面端；
+2. 访问 `sidecar://dashboard`；
+3. 开启 **`Antigravity Web`**；
+4. 浏览器打开 `http://127.0.0.1:18788`，输入 `.env` 中的 `WEB_ACCESS_TOKEN` 即可登录。
+
+---
+
+## 配置说明（`.env`）
+
+完整模板见 [.env.example](.env.example)：
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `WEB_HOST` | `127.0.0.1` | 监听地址；建议保持本机回环，远程访问通过 HTTPS 隧道或反代接入 |
+| `WEB_PORT` | `18788` | 本地 HTTP 服务端口 |
+| `WEB_ACCESS_TOKEN` | 自动随机生成 | 登录口令（至少 10 位）；留空时自动生成并写入受限文件 `data/generated_token.txt` |
+| `WEB_EXTRA_SHORTCUTS` | *（空）* | 显式授权给远程文件浏览器的额外只读目录，多个路径用英文分号 `;` 分隔 |
+| `WEB_ENABLE_TUNNEL` | `false` | 是否由 Sidecar 自动托管本机 `cloudflared` 进程（退出时自动回收） |
+| `CLOUDFLARE_TUNNEL_TOKEN` | *（空）* | Cloudflare Named Tunnel Token（经环境变量传入，完整支持 SSE）；留空走 Quick Tunnel 时前端自动降级为自适应轮询 |
+| `WEB_LOG_LEVEL` | `INFO` | 日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR`） |
+
+---
+
+## 移动端远程访问（可选）
+
+本仓库不包含任何预置域名、隧道 Token 或二进制程序，可按需通过任意 HTTPS 隧道或反代指向 `http://127.0.0.1:18788`。
+
+### 方案 A：Cloudflare Named Tunnel（推荐）
+
+1. 在 Cloudflare Zero Trust 控制台进入 **Networks → Tunnels → Create a tunnel (Cloudflared)**；
+2. 在 **Published application routes** 中将自定义子域名（如 `antigravity.example.com`）指向 `http://127.0.0.1:18788`；
+3. 将对应平台的 `cloudflared` 放入系统 `PATH`（或放置于 `<sidecar目录>/bin/cloudflared[.exe]`）；
+4. 在本地 `.env` 中填入：
+   ```dotenv
+   WEB_ENABLE_TUNNEL=true
+   CLOUDFLARE_TUNNEL_TOKEN=<你的_Tunnel_Token>
+   ```
+5. 在 `sidecar://dashboard` 重启 `Antigravity Web` 即可常驻托管；
+6. 手机 Safari / Chrome 打开你的域名登录后，点击分享菜单选择 **「添加到主屏幕」**，即可获得类原生全屏 PWA 体验。
+
+### 方案 B：Tailscale / 内网 HTTPS 反代
+
+无需公网域名时，推荐使用 `tailscale serve` 或内网 HTTPS 反向代理转发至 `http://127.0.0.1:18788`，不建议在不可信局域网以明文 HTTP 直接绑定 `0.0.0.0`。
+
+---
+
+## 目录结构
+
+```text
+antigravity-web/
+├── server.py                # 纯标准库 HTTP/SSE 后端与 Antigravity 桥接
+├── static/
+│   ├── index.html           # PWA 单页入口
+│   ├── style.css            # 双主题 UI 与移动端安全区样式
+│   ├── app.js               # 前端交互、实时流、离线高亮与文件预览
+│   ├── manifest.json        # PWA 清单
+│   ├── icon.png             # 浏览器标签页图标
+│   ├── apple-touch-icon.png # iOS 主屏幕图标
+│   └── icon.svg             # 兜底矢量图标
+├── .env.example             # 配置模板（不含敏感信息）
+├── sidecar.example.json     # Sidecar 配置模板
+├── install.ps1              # Windows 一键安装脚本
+├── install.sh               # macOS / Linux 一键安装脚本
+├── README.md                # 英文说明文档
+├── README.zh-CN.md          # 中文说明文档
+└── LICENSE                  # MIT 开源协议
+```
+
+---
+
+## 安全建议
+
+- 请在 `.env` 中配置足够复杂的 `WEB_ACCESS_TOKEN`，切勿将 `.env`、`sidecar.json` 或 `data/` 提交至任何代码仓库。
+- 若通过 Cloudflare Tunnel 暴露至公网，建议在 Cloudflare Zero Trust 中叠加 **Cloudflare Access** 认证策略提供双重保护。
+
+## 开源协议
+
+[MIT](LICENSE)
