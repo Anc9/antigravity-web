@@ -12,9 +12,14 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import secrets
+import shutil
 import socket
+import ssl
 import struct
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -524,6 +529,76 @@ def load_or_create_vapid_keys(
     }
 
 
+def _send_via_system_curl(
+    endpoint: str,
+    body: bytes,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[bool, int, str]:
+    """当独立 Python 的 OpenSSL 缺少系统 AIA 中级证书（如 Apple Push）时，走系统原生 curl 严格校验证书投递。"""
+    curl_bin = shutil.which("curl.exe") or shutil.which("curl")
+    if not curl_bin:
+        return False, 0, "未找到系统 curl，无法回退系统证书库"
+    cfg_path: str | None = None
+    body_path: str | None = None
+    try:
+        fd_b, body_path = tempfile.mkstemp(prefix="agypush_b_", suffix=".bin")
+        with os.fdopen(fd_b, "wb") as fb:
+            fb.write(body)
+        fd_c, cfg_path = tempfile.mkstemp(prefix="agypush_c_", suffix=".cfg")
+        with os.fdopen(fd_c, "w", encoding="utf-8") as fc:
+            # 通过受限临时 config 文件传递 URL 与 VAPID Header，避免暴露在进程命令行
+            def _esc(val: str) -> str:
+                return val.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "").replace("\n", "")
+
+            fc.write(f'url = "{_esc(endpoint)}"\n')
+            fc.write('request = "POST"\n')
+            for k, v in headers.items():
+                fc.write(f'header = "{_esc(k)}: {_esc(v)}"\n')
+            fc.write(f'data-binary = "@{_esc(body_path)}"\n')
+        try:
+            os.chmod(cfg_path, 0o600)
+            os.chmod(body_path, 0o600)
+        except OSError:
+            pass
+        proc = subprocess.run(
+            [
+                curl_bin,
+                "-sS",
+                "--max-time",
+                str(max(5, int(timeout))),
+                "--write-out",
+                "\n__HTTP_CODE__:%{http_code}",
+                "-K",
+                cfg_path,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout + 5.0,
+        )
+        out = proc.stdout or ""
+        marker = "\n__HTTP_CODE__:"
+        if marker in out:
+            resp_body, code_str = out.rsplit(marker, 1)
+            code = int(code_str.strip() or "0")
+            if 200 <= code < 300:
+                return True, code, "ok"
+            detail = resp_body.strip()[:300] or proc.stderr.strip()[:200] or f"HTTP {code}"
+            return False, code, detail
+        return False, 0, (proc.stderr or out or f"curl rc={proc.returncode}").strip()[:240]
+    except Exception as exc:
+        return False, 0, str(exc)
+    finally:
+        for p in (cfg_path, body_path):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
 def send_webpush(
     subscription: dict[str, Any],
     data: dict[str, Any],
@@ -550,18 +625,14 @@ def send_webpush(
         subject=str(vapid_keys.get("subject") or "mailto:antigravity-web@users.noreply.github.com"),
     )
 
-    req = urllib.request.Request(
-        endpoint,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": auth_hdr,
-            "Content-Encoding": "aes128gcm",
-            "Content-Type": "application/octet-stream",
-            "TTL": str(max(60, min(ttl, 86400))),
-            "Urgency": urgency,
-        },
-    )
+    headers = {
+        "Authorization": auth_hdr,
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream",
+        "TTL": str(max(60, min(ttl, 86400))),
+        "Urgency": urgency,
+    }
+    req = urllib.request.Request(endpoint, data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             code = getattr(resp, "status", 201)
@@ -573,6 +644,12 @@ def send_webpush(
         except Exception:
             pass
         return False, exc.code, err_body or f"HTTP {exc.code}"
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        is_ssl_cert_err = isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason)
+        if is_ssl_cert_err:
+            return _send_via_system_curl(endpoint, body, headers, timeout)
+        return False, 0, str(exc)
     except Exception as exc:
         return False, 0, str(exc)
 

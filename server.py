@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -779,6 +780,26 @@ def read_local_file(
 
 
 MAX_CONV_UPLOAD_QUOTA = 200 * 1024 * 1024  # 单会话累计上传配额 200 MB
+
+
+def _gunzip_limited(data: bytes, max_bytes: int) -> bytes:
+    """安全限额流式解压 gzip 数据，严防 Zip Bomb 内存耗尽。"""
+    if not data:
+        return b""
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = bytearray()
+    step = 65536
+    mv = memoryview(data)
+    for off in range(0, len(data), step):
+        chunk = decomp.decompress(mv[off : off + step], max_bytes - len(out) + 1)
+        out.extend(chunk)
+        if len(out) > max_bytes or decomp.unconsumed_tail:
+            raise OverflowError(f"解压后文件超过 {max_bytes // (1024 * 1024)} MB 限制")
+    tail = decomp.flush(max_bytes - len(out) + 1)
+    out.extend(tail)
+    if len(out) > max_bytes:
+        raise OverflowError(f"解压后文件超过 {max_bytes // (1024 * 1024)} MB 限制")
+    return bytes(out)
 
 
 def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[str, Any]:
@@ -2889,7 +2910,12 @@ class PushManager:
                                         conv_id=cid,
                                         tag=f"agy-q-{cid}",
                                     )
-                                    self._logger.info("已推送提问提醒 conv=%s sent=%s", cid[:8], res.get("sent"))
+                                    self._logger.info(
+                                        "已推送提问提醒 conv=%s sent=%s err=%s",
+                                        cid[:8],
+                                        res.get("sent"),
+                                        res.get("error") or "-",
+                                    )
                                 continue
 
                             # 事件 2：运行中任务执行完毕（RUNNING -> IDLE 且当前不在等待提问）
@@ -2902,7 +2928,12 @@ class PushManager:
                                         conv_id=cid,
                                         tag=f"agy-done-{cid}",
                                     )
-                                    self._logger.info("已推送完成提醒 conv=%s sent=%s", cid[:8], res.get("sent"))
+                                    self._logger.info(
+                                        "已推送完成提醒 conv=%s sent=%s err=%s",
+                                        cid[:8],
+                                        res.get("sent"),
+                                        res.get("error") or "-",
+                                    )
                 except Exception as exc:
                     self._logger.debug("后台推送监听周期异常: %s", exc)
 
@@ -3181,7 +3212,46 @@ def make_handler(
             except OSError:
                 self.close_connection = True
 
+        def _read_chunked_body(self, max_bytes: int) -> bytes:
+            """按 RFC 7230 读取 Transfer-Encoding: chunked 请求体，兼容 Cloudflare / 反代流式上传。"""
+            buf = bytearray()
+            while True:
+                size_line = self.rfile.readline(256)
+                if not size_line:
+                    raise EOFError("客户端提前断开，分块请求体不完整")
+                size_token = size_line.split(b";", 1)[0].strip()
+                try:
+                    chunk_len = int(size_token, 16)
+                except ValueError:
+                    raise ValueError("非法 chunked 分块长度")
+                if chunk_len < 0:
+                    raise ValueError("非法 chunked 分块长度")
+                if chunk_len == 0:
+                    # 消费尾随 trailer 头直至空行
+                    while True:
+                        trailer = self.rfile.readline(256)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if len(buf) + chunk_len > max_bytes:
+                    raise OverflowError("请求体超过大小限制")
+                rem = chunk_len
+                while rem > 0:
+                    part = self.rfile.read(min(65536, rem))
+                    if not part:
+                        raise EOFError("客户端提前断开，分块数据不完整")
+                    buf.extend(part)
+                    rem -= len(part)
+                # 消费每个分块末尾的 CRLF
+                crlf = self.rfile.read(2)
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("分块结尾格式异常")
+            return bytes(buf)
+
         def _read_exact_body(self, max_bytes: int) -> bytes:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                return self._read_chunked_body(max_bytes)
             try:
                 length = int(self.headers.get("Content-Length", "0") or "0")
             except ValueError:
@@ -3680,29 +3750,68 @@ def make_handler(
                 self._send_json(200 if res.get("ok") else 502, res)
                 return
 
-            # 原生二进制极速直传（避免 Base64 33% 膨胀，严格读满精确字节数）
+            # 原生二进制极速直传（支持 chunked 流式接收、X-Upload-Encoding: gzip 限额解压与 120s 大文件超时）
             m_up_raw = re.fullmatch(r"/api/conversations/([^/]+)/upload-raw", path)
             if m_up_raw:
                 cid = m_up_raw.group(1)
                 fname = urllib.parse.unquote(
                     (qs.get("filename") or [self.headers.get("X-Filename") or "upload.bin"])[0]
                 )
+                up_enc = (self.headers.get("X-Upload-Encoding") or "").strip().lower()
+                t0 = time.monotonic()
                 try:
-                    raw_bytes = self._read_exact_body(20 * 1024 * 1024)
+                    try:
+                        self.connection.settimeout(120.0)
+                    except OSError:
+                        pass
+                    wire_bytes = self._read_exact_body(20 * 1024 * 1024)
                 except OverflowError:
                     self._send_json(413, {"error": "单个文件不能超过 20 MB"}, close_conn=True)
                     return
-                except EOFError:
+                except (TimeoutError, socket.timeout):
+                    logger.warning("上传附件超时 conv=%s file=%s", cid[:8], fname[:60])
+                    self._send_json(408, {"error": "上传超时，请检查网络后重试"}, close_conn=True)
+                    return
+                except (EOFError, OSError):
                     self._send_json(400, {"error": "上传中断，文件不完整"}, close_conn=True)
                     return
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)}, close_conn=True)
                     return
-                if not raw_bytes:
+                finally:
+                    try:
+                        self.connection.settimeout(30.0)
+                    except OSError:
+                        pass
+                if not wire_bytes:
                     self._send_json(400, {"error": "文件内容为空"})
                     return
+                if up_enc == "gzip":
+                    try:
+                        raw_bytes = _gunzip_limited(wire_bytes, 20 * 1024 * 1024)
+                    except OverflowError as exc:
+                        self._send_json(413, {"error": str(exc)}, close_conn=True)
+                        return
+                    except Exception:
+                        self._send_json(400, {"error": "压缩文件解码失败，请重试"})
+                        return
+                elif up_enc:
+                    self._send_json(415, {"error": f"不支持的上传压缩编码: {up_enc}"})
+                    return
+                else:
+                    raw_bytes = wire_bytes
                 try:
                     saved = save_uploaded_bytes(cid, fname, raw_bytes)
+                    cost_ms = int((time.monotonic() - t0) * 1000)
+                    logger.info(
+                        "上传附件 ok conv=%s file=%s wire=%d saved=%d enc=%s ms=%d",
+                        cid[:8],
+                        saved.get("name", ""),
+                        len(wire_bytes),
+                        len(raw_bytes),
+                        up_enc or "raw",
+                        cost_ms,
+                    )
                     self._send_json(200, {"ok": True, "file": saved})
                 except PermissionError as exc:
                     self._send_json(403, {"error": str(exc)})

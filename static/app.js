@@ -2516,6 +2516,9 @@
         const [removed] = state.attachments.splice(idx, 1);
         if (removed) {
           removed.cancelled = true;
+          if (typeof removed.abortFn === "function") {
+            try { removed.abortFn(); } catch {}
+          }
           revokeBlobUrl(removed.previewUrl);
         }
         renderAttachments();
@@ -2621,8 +2624,71 @@
     }
   }
 
+  // 前端大文本原生 Gzip 极速预压缩（如 8.8MB HTML/JSON/日志可压缩 85%~93%，显著缩短跨境隧道上传耗时）
+  const TEXT_COMPRESS_EXT_RE = /\.(html?|css|m?js|cjs|tsx?|jsx|jsonc?|xml|svg|md|markdown|txt|csv|tsv|log|ya?ml|py|c|h|cpp|hpp|cc|go|rs|java|kt|sql|sh|bash|ps1|ini|toml|cfg|conf|diff|patch)$/i;
+  const TEXT_COMPRESS_MIME_RE = /^(text\/|application\/(json|xml|javascript|x-javascript|xhtml\+xml|sql|yaml|x-yaml))/i;
+
+  async function compressTextForUpload(file) {
+    if (typeof CompressionStream !== "function" || !file || typeof file.stream !== "function") {
+      return { blob: file, filename: file.name, compressed: false, encoding: "" };
+    }
+    if (file.size < 64 * 1024 || file.size > 20 * 1024 * 1024) {
+      return { blob: file, filename: file.name, compressed: false, encoding: "" };
+    }
+    const isText = TEXT_COMPRESS_MIME_RE.test(file.type || "") || TEXT_COMPRESS_EXT_RE.test(file.name || "");
+    if (!isText) {
+      return { blob: file, filename: file.name, compressed: false, encoding: "" };
+    }
+    try {
+      const gzStream = file.stream().pipeThrough(new CompressionStream("gzip"));
+      const gzBlob = await new Response(gzStream).blob();
+      if (gzBlob && gzBlob.size > 0 && gzBlob.size < file.size * 0.85) {
+        return { blob: gzBlob, filename: file.name, compressed: true, encoding: "gzip" };
+      }
+    } catch {}
+    return { blob: file, filename: file.name, compressed: false, encoding: "" };
+  }
+
+  function xhrUploadBlob(url, blob, headers, onProgress, bindAbort) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url, true);
+      xhr.withCredentials = true;
+      xhr.timeout = 150000;
+      Object.entries(headers || {}).forEach(([k, v]) => {
+        if (v) xhr.setRequestHeader(k, v);
+      });
+      if (typeof bindAbort === "function") {
+        bindAbort(() => {
+          try { xhr.abort(); } catch {}
+        });
+      }
+      if (xhr.upload && typeof onProgress === "function") {
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            onProgress(ev.loaded, ev.total);
+          }
+        };
+      }
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+        resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, data });
+      };
+      xhr.onerror = () => reject(new Error("网络连接中断，请重试"));
+      xhr.ontimeout = () => reject(new Error("上传超时，请检查网络后重试"));
+      xhr.onabort = () => {
+        const err = new Error("已取消上传");
+        err.aborted = true;
+        reject(err);
+      };
+      xhr.send(blob);
+    });
+  }
+
   async function uploadSingleAttachment(file, targetConvId) {
     const isImg = /^image\//i.test(file.type || "") || /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name || "");
+    const isLargeText = !isImg && file.size >= 64 * 1024 && (TEXT_COMPRESS_MIME_RE.test(file.type || "") || TEXT_COMPRESS_EXT_RE.test(file.name || ""));
     const localPreview = isImg ? URL.createObjectURL(file) : "";
     const targetDraft = getConvDraft(targetConvId);
     const targetList = targetConvId === state.activeId ? state.attachments : targetDraft.attachments;
@@ -2636,15 +2702,21 @@
       previewUrl: localPreview,
       kind: "uploaded",
       uploading: true,
-      statusText: isImg && file.size >= 220 * 1024 ? "压缩中" : "上传中",
+      statusText: (isImg && file.size >= 220 * 1024) || isLargeText ? "压缩中" : "上传中",
       cancelled: false,
+      abortFn: null,
     };
     targetList.push(item);
     if (state.activeId === targetConvId) renderAttachments();
 
     try {
       const origSize = file.size;
-      const prepared = await compressImageForUpload(file);
+      if (!isImg && origSize > 20 * 1024 * 1024) {
+        throw new Error("单个文件不能超过 20MB 限制");
+      }
+      const prepared = isImg
+        ? Object.assign({ encoding: "" }, await compressImageForUpload(file))
+        : await compressTextForUpload(file);
       if (item.cancelled) {
         revokeBlobUrl(localPreview);
         return;
@@ -2657,15 +2729,29 @@
       if (state.activeId === targetConvId) renderAttachments();
 
       const uploadUrl = `/api/conversations/${encodeURIComponent(targetConvId)}/upload-raw?filename=${encodeURIComponent(prepared.filename)}`;
-      const headers = { "Content-Type": prepared.blob.type || "application/octet-stream" };
+      const headers = {
+        "Content-Type": prepared.encoding ? "application/octet-stream" : (prepared.blob.type || "application/octet-stream"),
+      };
+      if (prepared.encoding) headers["X-Upload-Encoding"] = prepared.encoding;
       if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
-      const res = await fetch(uploadUrl, {
-        method: "POST",
-        credentials: "same-origin",
+
+      let lastPctRender = 0;
+      const res = await xhrUploadBlob(
+        uploadUrl,
+        prepared.blob,
         headers,
-        body: prepared.blob,
-      });
-      const data = await res.json().catch(() => ({}));
+        (loaded, total) => {
+          const now = Date.now();
+          const pct = Math.min(100, Math.round((loaded * 100) / total));
+          if (pct < 100 && now - lastPctRender < 120) return;
+          lastPctRender = now;
+          item.statusText = pct >= 100 ? "保存中..." : `上传 ${pct}%`;
+          if (state.activeId === targetConvId) renderAttachments();
+        },
+        (fn) => { item.abortFn = fn; }
+      );
+      item.abortFn = null;
+      const data = res.data || {};
       if (res.status === 401) {
         resetAppOnLogout();
         throw new Error(data.error || "请先登录");
@@ -2685,16 +2771,19 @@
       if (state.activeId === targetConvId) renderAttachments();
 
       if (prepared.compressed && origSize > prepared.blob.size) {
-        showToast(`已极速上传 ${f.name}（${fmtBytes(origSize)} → ${fmtBytes(prepared.blob.size)}）`);
+        showToast(`已极速上传 ${f.name}（${fmtBytes(origSize)} → ${fmtBytes(prepared.blob.size)}）`, 2800);
       } else {
         showToast(`已上传 ${f.name}`);
       }
     } catch (err) {
+      item.abortFn = null;
       const idx = targetList.indexOf(item);
       if (idx >= 0) targetList.splice(idx, 1);
       revokeBlobUrl(localPreview);
       if (state.activeId === targetConvId) renderAttachments();
-      showToast(`上传失败：${err.message}`);
+      if (!err.aborted && !item.cancelled) {
+        showToast(`上传失败：${err.message}`, 3500);
+      }
     }
   }
 
