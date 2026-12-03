@@ -3961,6 +3961,7 @@
     filtered: [],
     activeIdx: 0,
     open: false,
+    viaButton: false,
     loadedProj: null,
     compacting: false,
   };
@@ -3981,8 +3982,10 @@
 
   function closeSlashMenu() {
     slashState.open = false;
+    slashState.viaButton = false;
     const menu = $("slash-menu");
     if (menu) menu.classList.add("hidden");
+    if ($("slash-trigger-btn")) $("slash-trigger-btn").classList.remove("open");
   }
 
   function renderSlashMenu(query) {
@@ -4038,17 +4041,25 @@
   function applySlashSelection(idx) {
     const cmd = slashState.filtered[idx];
     if (!cmd) return;
+    const openedViaBtn = slashState.viaButton;
     closeSlashMenu();
     if (cmd.desktop_only) {
       showToast(`/${cmd.name} 需要桌面端底层宿主引擎支持，请在桌面端或官方 Remote Control 使用`, 3200, { type: "info" });
       return;
     }
-    const nextVal = `/${cmd.name} `;
+    const curVal = promptInput.value || "";
+    const hasSlashPrefix = /^\/[A-Za-z0-9_.:-]*$/.test(curVal);
+    const nextVal = cmd.kind === "compact"
+      ? (openedViaBtn ? "/compact" : "/compact ")
+      : (hasSlashPrefix || !curVal.trim() ? `/${cmd.name} ` : `/${cmd.name} ${curVal.trim()}`);
     promptInput.value = nextVal;
     promptInput.style.height = "auto";
     promptInput.style.height = Math.min(promptInput.scrollHeight, 132) + "px";
-    promptInput.focus();
-    try { promptInput.setSelectionRange(nextVal.length, nextVal.length); } catch {}
+    // 通过底部 / 按钮打开时，移动端不强行拉起输入法（用户可直接点发送，或按需再点输入框补充参数）
+    if (!openedViaBtn || window.innerWidth > 820) {
+      promptInput.focus();
+      try { promptInput.setSelectionRange(nextVal.length, nextVal.length); } catch {}
+    }
     syncSendReady();
   }
 
@@ -4059,6 +4070,7 @@
       closeSlashMenu();
       return;
     }
+    slashState.viaButton = false;
     if (!slashState.commands.length) {
       const curConv = state.conversations.find((c) => c.id === state.activeId);
       loadSlashCommands(curConv ? (curConv.project_id || "") : "");
@@ -4068,8 +4080,8 @@
 
   if ($("slash-menu-list")) {
     $("slash-menu-list").addEventListener("mousedown", (e) => {
-      // 阻止点击菜单项时输入框失焦收起手机键盘
-      e.preventDefault();
+      // 仅在桌面端或输入框已聚焦时阻止失焦，避免移动端误触拉起输入法
+      if (document.activeElement === promptInput) e.preventDefault();
     });
     $("slash-menu-list").addEventListener("click", (e) => {
       const item = e.target.closest(".slash-item");
@@ -4081,6 +4093,7 @@
   if ($("slash-trigger-btn")) {
     $("slash-trigger-btn").addEventListener("click", (e) => {
       e.stopPropagation();
+      if (document.activeElement === promptInput) promptInput.blur();
       if (slashState.open) {
         closeSlashMenu();
         return;
@@ -4088,13 +4101,12 @@
       closePopovers();
       const curConv = state.conversations.find((c) => c.id === state.activeId);
       loadSlashCommands(curConv ? (curConv.project_id || "") : "");
-      if (!promptInput.value.trim()) {
-        promptInput.value = "/";
-        syncSendReady();
-      }
+      slashState.viaButton = true;
       slashState.activeIdx = 0;
-      renderSlashMenu(promptInput.value.startsWith("/") && !/\s/.test(promptInput.value) ? promptInput.value.slice(1) : "");
-      promptInput.focus();
+      $("slash-trigger-btn").classList.add("open");
+      const val = (promptInput.value || "").trim();
+      const q = /^\/[A-Za-z0-9_.:-]*$/.test(val) ? val.slice(1) : "";
+      renderSlashMenu(q);
     });
   }
 

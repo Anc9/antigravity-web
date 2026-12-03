@@ -1757,6 +1757,11 @@ html, body {
   font-weight: 600;
   color: var(--text-2);
 }
+.slash-btn.open {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+  transform: none;
+}
 .slash-menu {
   position: absolute;
   left: 0;
