@@ -34,8 +34,8 @@
   - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计、自然比例图片消息卡片与大图灯箱、语义化 Toast 提示条；顶栏精简为 **上下文占用圆环**（缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、离线读取 `agy-powertools` 剩余额度与重置倒计时、准确的 `/compact` 使用提示与防误发拦截）与 **`···` 更多菜单**。
 - **Web 提问桥接（基于官方 `PreToolUse` Hook）**
   - 由于 Antigravity 官方 Sidecar 接口无法直接点击提交桌面端原生的 `ask_question` 弹窗，本项目内置官方 `PreToolUse` Hook（`ask_question_hook.py`），在右上角 **`···` → Web 提问桥接** 提供三档实时切换模式：
-    - **始终开启（`always`）**：所有会话的 `ask_question` 均自动拦截并转为非阻塞文本回复 + Web 可直接点选提交的交互卡片，离开电脑永不卡死。
-    - **仅 Web 活跃会话（`web_active`）**：仅对最近 30 分钟内从 Web 端发过消息或新建的会话生效，平时纯在电脑桌面端聊天的会话照常弹原生按钮弹窗。
+    - **智能按端识别（`web_active`，推荐）**：实时检测当前会话 `transcript.jsonl` 中本轮最新一条真实用户消息的来源——手机 Web 端发出的消息（含 Web 新建首轮）自动桥接为 Web 可直接点选提交的卡片；回到电脑桌面端在同一会话继续发消息时，**0 延迟立刻恢复桌面原生按钮弹窗**。
+    - **始终开启（`always`）**：所有会话（含电脑桌面端发起的长任务）的 `ask_question` 均自动拦截并转为 Web 可提交卡片，适合出门挂机。
     - **关闭（`off`）**：禁用桥接 Hook，完全恢复桌面端原生弹窗。
 - **模型选择与远程文件工作台**
   - 本机装有 `agy` CLI 时异步执行 `agy models` 实时同步账号模型并持久化缓存；**未安装 `agy` CLI 时自动回退内置的官方 Antigravity 2.0 完整 20 模型目录**（`Gemini 4 Neon / Carbon / Hydrogen`、`Claude Opus / Sonnet 5.5`、`Orchestrator`）及模型名自动美化，新建对话可记忆上次所选模型并清晰透传套餐不支持报错。
@@ -62,7 +62,7 @@
 | **桌面端会话同步** | ✅ 1:1 实时 SSE 同步桌面端会话（`brain/` + `ConversationService`） | ✅ 原生实时同步桌面端与 CLI |
 | **新建会话选择模型** | ✅ 完整 20 个官方模型可选（支持 `agy models` 同步或内置目录兜底） | ✅ 完整模型选择 |
 | **已有会话中途切模型** | ❌ 官方 Sidecar 接口暂未开放（底栏点选其他模型会自动带入当前项目与草稿打开「新建会话」） | ✅ 支持在已有会话中随时切换 |
-| **`ask_question` 交互提问** | ✅ **通过官方 `PreToolUse` Hook 桥接解决**：支持 `始终开启 / 仅 Web / 关闭` 三档，将提问转为 Web 可直接点选提交的非阻塞卡片（注：未开启桥接时的原生桌面弹窗仍需在桌面端确认） | ✅ 直接点击原生弹窗的 `Submit / Skip` |
+| **`ask_question` 交互提问** | ✅ **通过官方 `PreToolUse` Hook 桥接解决**：支持 `智能按端识别 / 始终开启 / 关闭` 三档，按当前发言端 0 延迟切换为 Web 可直接点选提交的非阻塞卡片或桌面原生弹窗 | ✅ 直接点击原生弹窗的 `Submit / Skip` |
 | **手动 `/compact` 与斜杠命令** | ⚠️ Sidecar `agentapi send-message` 走系统消息队列，无法触发宿主 `/compact`（前端已拦截防误发；上下文接近上限时宿主仍会自动压缩） | ✅ 原生支持 `/compact` 及全部 UI 斜杠命令 |
 | **工具权限审批 / 中止任务** | ❌ 官方 Sidecar 接口未暴露交互审批与取消（建议配合桌面端 Auto / Turbo 权限策略） | ✅ 原生支持 Allow / Deny 审批与 Stop 中止 |
 | **语音输入** | ❌ 无内置语音（可直接使用手机系统输入法语音听写） | ✅ 内置语音模式 |
@@ -70,7 +70,7 @@
 | **离线上下文与用量面板** | ✅ 上下文占比圆环、近 5 小时 / 今日 / 近 7 天离线 Token 统计、可选读取本地 `agy-powertools` 额度池 | 基础额度查看 |
 | **移动端 PWA 与推送** | ✅ 零 CDN 轻量 PWA + 自托管 RFC 8291/8292 Web Push 锁屏通知 | ✅ 官方 Web 应用与推送通知 |
 
-> **推荐搭配用法**：日常手机随时续聊、看进度、传图与看文件首选 **Antigravity Web**（将「Web 提问桥接」设为 **仅 Web 活跃会话** 或出门时切 **始终开启**）；仅在需要“已有会话中途换模型”或“手动执行 `/compact`”时切回桌面端或官方 Remote Control。
+> **推荐搭配用法**：日常手机随时续聊、看进度、传图与看文件首选 **Antigravity Web**（将「Web 提问桥接」设为 **智能按端识别** 或出门时切 **始终开启**）；仅在需要“已有会话中途换模型”或“手动执行 `/compact`”时切回桌面端或官方 Remote Control。
 
 ---
 
@@ -82,7 +82,7 @@
 | --- | :---: | --- | --- |
 | **Google Antigravity 2.0 桌面端** | **必需** | 托管 Sidecar 进程，注入 `ConversationService`（`ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`）与 `agentapi`，并在 `~/.gemini/antigravity/brain/` 生成会话日志。 | 无法作为 Sidecar 双向发送消息（单独运行仅能只读浏览历史日志）。 |
 | **Python 3.10+** | **必需** | 运行 `server.py`、`webpush.py` 与 `ask_question_hook.py`（零第三方库）。 | 安装脚本检测到版本低于 3.10 会中止安装。 |
-| **官方 `PreToolUse` Hook（`ask_question_hook.py`）** | 可选（强烈推荐） | 解决 Web 端无法提交 `ask_question` 弹窗的卡点。在 Web 端开启 `始终开启` 或 `仅 Web 活跃会话` 时，后端会自动安全合并写入 **`~/.gemini/config/hooks.json`** 中的 `"antigravity-web-ask-question"` 键（**保留你已有的其他 Hook**），并将模式与近期 Web 活跃会话时间戳保存在 `~/.gemini/antigravity/sidecar_data/antigravity-web/data/question_bridge.json`。 | 默认安装时为 `关闭`，不启用拦截；提问保持原版桌面弹窗，需在桌面端或官方 Remote Control 确认。 |
+| **官方 `PreToolUse` Hook（`ask_question_hook.py`）** | 可选（强烈推荐） | 解决 Web 端无法提交 `ask_question` 弹窗的卡点。在 Web 端开启 `智能按端识别` 或 `始终开启` 时，后端会自动安全合并写入 **`~/.gemini/config/hooks.json`** 中的 `"antigravity-web-ask-question"` 键（**保留你已有的其他 Hook**），并将模式与近期 Web 新建/活跃会话记录保存在 `~/.gemini/antigravity/sidecar_data/antigravity-web/data/question_bridge.json`。 | 默认安装时为 `关闭`，不启用拦截；提问保持原版桌面弹窗，需在桌面端或官方 Remote Control 确认。 |
 | **Antigravity CLI（`agy`）** | 可选 | 后台异步调用 `agy models` 实时同步当前账号套餐可用模型，并持久化缓存至 `data/models_cache.json`。 | **不装 `agy` 也可正常选模型**：自动使用内置的官方 Antigravity 2.0 完整 20 模型目录并美化模型名称。 |
 | **`cloudflared`** | 可选 | 当 `.env` 开启 `WEB_ENABLE_TUNNEL=true` 时由 Sidecar 自动托管隧道，提供公网 HTTPS 远程访问（支持 Named Tunnel 与 Quick Tunnel）。 | 仅本机 / 局域网 / Tailscale / 自建反代访问时无需安装。 |
 | **系统 `curl`** | 可选 | 供 `webpush.py` 在向 Apple iOS Web Push 网关推送时作为 HTTP/2 TLS 兜底通道（规避部分 Python OpenSSL 环境握手差异）。 | 标准浏览器推送优先走 Python `urllib`；Web Push 本身亦为可选功能。 |
@@ -140,7 +140,7 @@ chmod +x install.sh && ./install.sh
 
 1. 在 Web 端右上角点击 **`···` → Web 提问桥接**；
 2. 按使用场景选择模式（实时生效，无需重启 Sidecar 或桌面端）：
-   - **仅 Web 活跃会话（`web_active`）**：适合电脑与手机交替使用——纯在桌面端聊的会话仍弹原生按钮弹窗；最近 30 分钟内从 Web 发过消息或新建的会话自动转为 Web 可点选提交卡片。
+   - **智能按端识别（`web_active`，推荐）**：实时判断当前这一轮由哪端发起——手机 Web 端发出的消息自动转为 Web 可提交卡片；回到电脑桌面端在同一会话继续发言时，下一秒立刻恢复桌面原生弹窗，无需等待超时。
    - **始终开启（`always`）**：适合出门前或挂机场景——即使是电脑上发起的长任务，中途弹出提问也能在手机 Web 端直接点选继续，彻底告别卡死。
    - **关闭（`off`）**：在 `~/.gemini/config/hooks.json` 中禁用桥接 Hook，恢复纯桌面原生弹窗。
 

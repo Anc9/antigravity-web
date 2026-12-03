@@ -34,8 +34,8 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
   - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), natural-aspect image message cards with lightbox viewer, semantic toast pills, and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and accurate `/compact` guidance) with a clean `···` overflow menu.
 - **Web Question Bridge (`ask_question` via Official `PreToolUse` Hook)**
   - Because Antigravity's public Sidecar API cannot submit native desktop `ask_question` modals directly, **Antigravity Web** ships an optional official `PreToolUse` hook (`ask_question_hook.py`) managed from **`···` → Web Question Bridge** with three live-switchable modes:
-    - **`always`**: Intercepts `ask_question` in all conversations and converts it into a non-blocking clickable Web card (`Submit & Continue`), preventing deadlocks when away from your desk.
-    - **`web_active`**: Intercepts only conversations active from Web within the last 30 minutes; pure desktop conversations keep native desktop popups untouched.
+    - **`web_active` (Recommended — Per-Turn Auto-Detection)**: Inspects the latest real user turn in `transcript.jsonl` with zero delay — turns initiated from Web (`agentapi` message or Web-created Turn 0) are bridged to clickable Web cards, while replying back in Desktop App immediately restores native desktop popups in the exact same conversation.
+    - **`always`**: Intercepts `ask_question` in all conversations (including long-running tasks started on desktop), preventing deadlocks when away from your desk.
     - **`off`**: Disables the hook and restores pure desktop popups.
 - **Model Picker & Remote Workspace**
   - Live-syncs local `agy models` asynchronously with disk caching when Antigravity CLI (`agy`) is installed, and automatically falls back to a built-in official Antigravity 2.0 20-model catalog (`Gemini 4 Neon / Carbon / Hydrogen`, `Claude Opus / Sonnet 5.5`, `Orchestrator`) with clean display labels when `agy` CLI is absent.
@@ -141,7 +141,7 @@ The installer deploys files to `~/.gemini/config/sidecars/antigravity-web/`, gen
 
 1. Open **`···` → Web Question Bridge** in the top-right bar of Antigravity Web.
 2. Choose your preferred mode (takes effect immediately without restarting the Sidecar or Desktop App):
-   - **Web Active Only (`web_active`)**: Recommended if you regularly switch between PC desktop and phone — pure desktop chats keep native popups, while conversations you messaged or created from Web within the last 30 minutes convert `ask_question` into clickable Web cards.
+   - **Smart Per-Turn Detection (`web_active`, Recommended)**: Detects which surface initiated the current turn with zero delay — turns sent from Web convert `ask_question` into clickable Web cards, and the moment you reply from Desktop App in the same conversation, native desktop popups immediately resume.
    - **Always On (`always`)**: Recommended before stepping away from your desk — even long-running tasks started on desktop will never stall on desktop-only popups.
    - **Off (`off`)**: Disables the hook entry in `~/.gemini/config/hooks.json`.
 

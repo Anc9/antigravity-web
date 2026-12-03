@@ -514,18 +514,18 @@
         <button type="button" id="close-qbridge-btn" class="icon-btn" aria-label="关闭">&times;</button>
       </div>
       <div id="qbridge-options" class="qb-options">
+        <button type="button" class="qb-opt" data-qb-mode="web_active">
+          <div class="qb-opt-head">
+            <strong>智能按端识别</strong>
+            <span class="qb-rec">推荐</span>
+          </div>
+          <small>按本轮消息来源 0 延迟自动切换：手机 Web 端发出的消息自动转为 Web 可提交卡片；回到电脑桌面端续聊时立刻恢复桌面原生弹窗。</small>
+        </button>
         <button type="button" class="qb-opt" data-qb-mode="always">
           <div class="qb-opt-head">
             <strong>始终开启</strong>
-            <span class="qb-rec">推荐</span>
           </div>
-          <small>所有会话的交互提问都会自动转为 Web 可直接提交卡片，离开电脑后不再卡死等待弹窗。</small>
-        </button>
-        <button type="button" class="qb-opt" data-qb-mode="web_active">
-          <div class="qb-opt-head">
-            <strong>仅 Web 活跃会话</strong>
-          </div>
-          <small>仅对最近 30 分钟内从 Web 端发过消息或新建的会话启用桥接，纯桌面操作仍弹原生弹窗。</small>
+          <small>所有会话（含电脑端发起的长任务）的交互提问都自动转为 Web 可直接提交卡片，适合离开电脑挂机。</small>
         </button>
         <button type="button" class="qb-opt" data-qb-mode="off">
           <div class="qb-opt-head">

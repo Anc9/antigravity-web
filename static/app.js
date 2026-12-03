@@ -5066,7 +5066,7 @@
   let questionBridgeMode = "off";
   const QB_LABELS = {
     always: "始终开启",
-    web_active: "仅 Web",
+    web_active: "智能识别",
     off: "已关闭",
   };
 
@@ -5124,7 +5124,7 @@
           renderQuestionBridgeUI();
           const msgMap = {
             always: "已开启「Web 提问桥接」（始终生效，提问可在 Web 直接提交）",
-            web_active: "已切换为「仅 Web 活跃会话」桥接模式",
+            web_active: "已切换为「智能按端识别」（Web 发言自动桥接，回桌面续聊立刻恢复原生弹窗）",
             off: "已关闭 Web 提问桥接（恢复桌面端原生弹窗）",
           };
           showToast(msgMap[questionBridgeMode] || "设置已更新", 2800, { type: "success" });

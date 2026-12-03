@@ -1238,7 +1238,7 @@ def _read_question_bridge_doc() -> dict[str, Any]:
                 return raw
     except Exception:
         pass
-    return {"mode": "off", "web_active_ttl_sec": 1800, "active_convs": {}}
+    return {"mode": "off", "web_active_ttl_sec": 1800, "active_convs": {}, "web_created_convs": {}}
 
 
 def get_question_bridge_state() -> dict[str, Any]:
@@ -1281,16 +1281,23 @@ def set_question_bridge_mode(mode: str, logger: Optional[logging.Logger] = None)
     with _QUESTION_BRIDGE_LOCK:
         doc = _read_question_bridge_doc()
         active_convs = doc.get("active_convs") if isinstance(doc.get("active_convs"), dict) else {}
+        web_created = doc.get("web_created_convs") if isinstance(doc.get("web_created_convs"), dict) else {}
         now = time.time()
         pruned = {
             k: int(v)
             for k, v in active_convs.items()
             if isinstance(k, str) and isinstance(v, (int, float)) and (now - float(v)) < 7200
         }
+        pruned_created = {
+            k: int(v)
+            for k, v in web_created.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and (now - float(v)) < 86400
+        }
         new_doc = {
             "mode": clean_mode,
             "web_active_ttl_sec": int(doc.get("web_active_ttl_sec") or 1800),
             "active_convs": pruned,
+            "web_created_convs": pruned_created,
             "updated_at": int(now),
         }
         _write_restricted_text(QUESTION_BRIDGE_FILE, json.dumps(new_doc, ensure_ascii=False, indent=2) + "\n")
@@ -1330,26 +1337,35 @@ def set_question_bridge_mode(mode: str, logger: Optional[logging.Logger] = None)
     return get_question_bridge_state()
 
 
-def mark_web_active_conv(conv_id: str) -> None:
-    """记录近期通过 Web 端交互过的会话 ID，供 `web_active` 智能桥接模式判定。"""
+def mark_web_active_conv(conv_id: str, created: bool = False) -> None:
+    """记录近期通过 Web 端交互或新建的会话 ID，供 `web_active` 智能桥接模式按轮次实时判定。"""
     if not conv_id or not UUID_RE.match(conv_id):
         return
     now = time.time()
     with _QUESTION_BRIDGE_LOCK:
         last_w = _WEB_ACTIVE_WRITE_TS.get(conv_id, 0.0)
-        if (now - last_w) < 30.0:
+        if not created and (now - last_w) < 30.0:
             return
         if not QUESTION_BRIDGE_FILE.is_file():
             return
         doc = _read_question_bridge_doc()
         active_convs = doc.get("active_convs") if isinstance(doc.get("active_convs"), dict) else {}
+        web_created = doc.get("web_created_convs") if isinstance(doc.get("web_created_convs"), dict) else {}
         pruned = {
             k: int(v)
             for k, v in active_convs.items()
             if isinstance(k, str) and isinstance(v, (int, float)) and (now - float(v)) < 7200
         }
+        pruned_created = {
+            k: int(v)
+            for k, v in web_created.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and (now - float(v)) < 86400
+        }
         pruned[conv_id] = int(now)
+        if created:
+            pruned_created[conv_id] = int(now)
         doc["active_convs"] = pruned
+        doc["web_created_convs"] = pruned_created
         try:
             _write_restricted_text(QUESTION_BRIDGE_FILE, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
             _WEB_ACTIVE_WRITE_TS[conv_id] = now
@@ -5242,7 +5258,7 @@ def make_handler(
                 try:
                     cid = create_new_conv(prompt, model, title, logger, project_id=project_id)
                     if cid:
-                        mark_web_active_conv(cid)
+                        mark_web_active_conv(cid, created=True)
                     self._send_json(200, {"ok": True, "conversation_id": cid})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
