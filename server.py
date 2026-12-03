@@ -33,6 +33,7 @@ import socket
 import stat
 import string
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -58,11 +59,17 @@ ENV_FILE = BASE_DIR / ".env"
 
 GEMINI_HOME = Path.home() / ".gemini"
 PROJECTS_DIR = GEMINI_HOME / "config" / "projects"
+HOOKS_FILE = GEMINI_HOME / "config" / "hooks.json"
 BRAIN_DIR = GEMINI_HOME / "antigravity" / "brain"
 SCRATCH_DIR = GEMINI_HOME / "antigravity" / "scratch"
 SIDECAR_ROOT = GEMINI_HOME / "antigravity" / "sidecar_data" / "antigravity-web"
 DATA_DIR = SIDECAR_ROOT / "data"
 EVENTS_DIR = SIDECAR_ROOT / "events"
+QUESTION_BRIDGE_FILE = DATA_DIR / "question_bridge.json"
+QUESTION_BRIDGE_HOOK_KEY = "antigravity-web-ask-question"
+QUESTION_BRIDGE_MARKER = "[AGY_WEB_BRIDGE]"
+_QUESTION_BRIDGE_LOCK = threading.Lock()
+_WEB_ACTIVE_WRITE_TS: dict[str, float] = {}
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -1221,6 +1228,133 @@ def _write_restricted_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _read_question_bridge_doc() -> dict[str, Any]:
+    try:
+        if QUESTION_BRIDGE_FILE.is_file():
+            raw = json.loads(QUESTION_BRIDGE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {"mode": "off", "web_active_ttl_sec": 1800, "active_convs": {}}
+
+
+def get_question_bridge_state() -> dict[str, Any]:
+    """读取当前 Web 提问桥接模式及官方 `~/.gemini/config/hooks.json` 注册状态。"""
+    hook_script = BASE_DIR / "ask_question_hook.py"
+    with _QUESTION_BRIDGE_LOCK:
+        doc = _read_question_bridge_doc()
+        mode = str(doc.get("mode") or "off").strip().lower()
+        if mode not in ("always", "web_active", "off"):
+            mode = "off"
+        hook_installed = False
+        hook_enabled = False
+        try:
+            if HOOKS_FILE.is_file():
+                hdata = json.loads(HOOKS_FILE.read_text(encoding="utf-8"))
+                if isinstance(hdata, dict) and isinstance(hdata.get(QUESTION_BRIDGE_HOOK_KEY), dict):
+                    hook_installed = True
+                    hook_enabled = bool(hdata[QUESTION_BRIDGE_HOOK_KEY].get("enabled", True))
+        except Exception:
+            pass
+    effective_mode = mode if (mode == "off" or (hook_installed and hook_enabled and hook_script.is_file())) else "off"
+    return {
+        "mode": effective_mode,
+        "configured_mode": mode,
+        "hook_installed": hook_installed,
+        "hook_enabled": hook_enabled,
+        "hook_script_exists": hook_script.is_file(),
+    }
+
+
+def set_question_bridge_mode(mode: str, logger: Optional[logging.Logger] = None) -> dict[str, Any]:
+    """切换 Web 提问桥接模式，并安全合并更新官方 `~/.gemini/config/hooks.json`（保留用户其他 Hook）。"""
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode not in ("always", "web_active", "off"):
+        raise ValueError("不支持的桥接模式（仅支持 always / web_active / off）")
+    hook_script = (BASE_DIR / "ask_question_hook.py").resolve()
+    if clean_mode != "off" and not hook_script.is_file():
+        raise FileNotFoundError("未找到 ask_question_hook.py，请重新执行 install 脚本部署")
+
+    with _QUESTION_BRIDGE_LOCK:
+        doc = _read_question_bridge_doc()
+        active_convs = doc.get("active_convs") if isinstance(doc.get("active_convs"), dict) else {}
+        now = time.time()
+        pruned = {
+            k: int(v)
+            for k, v in active_convs.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and (now - float(v)) < 7200
+        }
+        new_doc = {
+            "mode": clean_mode,
+            "web_active_ttl_sec": int(doc.get("web_active_ttl_sec") or 1800),
+            "active_convs": pruned,
+            "updated_at": int(now),
+        }
+        _write_restricted_text(QUESTION_BRIDGE_FILE, json.dumps(new_doc, ensure_ascii=False, indent=2) + "\n")
+
+        hdata: dict[str, Any] = {}
+        if HOOKS_FILE.is_file():
+            try:
+                parsed = json.loads(HOOKS_FILE.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    hdata = parsed
+                else:
+                    raise ValueError("~/.gemini/config/hooks.json 格式异常（根节点非 JSON 对象），已中止写入以防覆盖")
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"~/.gemini/config/hooks.json JSON 解析失败：{exc}")
+
+        py_exe = sys.executable or ("python" if os.name == "nt" else "python3")
+        cmd_str = f'"{py_exe}" "{hook_script}"'
+        hdata[QUESTION_BRIDGE_HOOK_KEY] = {
+            "enabled": clean_mode != "off",
+            "PreToolUse": [
+                {
+                    "matcher": "^ask_question$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": cmd_str,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ],
+        }
+        _write_restricted_text(HOOKS_FILE, json.dumps(hdata, ensure_ascii=False, indent=2) + "\n")
+
+    if logger:
+        logger.info("Web 提问桥接模式已更新: mode=%s", clean_mode)
+    return get_question_bridge_state()
+
+
+def mark_web_active_conv(conv_id: str) -> None:
+    """记录近期通过 Web 端交互过的会话 ID，供 `web_active` 智能桥接模式判定。"""
+    if not conv_id or not UUID_RE.match(conv_id):
+        return
+    now = time.time()
+    with _QUESTION_BRIDGE_LOCK:
+        last_w = _WEB_ACTIVE_WRITE_TS.get(conv_id, 0.0)
+        if (now - last_w) < 30.0:
+            return
+        if not QUESTION_BRIDGE_FILE.is_file():
+            return
+        doc = _read_question_bridge_doc()
+        active_convs = doc.get("active_convs") if isinstance(doc.get("active_convs"), dict) else {}
+        pruned = {
+            k: int(v)
+            for k, v in active_convs.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and (now - float(v)) < 7200
+        }
+        pruned[conv_id] = int(now)
+        doc["active_convs"] = pruned
+        try:
+            _write_restricted_text(QUESTION_BRIDGE_FILE, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+            _WEB_ACTIVE_WRITE_TS[conv_id] = now
+        except OSError:
+            pass
 
 
 def load_config() -> dict[str, str]:
@@ -2572,6 +2706,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
     usage_last_cache = 0
     usage_last_out = 0
     pending_question_idx: Optional[int] = None
+    bridged_question_idx: Optional[int] = None
     last_planner_ts = ""
     last_event_ts = ""
     prev_event_ts = ""
@@ -2615,10 +2750,30 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                         q_obj["answer"] = ans_map[q_idx + 1]
         pending_question_idx = None
 
-    def start_new_turn() -> None:
+    def close_bridged_question(user_reply: str = "") -> None:
+        nonlocal bridged_question_idx
+        if bridged_question_idx is None:
+            return
+        q_msg = messages[bridged_question_idx]
+        q_card = q_msg.get("question_card")
+        if isinstance(q_card, dict):
+            q_card["answered"] = True
+            clean_reply = str(user_reply or "").strip()
+            ans_map = _parse_question_answers(clean_reply) if clean_reply else {}
+            qs_list = q_card.get("questions") or []
+            if not ans_map and clean_reply and len(qs_list) == 1:
+                ans_map = {1: clean_reply}
+            if ans_map:
+                for q_idx, q_obj in enumerate(qs_list):
+                    if isinstance(q_obj, dict) and (q_idx + 1) in ans_map:
+                        q_obj["answer"] = ans_map[q_idx + 1]
+        bridged_question_idx = None
+
+    def start_new_turn(user_reply: str = "") -> None:
         nonlocal cur_steps, turn_changes, turn_start_idx, active_subagents, active_bg_tasks
         nonlocal pending_tool_count, received_tool_results
         close_pending_question()
+        close_bridged_question(user_reply)
         _attach_turn_changes(messages, turn_start_idx, turn_changes)
         turn_changes = {}
         cur_steps = []
@@ -2653,7 +2808,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                     if not fallback_title:
                         fallback_title = txt.replace("\n", " ")[:48]
                     flush_orphan_trace(step_idx, end_ts=prev_event_ts)
-                    start_new_turn()
+                    start_new_turn(txt)
                     last_user_ts = created
                     if created:
                         prev_event_ts = created
@@ -2675,7 +2830,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                         if not fallback_title:
                             fallback_title = ext_txt.replace("\n", " ")[:48]
                         flush_orphan_trace(step_idx, end_ts=prev_event_ts)
-                        start_new_turn()
+                        start_new_turn(ext_txt)
                         last_user_ts = created
                         if created:
                             prev_event_ts = created
@@ -2707,9 +2862,18 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                 elif rtype == "GENERIC":
                     received_tool_results += 1
                     if pending_question_idx is not None:
-                        ans_map = _parse_question_answers(str(rec.get("content") or ""))
-                        if ans_map or received_tool_results >= pending_tool_count:
-                            close_pending_question(ans_map)
+                        gen_content = str(rec.get("content") or "")
+                        gen_err = str(rec.get("error") or "")
+                        if QUESTION_BRIDGE_MARKER in gen_err or QUESTION_BRIDGE_MARKER in gen_content:
+                            q_card = messages[pending_question_idx].get("question_card")
+                            if isinstance(q_card, dict):
+                                q_card["web_bridged"] = True
+                            bridged_question_idx = pending_question_idx
+                            pending_question_idx = None
+                        else:
+                            ans_map = _parse_question_answers(gen_content)
+                            if ans_map or received_tool_results >= pending_tool_count:
+                                close_pending_question(ans_map)
                     if created:
                         prev_event_ts = created
                 elif rtype == "PLANNER_RESPONSE":
@@ -2811,6 +2975,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                         messages.append(item)
 
                         if ask_questions_list:
+                            close_bridged_question()
                             messages.append(
                                 {
                                     "id": f"q-{step_idx}",
@@ -2820,6 +2985,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                                     "question_card": {
                                         "questions": ask_questions_list,
                                         "answered": False,
+                                        "web_bridged": False,
                                     },
                                     "created_at": created,
                                     "step_index": step_idx,
@@ -2827,6 +2993,19 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                                 }
                             )
                             pending_question_idx = len(messages) - 1
+                        elif bridged_question_idx is not None and not real_tools:
+                            # 将同一轮被官方 Hook 桥接的提问卡无缝合并到最终正文下方，避免双气泡
+                            prev_q_msg = messages[bridged_question_idx]
+                            prev_q_card = prev_q_msg.pop("question_card", None)
+                            if isinstance(prev_q_card, dict):
+                                item["question_card"] = prev_q_card
+                                if prev_q_msg.get("trace") and not item.get("trace"):
+                                    item["trace"] = prev_q_msg["trace"]
+                                    item["trace_duration_sec"] = prev_q_msg.get("trace_duration_sec", 0)
+                                    item["trace_title"] = prev_q_msg.get("trace_title", "")
+                                if not str(prev_q_msg.get("content") or "").strip():
+                                    del messages[bridged_question_idx]
+                                bridged_question_idx = len(messages) - 1
 
                         cur_focus = step_focus
                         if real_tools:
@@ -2836,6 +3015,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                         received_tool_results = 0
                         last_planner_ts = created
                     elif ask_questions_list:
+                        close_bridged_question()
                         # 纯 ask_question 步骤：收口前序轨迹并把交互式提问卡片直接渲染在主消息流中
                         if thinking:
                             if not cur_trace_start_ts:
@@ -2856,6 +3036,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                             "question_card": {
                                 "questions": ask_questions_list,
                                 "answered": False,
+                                "web_bridged": False,
                             },
                             "created_at": created,
                             "step_index": step_idx,
@@ -2938,7 +3119,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
         "active_bg_tasks": active_bg_tasks,
         "pending_tool_count": pending_tool_count,
         "received_tool_results": received_tool_results,
-        "waiting_question": pending_question_idx is not None,
+        "waiting_question": pending_question_idx is not None or bridged_question_idx is not None,
         "last_planner_ts": last_planner_ts,
         "last_event_ts": last_event_ts,
         "last_user_ts": last_user_ts,
@@ -4678,6 +4859,10 @@ def make_handler(
                 )
                 return
 
+            if path == "/api/settings/question-bridge":
+                self._send_json(200, get_question_bridge_state())
+                return
+
             if path == "/api/usage/summary":
                 self._send_json(200, get_local_usage_summary())
                 return
@@ -5034,6 +5219,18 @@ def make_handler(
                     self._send_json(500, {"error": "创建项目失败，请稍后重试"})
                 return
 
+            if path == "/api/settings/question-bridge":
+                mode = str(body.get("mode") or "").strip().lower()
+                try:
+                    st = set_question_bridge_mode(mode, logger=logger)
+                    self._send_json(200, {"ok": True, **st})
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("更新 Web 提问桥接失败: %s", exc)
+                    self._send_json(500, {"error": "更新提问桥接设置失败，请稍后重试"})
+                return
+
             if path == "/api/conversations":
                 prompt = str(body.get("prompt") or "").strip()
                 model = str(body.get("model") or "default").strip()
@@ -5044,6 +5241,8 @@ def make_handler(
                     return
                 try:
                     cid = create_new_conv(prompt, model, title, logger, project_id=project_id)
+                    if cid:
+                        mark_web_active_conv(cid)
                     self._send_json(200, {"ok": True, "conversation_id": cid})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -5107,6 +5306,7 @@ def make_handler(
                     self._send_json(400, {"error": "消息不能为空"})
                     return
                 try:
+                    mark_web_active_conv(cid)
                     send_message_to_conv(cid, prompt, logger)
                     self._send_json(200, {"ok": True})
                 except ValueError as exc:

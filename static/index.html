@@ -144,6 +144,13 @@
                   <span>重命名会话</span>
                 </span>
               </button>
+              <button type="button" id="qbridge-menu-btn" class="top-menu-item">
+                <span class="tmi-left">
+                  <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
+                  <span>Web 提问桥接</span>
+                </span>
+                <span id="qbridge-menu-badge" class="tmi-pill">已关闭</span>
+              </button>
               <button type="button" id="top-fs-btn" class="top-menu-item">
                 <span class="tmi-left">
                   <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
@@ -456,7 +463,10 @@
           </div>
           <div class="usage-bar-sub">
             <span id="usage-ctx-detail">暂无上下文统计</span>
-            <button type="button" id="usage-compact-btn" class="usage-compact-btn hidden">填入 /compact</button>
+            <button type="button" id="usage-compact-btn" class="usage-compact-btn hidden">复制 /compact</button>
+          </div>
+          <div id="usage-compact-tip" class="usage-compact-tip hidden">
+            上下文占用较高：Sidecar 接口无法从 Web 端直接触发 <code>/compact</code>，请到电脑桌面端或官方 Remote Control 发送（接近上限时桌面端也会自动压缩）。
           </div>
           <div class="usage-kpi-grid">
             <div class="usage-kpi"><span class="usage-kpi-label">缓存命中率</span><strong id="usage-kpi-hit">-</strong></div>
@@ -490,6 +500,41 @@
           全部数据均纯离线读取本机日志与本地缓存（零外部请求，绝无封号风险）。
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Web 提问桥接设置弹窗（基于官方 PreToolUse Hook） -->
+  <div id="qbridge-modal" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <div>
+          <h3>Web 提问桥接</h3>
+          <p class="modal-sub">通过官方 <code>PreToolUse</code> Hook 将 <code>ask_question</code> 转为 Web 端可直接点选提交的非阻塞卡片</p>
+        </div>
+        <button type="button" id="close-qbridge-btn" class="icon-btn" aria-label="关闭">&times;</button>
+      </div>
+      <div id="qbridge-options" class="qb-options">
+        <button type="button" class="qb-opt" data-qb-mode="always">
+          <div class="qb-opt-head">
+            <strong>始终开启</strong>
+            <span class="qb-rec">推荐</span>
+          </div>
+          <small>所有会话的交互提问都会自动转为 Web 可直接提交卡片，离开电脑后不再卡死等待弹窗。</small>
+        </button>
+        <button type="button" class="qb-opt" data-qb-mode="web_active">
+          <div class="qb-opt-head">
+            <strong>仅 Web 活跃会话</strong>
+          </div>
+          <small>仅对最近 30 分钟内从 Web 端发过消息或新建的会话启用桥接，纯桌面操作仍弹原生弹窗。</small>
+        </button>
+        <button type="button" class="qb-opt" data-qb-mode="off">
+          <div class="qb-opt-head">
+            <strong>关闭</strong>
+          </div>
+          <small>禁用桥接 Hook，恢复桌面端原生 <code>ask_question</code> 交互弹窗。</small>
+        </button>
+      </div>
+      <div class="qb-footnote">配置将安全合并写入 <code>~/.gemini/config/hooks.json</code>，不会影响你的其他 Hook。</div>
     </div>
   </div>
 

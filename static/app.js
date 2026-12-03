@@ -1451,22 +1451,29 @@
     if (qSendBtn) {
       const card = qSendBtn.closest(".question-card");
       const mid = card ? (card.dataset.qMsgId || "") : "";
+      const isBridged = qSendBtn.classList.contains("is-bridged");
+      const defaultLabel = isBridged ? "提交选择并继续" : "排队发为补充消息";
       const reply = composeQuestionReply(mid);
       if (!reply || !state.activeId || state.sending) return;
       const targetConvId = state.activeId;
       qSendBtn.disabled = true;
-      qSendBtn.textContent = "发送中...";
+      qSendBtn.textContent = "提交中...";
       try {
         await api(`/api/conversations/${encodeURIComponent(targetConvId)}/messages`, {
           method: "POST",
           body: JSON.stringify({ prompt: reply }),
         });
-        showToast("已排队发为补充消息（交互提问仍需在桌面端或官方远程控制确认）", { tone: "info" });
+        state.questionDrafts.delete(mid);
+        if (isBridged) {
+          showToast("已提交选择，Agent 正在继续执行", 2600, { type: "success" });
+        } else {
+          showToast("已排队发为补充消息（交互提问仍需在桌面端或官方远程控制确认）", 3000, { type: "info" });
+        }
         setTimeout(() => loadActiveConversation(false), 260);
       } catch (err) {
-        showToast("发送失败：" + err.message, { tone: "error" });
+        showToast("发送失败：" + err.message, 2800, { type: "error" });
       } finally {
-        qSendBtn.textContent = "排队发为补充消息";
+        qSendBtn.textContent = defaultLabel;
         syncQuestionCardButtons(card);
       }
       return;
@@ -1611,7 +1618,7 @@
       : "0";
     const qc = m.question_card;
     const qcDigest = qc && Array.isArray(qc.questions)
-      ? `${qc.answered ? 1 : 0}:${qc.questions.length}:${fnv1aHash(qc.questions.map((q) => `${q.question}|${q.answer || ""}`).join("\n"))}`
+      ? `${qc.answered ? 1 : 0}:${qc.web_bridged ? 1 : 0}:${qc.questions.length}:${fnv1aHash(qc.questions.map((q) => `${q.question}|${q.answer || ""}`).join("\n"))}`
       : "0";
     const liveFlag = m.pending ? (isRunning ? "R" : "I") : "";
     const hideAct = m.intermediate || (isRunning && isLastMsg) ? 1 : 0;
@@ -1630,19 +1637,22 @@
     if (!ans) return false;
     const cleanOpt = stripRecPrefix(optRaw).text;
     if (ans === optRaw.trim() || ans === cleanOpt) return true;
-    const parts = ans.split(/\n|,\s*(?=\(Recommended\)|[^\s])|;\s*/).map((x) => x.trim()).filter(Boolean);
+    const parts = ans.split(/\n|,\s*(?=\(Recommended\)|[^\s])|[;；]\s*/).map((x) => x.trim()).filter(Boolean);
     return parts.some((p) => p === optRaw.trim() || p === cleanOpt || stripRecPrefix(p).text === cleanOpt);
   }
 
   function buildQuestionCardHtml(msgId, qc) {
     if (!qc || !Array.isArray(qc.questions) || !qc.questions.length) return "";
     const answered = Boolean(qc.answered);
+    const webBridged = Boolean(qc.web_bridged);
     const qs = qc.questions;
     const draft = !answered ? state.questionDrafts.get(msgId) : null;
 
     const headHtml = answered
       ? `<div class="q-head"><span class="q-status"><span class="q-done-mark">✓</span><span>已确认选择</span></span><span class="q-badge">${qs.length} 项提问</span></div>`
-      : `<div class="q-head"><span class="q-status"><span class="q-dot-wait"></span><span>等待桌面端确认</span></span><span class="q-badge">${qs.length} 项提问</span></div>`;
+      : webBridged
+        ? `<div class="q-head"><span class="q-status"><span class="q-dot-ready"></span><span>可在 Web 直接选择</span></span><span class="q-badge">${qs.length} 项提问</span></div>`
+        : `<div class="q-head"><span class="q-status"><span class="q-dot-wait"></span><span>等待桌面端确认</span></span><span class="q-badge">${qs.length} 项提问</span></div>`;
 
     const blocksHtml = qs.map((q, qIdx) => {
       const numPrefix = qs.length > 1 ? `${qIdx + 1}. ` : "";
@@ -1686,19 +1696,31 @@
     let footHtml = "";
     if (!answered) {
       const hasDraft = Boolean(composeQuestionReply(msgId));
-      footHtml =
-        `<div class="q-foot">` +
-        `<div class="q-limit-note"><span class="q-limit-ico" aria-hidden="true">!</span><span>Sidecar 官方接口暂不支持直接提交交互提问，请在电脑桌面端或官方 Remote Control 点击 <strong>Submit / Skip</strong>。</span></div>` +
-        `<div class="q-foot-acts">` +
-        `<button type="button" class="q-send-btn"${hasDraft ? "" : " disabled"}>排队发为补充消息</button>` +
-        `<button type="button" class="q-copy-btn">复制选择</button>` +
-        `</div>` +
-        `<div class="q-hint">提示：点击左侧按钮仅会将所选内容作为后续消息排队发送，无法直接解除当前提问等待态。</div>` +
-        `</div>`;
+      if (webBridged) {
+        footHtml =
+          `<div class="q-foot">` +
+          `<div class="q-foot-acts">` +
+          `<button type="button" class="q-send-btn is-bridged"${hasDraft ? "" : " disabled"}>提交选择并继续</button>` +
+          `<button type="button" class="q-copy-btn">复制选择</button>` +
+          `</div>` +
+          `<div class="q-hint">已通过官方 Hook 转为非阻塞交互：点击提交后会立即唤醒 Agent 继续执行。</div>` +
+          `</div>`;
+      } else {
+        footHtml =
+          `<div class="q-foot">` +
+          `<div class="q-limit-note"><span class="q-limit-ico" aria-hidden="true">!</span><span>Sidecar 官方接口暂不支持直接提交原生弹窗，请在桌面端或官方 Remote Control 点击 <strong>Submit / Skip</strong>；可在右上角「··· → Web 提问桥接」开启自动转换。</span></div>` +
+          `<div class="q-foot-acts">` +
+          `<button type="button" class="q-send-btn"${hasDraft ? "" : " disabled"}>排队发为补充消息</button>` +
+          `<button type="button" class="q-copy-btn">复制选择</button>` +
+          `</div>` +
+          `<div class="q-hint">提示：点击左侧按钮仅会将所选内容作为后续消息排队发送，无法直接解除当前桌面弹窗等待态。</div>` +
+          `</div>`;
+      }
     }
 
+    const cardCls = answered ? " answered" : (webBridged ? " pending bridged" : " pending");
     return (
-      `<div class="question-card${answered ? " answered" : " pending"}" data-q-msg-id="${escHtml(msgId)}">` +
+      `<div class="question-card${cardCls}" data-q-msg-id="${escHtml(msgId)}">` +
       `${headHtml}<div class="q-body">${blocksHtml}</div>${footHtml}` +
       `</div>`
     );
@@ -2664,10 +2686,10 @@
           if (draft && !$("new-prompt").value.trim()) $("new-prompt").value = draft;
           const activeConv = state.conversations.find((c) => c.id === state.activeId);
           const activeProjId = activeConv && activeConv.project_id ? String(activeConv.project_id) : "";
-          showToast(`已选 ${label}（暂不支持中途切换，已打开新建会话）`, { tone: "info" });
+          showToast(`已选 ${label}（暂不支持中途切换，已打开新建会话）`, 2600, { type: "info" });
           openModal(activeProjId);
         } else {
-          showToast(`已设为新建会话默认模型：${label}`, { tone: "success" });
+          showToast(`已设为新建会话默认模型：${label}`, 2200, { type: "success" });
         }
         updateModelButton();
         renderModelMenu();
@@ -3916,6 +3938,10 @@
       return;
     }
     if (state.sending || !state.activeId) return;
+    if (!state.attachments.length && /^\/compact(?:\s|$)/i.test(rawText)) {
+      showToast("Web 端无法直接触发 /compact，请到桌面端或官方 Remote Control 发送（超限会自动压缩）", 3600, { type: "warn" });
+      return;
+    }
     if (state.attachments.some((a) => a.uploading)) {
       showToast("附件正在极速上传中，请稍候 1 秒...");
       return;
@@ -4026,7 +4052,7 @@
       closeModal();
       setDrawer(false);
       const chosenObj = state.models.find((m) => m.id === model);
-      showToast(chosenObj ? `已创建新会话（${chosenObj.label}）` : "已在桌面端创建新会话", { tone: "success" });
+      showToast(chosenObj ? `已创建新会话（${chosenObj.label}）` : "已在桌面端创建新会话", 2200, { type: "success" });
       renderModelMenu();
       await loadConversations(true);
       if (res.conversation_id) selectConversation(res.conversation_id);
@@ -4808,6 +4834,7 @@
     const pctEl = $("usage-ctx-pct");
     const detailEl = $("usage-ctx-detail");
     const compactBtn = $("usage-compact-btn");
+    const compactTip = $("usage-compact-tip");
     if (!barEl || !pctEl || !detailEl) return;
 
     barEl.classList.remove("warn", "danger");
@@ -4817,6 +4844,7 @@
       pctEl.textContent = "0%";
       detailEl.textContent = state.activeId ? "当前会话暂无 Token 统计记录" : "请先选择一个会话查看上下文窗口占用";
       if (compactBtn) compactBtn.classList.add("hidden");
+      if (compactTip) compactTip.classList.add("hidden");
       $("usage-kpi-hit").textContent = "-";
       $("usage-kpi-calls").textContent = "0";
       $("usage-kpi-in").textContent = "0";
@@ -4832,6 +4860,7 @@
     pctEl.textContent = `${pct.toFixed(1)}%`;
     detailEl.textContent = `${fmtTokens(ctx.context_tokens)} / ${fmtTokens(ctx.context_window)} tokens`;
     if (compactBtn) compactBtn.classList.toggle("hidden", !ctx.suggest_compact);
+    if (compactTip) compactTip.classList.toggle("hidden", !ctx.suggest_compact);
     $("usage-kpi-hit").textContent = `${ctx.cache_hit_rate || 0}%`;
     $("usage-kpi-calls").textContent = String(ctx.total_calls || 0);
     $("usage-kpi-in").textContent = fmtTokens(ctx.total_input);
@@ -4973,14 +5002,12 @@
     });
   });
   if ($("usage-compact-btn")) {
-    $("usage-compact-btn").addEventListener("click", () => {
-      closeUsageModal();
-      const inp = $("prompt-input");
-      if (inp && !inp.disabled) {
-        inp.value = "/compact";
-        inp.focus();
-        syncSendReady();
-        showToast("已填入 /compact，点击发送即可压缩上下文");
+    $("usage-compact-btn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText("/compact");
+        showToast("已复制 /compact（请到桌面端或官方 Remote Control 发送）", 2800, { type: "info" });
+      } catch {
+        showToast("请在电脑桌面端或官方 Remote Control 中发送 /compact", 2800, { type: "info" });
       }
     });
   }
@@ -5035,6 +5062,82 @@
     }, delay);
   }
 
+  // --- Web 提问桥接设置（官方 PreToolUse Hook） ---
+  let questionBridgeMode = "off";
+  const QB_LABELS = {
+    always: "始终开启",
+    web_active: "仅 Web",
+    off: "已关闭",
+  };
+
+  function renderQuestionBridgeUI() {
+    const badge = $("qbridge-menu-badge");
+    if (badge) {
+      badge.textContent = QB_LABELS[questionBridgeMode] || "已关闭";
+      badge.classList.toggle("on", questionBridgeMode !== "off");
+    }
+    const list = $("qbridge-options");
+    if (list) {
+      list.querySelectorAll(".qb-opt").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.qbMode === questionBridgeMode);
+      });
+    }
+  }
+
+  async function loadQuestionBridgeState() {
+    try {
+      const data = await api("/api/settings/question-bridge");
+      if (data && data.mode) {
+        questionBridgeMode = String(data.mode);
+      }
+    } catch {}
+    renderQuestionBridgeUI();
+  }
+
+  if ($("qbridge-menu-btn")) {
+    $("qbridge-menu-btn").addEventListener("click", () => {
+      closePopovers();
+      renderQuestionBridgeUI();
+      if ($("qbridge-modal")) $("qbridge-modal").classList.remove("hidden");
+      loadQuestionBridgeState();
+    });
+  }
+  if ($("close-qbridge-btn")) {
+    $("close-qbridge-btn").addEventListener("click", () => $("qbridge-modal").classList.add("hidden"));
+  }
+  if ($("qbridge-modal")) {
+    $("qbridge-modal").addEventListener("click", (e) => {
+      if (e.target === $("qbridge-modal")) $("qbridge-modal").classList.add("hidden");
+    });
+  }
+  if ($("qbridge-options")) {
+    $("qbridge-options").querySelectorAll(".qb-opt").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const targetMode = btn.dataset.qbMode || "off";
+        btn.disabled = true;
+        try {
+          const res = await api("/api/settings/question-bridge", {
+            method: "POST",
+            body: JSON.stringify({ mode: targetMode }),
+          });
+          questionBridgeMode = String(res.mode || targetMode);
+          renderQuestionBridgeUI();
+          const msgMap = {
+            always: "已开启「Web 提问桥接」（始终生效，提问可在 Web 直接提交）",
+            web_active: "已切换为「仅 Web 活跃会话」桥接模式",
+            off: "已关闭 Web 提问桥接（恢复桌面端原生弹窗）",
+          };
+          showToast(msgMap[questionBridgeMode] || "设置已更新", 2800, { type: "success" });
+          if ($("qbridge-modal")) $("qbridge-modal").classList.add("hidden");
+        } catch (err) {
+          showToast("保存失败：" + err.message, 2800, { type: "error" });
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
   // --- 启动与轮询 ---
   async function bootAuthenticated() {
     state.authenticated = true;
@@ -5056,6 +5159,7 @@
       }, 6000);
     }
     syncPushStatusQuiet();
+    loadQuestionBridgeState();
   }
 
   async function init() {

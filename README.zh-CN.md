@@ -24,20 +24,26 @@
 
 ## 核心特性
 
-- **零依赖与毫秒级切会话**
-  - 后端 100% 使用 Python 3.10+ 标准库，前端零外部 CDN，内置 Markdown 渲染与离线语法高亮。
+- **零第三方包依赖与自动指纹缓存**
+  - 后端 100% 使用 Python 3.10+ 标准库，前端零外部 CDN，内置基于 CommonMark 逐行解析的围栏代码块渲染与离线语法高亮（支持 JSON / JSONC）。
+  - 静态资源自动注入 SHA-256 内容指纹（`?h=<8hex>`）与 `immutable` 缓存头，升级前端后刷新即生效，无需手动清缓存。
   - 后端内置会话 LRU 解析缓存、自动 Gzip 压缩与首屏尾部切片（`?tail=40`），配合前端内存缓存，超大历史会话亦可瞬间切换。
 - **与桌面端 1:1 同步、项目管理与实时流**
   - 直接对接 `~/.gemini/config/projects/*.json` 与 `ConversationService`，按 **项目列表 + 独立会话** 紧凑分组，自动过滤内部子代理。
   - 支持在 Web / 手机端直接 **新建项目**（默认工作区 `scratch` 自动建目录并可选 `git init`、绑定已有授权目录或创建纯会话分组），支持新建、**重命名**、置顶、归档、搜索会话以及在线预览会话产物文档（Artifacts）。
-  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计，完整支持交互式提问卡片（`ask_question` 单选/多选与自定义回复）；顶栏精简为 **上下文占用圆环**（支持查看缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、一键填入 `/compact`，并自动离线识别本机 `agy-powertools` 的 5 小时 / 周剩余额度与重置倒计时，未安装插件时无痕隐藏）与 **`···` 更多菜单**。
-- **模型档位选择与远程文件工作台**
-  - 异步发现并持久化缓存本地 `agy` 可用模型，按模型家族与思考档位紧凑分组切换。
-  - 支持受限授权目录的远程文件浏览（按修改时间 / 名称排序）、语法高亮只读预览、Diff 补丁按文件查看，以及客户端图片压缩、文本 Gzip 压缩上传与 **80 MB 分片断点重试上传**（带进度条与中断取消）。
+  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计、自然比例图片消息卡片与大图灯箱、语义化 Toast 提示条；顶栏精简为 **上下文占用圆环**（缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、离线读取 `agy-powertools` 剩余额度与重置倒计时、准确的 `/compact` 使用提示与防误发拦截）与 **`···` 更多菜单**。
+- **Web 提问桥接（基于官方 `PreToolUse` Hook）**
+  - 由于 Antigravity 官方 Sidecar 接口无法直接点击提交桌面端原生的 `ask_question` 弹窗，本项目内置官方 `PreToolUse` Hook（`ask_question_hook.py`），在右上角 **`···` → Web 提问桥接** 提供三档实时切换模式：
+    - **始终开启（`always`）**：所有会话的 `ask_question` 均自动拦截并转为非阻塞文本回复 + Web 可直接点选提交的交互卡片，离开电脑永不卡死。
+    - **仅 Web 活跃会话（`web_active`）**：仅对最近 30 分钟内从 Web 端发过消息或新建的会话生效，平时纯在电脑桌面端聊天的会话照常弹原生按钮弹窗。
+    - **关闭（`off`）**：禁用桥接 Hook，完全恢复桌面端原生弹窗。
+- **模型选择与远程文件工作台**
+  - 本机装有 `agy` CLI 时异步执行 `agy models` 实时同步账号模型并持久化缓存；**未安装 `agy` CLI 时自动回退内置的官方 Antigravity 2.0 完整 20 模型目录**（`Gemini 4 Neon / Carbon / Hydrogen`、`Claude Opus / Sonnet 5.5`、`Orchestrator`）及模型名自动美化，新建对话可记忆上次所选模型并清晰透传套餐不支持报错。
+  - 支持受限授权目录的远程文件浏览（按修改时间 / 名称排序）、语法高亮只读预览、Diff 补丁按文件查看，重构底部 `+` 附件菜单（添加图片 / 上传文件 / 引用电脑文件）、64×64 图片上传进度卡片、客户端图片压缩、文本 Gzip 压缩上传与 **80 MB 分片断点重试上传**。
 - **类原生移动端 PWA、扫码登录与后台推送提醒**
   - 支持 **跟随系统 / 浅色 / 深色** 三态循环切换，适配全手势右滑/左滑抽屉、虚拟键盘弹起底锚跟随、清爽不拥挤的移动端顶栏（`上下文 %` + `产物` + `···`）以及 iOS 主屏幕沉浸式全屏 PWA 模式。
   - **一次性扫码配对**：内置零外网依赖 SVG 二维码生成器，120 秒一次性临时配对码，手机扫码免输长口令登录并立即销毁。
-  - **零依赖 Web Push 后台提醒**：内置 RFC 8291（`aes128gcm`）+ RFC 8292（VAPID ES256）推送引擎，任务跑完或遇到 `ask_question` 等待确认时自动推送锁屏/桌面通知，点击直达对应会话。
+  - **零依赖 Web Push 后台提醒**：内置 RFC 8291（`aes128gcm`）+ RFC 8292（VAPID ES256）推送引擎，任务跑完或遇到 `ask_question` 等待选择时自动推送锁屏/桌面通知，点击直达对应会话。
 - **默认安全边界**
   - 默认仅绑定 `127.0.0.1` 回环地址。
   - 服务端可撤销随机会话表（30 天过期、退出即刻吊销、HTTPS 下自动 `Secure` Cookie）、写操作严格校验 `Origin` 与 `X-CSRF-Token` 及原子防爆破限流。
@@ -45,10 +51,43 @@
 
 ---
 
-## 环境要求
+## 与官方 Remote Control 的功能对比
 
-- **Google Antigravity 2.0** 桌面端
-- **Python 3.10+**（无需安装任何第三方依赖包）
+**Antigravity Web** 定位为官方 [Antigravity Remote Control](https://antigravity.google/docs/remote-control)（`https://antigravity.google.com`）的 **自托管、国内免代理、极速移动端补充控制台**。由于本项目严格遵守官方公开 Sidecar 协议（`ConversationService`、`agentapi` 与官方 `hooks.json`），不侵入内部私有接口，两者各有优势与边界：
+
+| 对比维度 | Antigravity Web（本项目） | 官方 Antigravity Remote Control |
+| --- | --- | --- |
+| **网络与代理要求** | ✅ **自托管免代理**：局域网、Tailscale 或自家 Cloudflare 隧道直连，国内手机秒开 | ⚠️ 需稳定访问 `antigravity.google.com`（Google 官方中继服务） |
+| **认证与数据隐私** | ✅ 本地高熵口令 + 120 秒一次性扫码配对 + 可叠加 Cloudflare Access；流量只走自有隧道 | Google 账号 OAuth，经 Google Remote Control 中继 |
+| **桌面端会话同步** | ✅ 1:1 实时 SSE 同步桌面端会话（`brain/` + `ConversationService`） | ✅ 原生实时同步桌面端与 CLI |
+| **新建会话选择模型** | ✅ 完整 20 个官方模型可选（支持 `agy models` 同步或内置目录兜底） | ✅ 完整模型选择 |
+| **已有会话中途切模型** | ❌ 官方 Sidecar 接口暂未开放（底栏点选其他模型会自动带入当前项目与草稿打开「新建会话」） | ✅ 支持在已有会话中随时切换 |
+| **`ask_question` 交互提问** | ✅ **通过官方 `PreToolUse` Hook 桥接解决**：支持 `始终开启 / 仅 Web / 关闭` 三档，将提问转为 Web 可直接点选提交的非阻塞卡片（注：未开启桥接时的原生桌面弹窗仍需在桌面端确认） | ✅ 直接点击原生弹窗的 `Submit / Skip` |
+| **手动 `/compact` 与斜杠命令** | ⚠️ Sidecar `agentapi send-message` 走系统消息队列，无法触发宿主 `/compact`（前端已拦截防误发；上下文接近上限时宿主仍会自动压缩） | ✅ 原生支持 `/compact` 及全部 UI 斜杠命令 |
+| **工具权限审批 / 中止任务** | ❌ 官方 Sidecar 接口未暴露交互审批与取消（建议配合桌面端 Auto / Turbo 权限策略） | ✅ 原生支持 Allow / Deny 审批与 Stop 中止 |
+| **语音输入** | ❌ 无内置语音（可直接使用手机系统输入法语音听写） | ✅ 内置语音模式 |
+| **电脑文件浏览与大文件上传** | ✅ 授权目录浏览、代码语法高亮预览、按文件看 Diff、80 MB 分片断点上传与图片压缩 | 基础文件引用与附件上传 |
+| **离线上下文与用量面板** | ✅ 上下文占比圆环、近 5 小时 / 今日 / 近 7 天离线 Token 统计、可选读取本地 `agy-powertools` 额度池 | 基础额度查看 |
+| **移动端 PWA 与推送** | ✅ 零 CDN 轻量 PWA + 自托管 RFC 8291/8292 Web Push 锁屏通知 | ✅ 官方 Web 应用与推送通知 |
+
+> **推荐搭配用法**：日常手机随时续聊、看进度、传图与看文件首选 **Antigravity Web**（将「Web 提问桥接」设为 **仅 Web 活跃会话** 或出门时切 **始终开启**）；仅在需要“已有会话中途换模型”或“手动执行 `/compact`”时切回桌面端或官方 Remote Control。
+
+---
+
+## 依赖说明与本机集成清单
+
+本项目**不需要执行 `pip install` 或 `npm install`**（纯 Python 标准库 + 原生前端），但依赖以下运行环境与可选组件；所有可选依赖在缺失时都会优雅降级，不影响主功能运行：
+
+| 组件 / 集成项 | 是否必需 | 作用与写入位置说明 | 未安装 / 关闭时的表现 |
+| --- | :---: | --- | --- |
+| **Google Antigravity 2.0 桌面端** | **必需** | 托管 Sidecar 进程，注入 `ConversationService`（`ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`）与 `agentapi`，并在 `~/.gemini/antigravity/brain/` 生成会话日志。 | 无法作为 Sidecar 双向发送消息（单独运行仅能只读浏览历史日志）。 |
+| **Python 3.10+** | **必需** | 运行 `server.py`、`webpush.py` 与 `ask_question_hook.py`（零第三方库）。 | 安装脚本检测到版本低于 3.10 会中止安装。 |
+| **官方 `PreToolUse` Hook（`ask_question_hook.py`）** | 可选（强烈推荐） | 解决 Web 端无法提交 `ask_question` 弹窗的卡点。在 Web 端开启 `始终开启` 或 `仅 Web 活跃会话` 时，后端会自动安全合并写入 **`~/.gemini/config/hooks.json`** 中的 `"antigravity-web-ask-question"` 键（**保留你已有的其他 Hook**），并将模式与近期 Web 活跃会话时间戳保存在 `~/.gemini/antigravity/sidecar_data/antigravity-web/data/question_bridge.json`。 | 默认安装时为 `关闭`，不启用拦截；提问保持原版桌面弹窗，需在桌面端或官方 Remote Control 确认。 |
+| **Antigravity CLI（`agy`）** | 可选 | 后台异步调用 `agy models` 实时同步当前账号套餐可用模型，并持久化缓存至 `data/models_cache.json`。 | **不装 `agy` 也可正常选模型**：自动使用内置的官方 Antigravity 2.0 完整 20 模型目录并美化模型名称。 |
+| **`cloudflared`** | 可选 | 当 `.env` 开启 `WEB_ENABLE_TUNNEL=true` 时由 Sidecar 自动托管隧道，提供公网 HTTPS 远程访问（支持 Named Tunnel 与 Quick Tunnel）。 | 仅本机 / 局域网 / Tailscale / 自建反代访问时无需安装。 |
+| **系统 `curl`** | 可选 | 供 `webpush.py` 在向 Apple iOS Web Push 网关推送时作为 HTTP/2 TLS 兜底通道（规避部分 Python OpenSSL 环境握手差异）。 | 标准浏览器推送优先走 Python `urllib`；Web Push 本身亦为可选功能。 |
+| **`git`** | 可选 | 仅在「新建项目」弹窗勾选 **「同时初始化 Git 仓库（`git init`）」** 时调用。 | 未安装 `git` 时仍可正常新建项目目录与项目配置，仅跳过 `git init`。 |
+| **`agy-powertools` 插件** | 可选 | 纯离线读取 `~/.gemini/antigravity/plugin_data/agy-powertools/quota-samples.json`，在用量面板展示 5 小时 / 周剩余额度与重置倒计时。 | 未安装时自动隐藏额度区块，本地 Token 消耗与上下文占比统计完全不受影响。 |
 
 ---
 
@@ -96,6 +135,14 @@ chmod +x install.sh && ./install.sh
 1. **iPhone（iOS 16.4+）**：需通过 **HTTPS** 域名在 Safari 打开，点底部 **分享 → 添加到主屏幕**，再从主屏幕图标启动（Apple 仅允许主屏幕独立 PWA 接收 Web Push）；
 2. 点击侧边栏底部的 **铃铛图标** → 点击 **开启本机推送** 并允许系统通知权限；
 3. 点击 **发送测试推送** 即可当场验证系统通知。后续桌面端任务执行完毕或出现 `ask_question` 待确认提问时自动推送，点击通知直达对应会话。
+
+### 开启 Web 提问桥接（`ask_question` 手机端直接提交）
+
+1. 在 Web 端右上角点击 **`···` → Web 提问桥接**；
+2. 按使用场景选择模式（实时生效，无需重启 Sidecar 或桌面端）：
+   - **仅 Web 活跃会话（`web_active`）**：适合电脑与手机交替使用——纯在桌面端聊的会话仍弹原生按钮弹窗；最近 30 分钟内从 Web 发过消息或新建的会话自动转为 Web 可点选提交卡片。
+   - **始终开启（`always`）**：适合出门前或挂机场景——即使是电脑上发起的长任务，中途弹出提问也能在手机 Web 端直接点选继续，彻底告别卡死。
+   - **关闭（`off`）**：在 `~/.gemini/config/hooks.json` 中禁用桥接 Hook，恢复纯桌面原生弹窗。
 
 ### 新建项目与重命名会话
 
@@ -155,6 +202,7 @@ chmod +x install.sh && ./install.sh
 antigravity-web/
 ├── server.py                # 纯标准库 HTTP/SSE 后端与 Antigravity 桥接
 ├── webpush.py               # 零依赖 RFC 8291/8292 Web Push 加密与推送引擎
+├── ask_question_hook.py     # 官方 PreToolUse Hook：将 ask_question 桥接为 Web 非阻塞卡片
 ├── static/
 │   ├── index.html           # PWA 单页入口
 │   ├── style.css            # 双主题 UI 与移动端安全区样式

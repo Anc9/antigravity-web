@@ -24,20 +24,27 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 
 ## Key Features
 
-- **Zero Dependencies & Fast Switching**
-  - Backend uses only the Python 3.10+ standard library; frontend has zero external CDN dependencies with built-in Markdown rendering and offline syntax highlighting.
+- **Zero Python Package Dependencies & Instant Cache Busting**
+  - Backend uses only the Python 3.10+ standard library; frontend has zero external CDN dependencies with a CommonMark line-by-line fenced code parser and offline syntax highlighting (including JSON/JSONC).
+  - Automatic SHA-256 asset fingerprinting (`?h=<8hex>`) with `immutable` caching ensures frontend updates take effect immediately on reload without manual cache clearing.
   - LRU transcript parsing cache, automatic Gzip compression, tail slicing (`?tail=40`) for initial load, and in-memory frontend caching deliver instant conversation switching.
 - **1:1 Desktop Sync, Project Management & Live Streaming**
   - Organizes conversations by **Projects** and **Standalone Sessions** (synced directly with `~/.gemini/config/projects/*.json` and Antigravity `ConversationService`), automatically filtering out internal subagents.
   - Supports **creating new projects** directly from the Web/PWA console (auto-create a folder under `~/.gemini/antigravity/scratch/` with optional `git init`, bind an existing authorized folder, or create a folder-less project group), and creating, **renaming**, pinning, archiving, and searching conversations, plus browsing generated **Artifacts**.
-  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and one-click `/compact` fill) with a clean `···` overflow menu.
+  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), natural-aspect image message cards with lightbox viewer, semantic toast pills, and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and accurate `/compact` guidance) with a clean `···` overflow menu.
+- **Web Question Bridge (`ask_question` via Official `PreToolUse` Hook)**
+  - Because Antigravity's public Sidecar API cannot submit native desktop `ask_question` modals directly, **Antigravity Web** ships an optional official `PreToolUse` hook (`ask_question_hook.py`) managed from **`···` → Web Question Bridge** with three live-switchable modes:
+    - **`always`**: Intercepts `ask_question` in all conversations and converts it into a non-blocking clickable Web card (`Submit & Continue`), preventing deadlocks when away from your desk.
+    - **`web_active`**: Intercepts only conversations active from Web within the last 30 minutes; pure desktop conversations keep native desktop popups untouched.
+    - **`off`**: Disables the hook and restores pure desktop popups.
 - **Model Picker & Remote Workspace**
-  - Discovers local `agy` models asynchronously with disk caching, grouped cleanly by model family and reasoning tier.
-  - Read-only remote file browser (sortable by modified time or name), syntax-highlighted file preview, per-file diff patch viewer, client-side image compression, Gzip text upload compression, and **80 MB chunked file uploads** with XHR progress, cancellation, and per-chunk retries.
+  - Live-syncs local `agy models` asynchronously with disk caching when Antigravity CLI (`agy`) is installed, and automatically falls back to a built-in official Antigravity 2.0 20-model catalog (`Gemini 4 Neon / Carbon / Hydrogen`, `Claude Opus / Sonnet 5.5`, `Orchestrator`) with clean display labels when `agy` CLI is absent.
+  - Remembers your preferred model for new conversations and surfaces clear validation messages if your account plan does not include a chosen model.
+  - Read-only remote file browser (sortable by modified time or name), syntax-highlighted file preview, per-file diff patch viewer, redesigned bottom-left `+` attach menu (Photos / Files / PC Browse), 64×64 image upload tiles with live progress, client-side image compression, Gzip text upload compression, and **80 MB chunked file uploads** with cancellation and per-chunk retries.
 - **Mobile PWA, QR Pairing & Push Notifications**
   - Three-state theme toggle (**System / Light / Dark**) with edge-to-edge mobile drawer swipe gestures, keyboard-aware bottom anchoring, uncluttered mobile topbar (`Context %` + `Artifacts` + `···`), and iOS Home Screen full-screen PWA adaptation.
   - **One-Time QR Pairing**: Generate a 120-second single-use QR code offline (built-in SVG encoder) to sign in on mobile without typing long tokens.
-  - **Zero-Dependency Web Push**: Built-in RFC 8291 (`aes128gcm`) & RFC 8292 (VAPID ES256) push engine delivers background/lock-screen notifications when a task completes or an `ask_question` prompt awaits approval.
+  - **Zero-Dependency Web Push**: Built-in RFC 8291 (`aes128gcm`) & RFC 8292 (VAPID ES256) push engine delivers background/lock-screen notifications when a task completes or an `ask_question` prompt awaits your choice.
 - **Security by Default**
   - Binds to `127.0.0.1` only by default.
   - Revocable server-side session tokens (30-day expiry, immediate invalidation on logout, automatic `Secure` cookie over HTTPS), strict `Origin` & `X-CSRF-Token` validation on writes, and atomic rate limiting.
@@ -45,10 +52,43 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 
 ---
 
-## Requirements
+## Comparison: Antigravity Web vs. Official Remote Control
 
-- **Google Antigravity 2.0** desktop app
-- **Python 3.10+** (no `pip install` required)
+**Antigravity Web** is designed as a **self-hosted, proxy-free companion** to Google's official [Antigravity Remote Control](https://antigravity.google/docs/remote-control) (`https://antigravity.google.com`). Because Antigravity Web only uses Antigravity 2.0's public Sidecar APIs (`ConversationService`, `agentapi`, and official `hooks.json`), each has distinct strengths and boundaries:
+
+| Capability | Antigravity Web (This Project) | Official Antigravity Remote Control |
+| --- | --- | --- |
+| **Network & Proxy** | ✅ **Self-hosted / proxy-free** over localhost, LAN, Tailscale, or your own Cloudflare Tunnel | ⚠️ Requires direct access to `antigravity.google.com` (Google cloud relay) |
+| **Authentication & Privacy** | ✅ Local token + 120s one-time QR pairing + optional Cloudflare Access; transcripts never leave your tunnel | Google Account OAuth via Google's Remote Control relay |
+| **Desktop Conversation Sync** | ✅ 1:1 live SSE sync with Desktop App (`brain/` + `ConversationService`) | ✅ Native real-time sync with Desktop App & CLI |
+| **New Conversation Model Selection** | ✅ Full model picker (20 official models via `agy models` or built-in catalog) | ✅ Full model picker |
+| **Mid-Conversation Model Switching** | ❌ Not exposed by public Sidecar API (selecting another model opens New Conversation pre-filled with current project & draft) | ✅ Supported natively inside an active conversation |
+| **`ask_question` Interactive Selection** | ✅ **Supported via optional official `PreToolUse` Hook** (`always` / `web_active` / `off` modes convert prompts into non-blocking clickable Web cards; native desktop modals cannot be clicked directly via Sidecar API) | ✅ Native `Submit / Skip` directly on desktop modals |
+| **Manual `/compact` & Slash Commands** | ⚠️ `agentapi send-message` delivers queued system messages and cannot trigger host `/compact` (UI guards against accidental `/compact` sends; automatic host compaction still triggers near context limits) | ✅ Native `/compact` and UI slash commands |
+| **Tool Permission Approval / Stop** | ❌ No public Sidecar API for interactive Allow/Deny or Cancel (best paired with Desktop's Auto/Turbo permission preset) | ✅ Native Allow/Deny prompts and Stop button |
+| **Voice Dictation** | ❌ Not built-in (use mobile OS keyboard dictation) | ✅ Built-in voice mode |
+| **Remote PC File Browser & Large Uploads** | ✅ Read-only authorized directory browser, syntax preview, diff viewer, 80 MB chunked uploads & image compression | Basic file mentions / attachments |
+| **Offline Context & Token Analytics** | ✅ Context % ring, 5h / today / 7d local token stats, offline `agy-powertools` quota pools | Basic usage view |
+| **Mobile PWA & Push Notifications** | ✅ Lightweight zero-CDN PWA + self-hosted RFC 8291/8292 Web Push | ✅ Official web app + push notifications |
+
+> **Recommended pairing**: Use **Antigravity Web** as your fast, proxy-free daily mobile console (with **Web Question Bridge** set to `web_active` or `always`), and fall back to Desktop App or official Remote Control only when you need mid-conversation model switching or manual `/compact`.
+
+---
+
+## Dependencies, Official Integrations & Local Files
+
+Antigravity Web installs **zero third-party Python packages** and **zero npm/CDN libraries**, but relies on the following host components and optional integrations:
+
+| Component | Required? | Purpose | Behavior if Absent |
+| --- | :---: | --- | --- |
+| **Google Antigravity 2.0 Desktop App** | **Required** | Hosts the Sidecar process, provides `ConversationService` (`ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`), `agentapi`, and local transcripts under `~/.gemini/antigravity/brain/`. | Cannot run as an integrated sidecar (read-only transcript browsing only if launched standalone). |
+| **Python 3.10+** | **Required** | Runs `server.py`, `webpush.py`, and `ask_question_hook.py` using only the Python standard library. | Installer aborts if Python < 3.10. |
+| **Official `PreToolUse` Hook (`ask_question_hook.py`)** | Optional (Recommended) | Enables clicking and submitting `ask_question` prompts from Web. When switched to `always` or `web_active`, Antigravity Web safely merges key `"antigravity-web-ask-question"` into **`~/.gemini/config/hooks.json`** (preserving all your other hooks) and stores mode/active timestamps in `~/.gemini/antigravity/sidecar_data/antigravity-web/data/question_bridge.json`. | When `off` (default on fresh install), `hooks.json` is disabled/untouched and `ask_question` prompts remain desktop-only modals. |
+| **Antigravity CLI (`agy`)** | Optional | Periodically runs `agy models` in the background to live-sync the exact models enabled on your account plan (`models_cache.json`). | **Works out of the box without `agy`**: falls back to the built-in 20-model Antigravity 2.0 catalog and algorithmic label formatter. |
+| **`cloudflared`** | Optional | Managed automatically when `WEB_ENABLE_TUNNEL=true` for public HTTPS remote access (Named Tunnel or Quick Tunnel). | Not needed for localhost, LAN, Tailscale, or your own reverse proxy. |
+| **System `curl`** | Optional | Used by `webpush.py` as an HTTP/2 TLS fallback for Apple iOS Web Push endpoints when Python's bundled OpenSSL encounters TLS handshake issues. | Python `urllib` handles standard push endpoints; Web Push itself is optional. |
+| **`git`** | Optional | Used only when the **"Initialize Git repository (`git init`)"** checkbox is enabled in the New Project modal. | Project creation still works without `git` (the `git init` option is skipped/hidden). |
+| **`agy-powertools` Plugin** | Optional | Offline read of `~/.gemini/antigravity/plugin_data/agy-powertools/quota-samples.json` to display 5h/weekly quota bars and reset timers. | Quota section hides cleanly when not installed; local token usage stats still work independently. |
 
 ---
 
@@ -96,6 +136,14 @@ The installer deploys files to `~/.gemini/config/sidecars/antigravity-web/`, gen
 1. **iPhone (iOS 16.4+)**: Open your **HTTPS** URL in Safari, tap **Share → Add to Home Screen**, then launch from the Home Screen icon (required by Apple for Web Push).
 2. Click the **Bell icon** in the sidebar footer, tap **Enable Push**, and grant notification permission.
 3. Click **Send Test Push** to verify immediately. You will automatically receive notifications when a desktop run completes or an `ask_question` card awaits your confirmation — tapping jumps straight to that conversation.
+
+### Enable Web Question Bridge (`ask_question`)
+
+1. Open **`···` → Web Question Bridge** in the top-right bar of Antigravity Web.
+2. Choose your preferred mode (takes effect immediately without restarting the Sidecar or Desktop App):
+   - **Web Active Only (`web_active`)**: Recommended if you regularly switch between PC desktop and phone — pure desktop chats keep native popups, while conversations you messaged or created from Web within the last 30 minutes convert `ask_question` into clickable Web cards.
+   - **Always On (`always`)**: Recommended before stepping away from your desk — even long-running tasks started on desktop will never stall on desktop-only popups.
+   - **Off (`off`)**: Disables the hook entry in `~/.gemini/config/hooks.json`.
 
 ### Create Projects & Rename Conversations
 
@@ -155,6 +203,7 @@ Use `tailscale serve` or any HTTPS reverse proxy forwarding to `http://127.0.0.1
 antigravity-web/
 ├── server.py                # Standard-library HTTP/SSE server & Antigravity bridge
 ├── webpush.py               # Zero-dependency RFC 8291/8292 Web Push engine
+├── ask_question_hook.py     # Official PreToolUse hook for non-blocking Web question cards
 ├── static/
 │   ├── index.html           # PWA entry point
 │   ├── style.css            # Dual-theme UI & mobile safe-area layout
