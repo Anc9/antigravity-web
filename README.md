@@ -31,10 +31,9 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 - **1:1 Desktop Sync, Project Management & Live Streaming**
   - Organizes conversations by **Projects** and **Standalone Sessions** (synced directly with `~/.gemini/config/projects/*.json` and Antigravity `ConversationService`), automatically filtering out internal subagents.
   - Supports **creating new projects** directly from the Web/PWA console (auto-create a folder under `~/.gemini/antigravity/scratch/` with optional `git init`, bind an existing authorized folder, or create a folder-less project group), and creating, **renaming**, pinning, archiving, and searching conversations, plus browsing generated **Artifacts**.
-  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), natural-aspect image message cards with lightbox viewer, semantic toast pills, and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and one-click **`/compact` Compress & Continue**) with a clean `···` overflow menu.
-- **Slash Command Palette (`/`) & Web `/compact` Continuation**
-  - Typing **`/`** (or tapping the quick `/` button on mobile) opens an interactive command palette that auto-discovers built-in workflow commands (`/compact`, `/plan`, `/grill-me`, `/goal`, `/schedule`, `/browser`, `/learn`), project skills (`.agents/skills/`), user global skills (`~/.gemini/config/skills/`), Antigravity built-in skills (`/swarm`, `/run-workflow`, `/automation`, etc.), and enabled plugin skills, with desktop-only commands (`/boost`, `/teamwork`, `/btw`) clearly marked.
-  - **`/compact [focus or follow-up]`** extracts a high-density structured checkpoint from the current conversation (user request timeline, aggregated modified files, artifact links, active steps, and recent turns), automatically launches a fresh low-context continuation session under the **same Project and Model** via `CreateConversation`, and collapses the handoff digest into a tidy expandable card.
+  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), natural-aspect image message cards with lightbox viewer, semantic toast pills, and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and automatic-compaction reminders) with a clean `···` overflow menu.
+- **Interactive Slash Command Palette (`/`)**
+  - Typing **`/`** (or tapping the bottom-bar `/` button on mobile without pulling up the keyboard) opens a searchable command palette that auto-discovers built-in workflow commands (`/plan`, `/grill-me`, `/goal`, `/schedule`, `/browser`, `/learn`), project skills (`.agents/skills/`), user global skills (`~/.gemini/config/skills/` & `~/.agents/skills/`), Antigravity built-in skills (`/swarm`, `/run-workflow`, `/automation`, `/plugin`, etc.), and enabled plugin skills, while clearly flagging unsupported host-only commands (`/compact`, `/boost`, `/teamwork`, `/btw`) to prevent accidental sends.
 - **Web Question Bridge (`ask_question` via Official `PreToolUse` Hook)**
   - Because Antigravity's public Sidecar API cannot submit native desktop `ask_question` modals directly, **Antigravity Web** ships an optional official `PreToolUse` hook (`ask_question_hook.py`) managed from **`···` → Web Question Bridge** with three live-switchable modes:
     - **`web_active` (Recommended — Per-Turn Auto-Detection)**: Inspects the latest real user turn in `transcript.jsonl` with zero delay — turns initiated from Web (`agentapi` message or Web-created Turn 0) are bridged to clickable Web cards, while replying back in Desktop App immediately restores native desktop popups in the exact same conversation.
@@ -67,7 +66,7 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 | **New Conversation Model Selection** | ✅ Full model picker (20 official models via `agy models` or built-in catalog) | ✅ Full model picker |
 | **Mid-Conversation Model Switching** | ❌ Not exposed by public Sidecar API (selecting another model opens New Conversation pre-filled with current project & draft) | ✅ Supported natively inside an active conversation |
 | **`ask_question` Interactive Selection** | ✅ **Supported via optional official `PreToolUse` Hook** (`always` / `web_active` / `off` modes convert prompts into non-blocking clickable Web cards; native desktop modals cannot be clicked directly via Sidecar API) | ✅ Native `Submit / Skip` directly on desktop modals |
-| **Manual `/compact` & Slash Commands** | ✅ **Interactive `/` command palette** (all local/plugin/built-in skills + `/plan`, `/grill-me`, `/goal`, `/schedule`, `/browser`, `/learn`) + **`/compact` Compress & Continue** (extracts structured checkpoint into a fresh low-context session in the same project & model; in-place `/compact` & `/boost` / `/teamwork` / `/btw` remain desktop-only) | ✅ Native in-place `/compact` and all UI slash commands |
+| **Slash Commands & `/compact`** | ✅ **Interactive `/` palette** for all local/plugin/built-in skills + `/plan`, `/grill-me`, `/goal`, `/schedule`, `/browser`, `/learn`; ❌ host-only `/compact`, `/boost`, `/teamwork`, `/btw` not supported (automatic host compaction still triggers near context limits) | ✅ Native in-place `/compact` and all UI slash commands |
 | **Tool Permission Approval / Stop** | ❌ No public Sidecar API for interactive Allow/Deny or Cancel (best paired with Desktop's Auto/Turbo permission preset) | ✅ Native Allow/Deny prompts and Stop button |
 | **Voice Dictation** | ❌ Not built-in (use mobile OS keyboard dictation) | ✅ Built-in voice mode |
 | **Remote PC File Browser & Large Uploads** | ✅ Read-only authorized directory browser, syntax preview, diff viewer, 80 MB chunked uploads & image compression | Basic file mentions / attachments |
@@ -75,6 +74,29 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 | **Mobile PWA & Push Notifications** | ✅ Lightweight zero-CDN PWA + self-hosted RFC 8291/8292 Web Push | ✅ Official web app + push notifications |
 
 > **Recommended pairing**: Use **Antigravity Web** as your fast, proxy-free daily mobile console (with **Web Question Bridge** set to `web_active` or `always`), and fall back to Desktop App or official Remote Control only when you need mid-conversation model switching or manual `/compact`.
+
+---
+
+## Slash Commands Support (`/`)
+
+Type **`/`** in the composer (or tap the bottom-bar **`/`** button on mobile) to open the searchable slash command palette. Because Antigravity Web communicates through the public Sidecar API, slash command support is split cleanly as follows:
+
+### Supported in Antigravity Web
+
+| Category | Commands | How It Works |
+| --- | --- | --- |
+| **Built-in Workflow Commands** | `/plan`, `/grill-me`, `/goal`, `/schedule`, `/browser`, `/learn` | Expanded server-side into structured workflow directives (rendered as a compact `/cmd` chip in chat) that drive Antigravity's built-in tools (`schedule`, `browser` subagent, artifacts, etc.). |
+| **Project & User Custom Skills** | Any skill under `<project>/.agents/skills/*/SKILL.md`, `~/.gemini/config/skills/*/SKILL.md`, or `~/.agents/skills/*/SKILL.md` | Auto-discovered from YAML frontmatter (`name`, `description`; skips `disable-slash-command: true`). Server-side expansion directs the agent to read the `SKILL.md` and execute your task. |
+| **Antigravity Built-in & Enabled Plugin Skills** | `/swarm`, `/run-workflow`, `/automation`, `/plugin`, `/antigravity-guide`, `/agy-customizations`, `/generative_ui`, `/mcp-app-development`, plus skills from enabled plugins under `~/.gemini/config/plugins/*/skills/` | Auto-discovered and expanded identically to custom skills; disabled plugins in `~/.gemini/config/config.json` are excluded automatically. |
+
+### Not Supported in Antigravity Web (Desktop App / Official Remote Control Only)
+
+| Command | Why It Is Unsupported | Workaround / Alternative |
+| --- | --- | --- |
+| **`/compact`** | In-place compaction rewrites internal conversation history into a `<CONTEXT_SUMMARY>` checkpoint via a private host RPC not exposed to Sidecars (`agentapi send-message` delivers queued messages and cannot trigger host compaction). | Keep chatting in the same conversation — Antigravity Desktop **auto-compacts** in-place near the context limit; or run `/compact` in Desktop App / official Remote Control. (The Web composer blocks accidental `/compact` sends.) |
+| **`/boost`**, **`/teamwork`** | Require host-level multi-agent orchestrator routing, hidden internal prompts, and plan-gated execution engines. | Trigger from Desktop App or official Remote Control. |
+| **`/btw`** | Requires a read-only side-fork invisible to the main conversation transcript. | Trigger from Desktop App or official Remote Control. |
+| **CLI TUI Commands** (`/diff`, `/context`, `/resume`, `/model`, `/effort`, `/permissions`, `/clear`, `/voice`) | Terminal UI controls specific to `agy` CLI. | Use Antigravity Web's native UI panels (Files Changed diff viewer, topbar Context % ring, sidebar conversation switcher, and New Conversation model picker). |
 
 ---
 

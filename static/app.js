@@ -1774,34 +1774,6 @@
   function renderUserBubbleHtml(text) {
     const raw = String(text || "").trim();
     if (!raw) return "";
-    if (raw.startsWith("[AGY_WEB_COMPACT_HANDOFF")) {
-      const mHead = raw.match(/^\[AGY_WEB_COMPACT_HANDOFF([^\]]*)\]\s*/);
-      const attrs = mHead ? mHead[1] : "";
-      const tMatch = attrs.match(/title="([^"]*)"/);
-      const pMatch = attrs.match(/context_pct="([^"]*)"/);
-      const srcTitle = tMatch ? tMatch[1] : "原会话";
-      const srcPct = pMatch ? pMatch[1] : "";
-      let body = mHead ? raw.slice(mHead[0].length) : raw;
-      let followup = "";
-      const fuIdx = body.indexOf("[USER_FOLLOWUP]");
-      if (fuIdx >= 0) {
-        followup = body.slice(fuIdx + "[USER_FOLLOWUP]".length).trim();
-        body = body.slice(0, fuIdx).replace(/---\s*[\s\S]*$/, "").trim();
-      } else {
-        body = body.replace(/\n---\n[\s\S]*$/, "").trim();
-      }
-      const pctLabel = srcPct && Number(srcPct) > 0 ? `，原占用 ${srcPct}%` : "";
-      const cardHtml =
-        `<details class="compact-handoff-card">` +
-        `<summary>` +
-        `<span class="ch-badge">/compact</span>` +
-        `<span class="ch-title">已压缩上下文检查点（来自「${escHtml(srcTitle)}」${escHtml(pctLabel)}）</span>` +
-        `</summary>` +
-        `<div class="ch-body md">${renderMarkdown(body)}</div>` +
-        `</details>`;
-      const fuHtml = followup ? `<div class="bubble">${escHtml(followup)}</div>` : "";
-      return `${cardHtml}${fuHtml}`;
-    }
     if (raw.startsWith("[AGY_WEB_SLASH")) {
       const mCmd = raw.match(/^\[AGY_WEB_SLASH\s+cmd="([^"]+)"\]/);
       const utIdx = raw.indexOf("[USER_TASK]");
@@ -3955,7 +3927,7 @@
     setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 220);
     setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 380);
   });
-  // --- 斜杠命令弹出菜单（/compact + 内置工作流 + 本机全部 Skill） ---
+  // --- 斜杠命令弹出菜单（内置工作流 + 本机全部 Skill） ---
   const slashState = {
     commands: [],
     filtered: [],
@@ -3963,7 +3935,6 @@
     open: false,
     viaButton: false,
     loadedProj: null,
-    compacting: false,
   };
 
   async function loadSlashCommands(projectId) {
@@ -4019,7 +3990,7 @@
       list.innerHTML = matched
         .map((c, idx) => {
           const isAct = idx === slashState.activeIdx;
-          const cls = `slash-item${isAct ? " active" : ""}${c.desktop_only ? " desktop-only" : ""}${c.kind === "compact" ? " is-compact" : ""}`;
+          const cls = `slash-item${isAct ? " active" : ""}${c.desktop_only ? " desktop-only" : ""}`;
           const hint = c.arg_hint ? `<span class="slash-arg">${escHtml(c.arg_hint)}</span>` : "";
           const badge = c.badge ? `<span class="slash-badge">${escHtml(c.badge)}</span>` : "";
           return (
@@ -4044,14 +4015,15 @@
     const openedViaBtn = slashState.viaButton;
     closeSlashMenu();
     if (cmd.desktop_only) {
-      showToast(`/${cmd.name} 需要桌面端底层宿主引擎支持，请在桌面端或官方 Remote Control 使用`, 3200, { type: "info" });
+      const tip = cmd.name === "compact"
+        ? "/compact 原地压缩需在桌面端或官方 Remote Control 触发（接近上下文上限时桌面端会自动压缩）"
+        : `/${cmd.name} 需要桌面端底层宿主引擎支持，请在桌面端或官方 Remote Control 使用`;
+      showToast(tip, 3400, { type: "info" });
       return;
     }
     const curVal = promptInput.value || "";
     const hasSlashPrefix = /^\/[A-Za-z0-9_.:-]*$/.test(curVal);
-    const nextVal = cmd.kind === "compact"
-      ? (openedViaBtn ? "/compact" : "/compact ")
-      : (hasSlashPrefix || !curVal.trim() ? `/${cmd.name} ` : `/${cmd.name} ${curVal.trim()}`);
+    const nextVal = hasSlashPrefix || !curVal.trim() ? `/${cmd.name} ` : `/${cmd.name} ${curVal.trim()}`;
     promptInput.value = nextVal;
     promptInput.style.height = "auto";
     promptInput.style.height = Math.min(promptInput.scrollHeight, 132) + "px";
@@ -4110,41 +4082,6 @@
     });
   }
 
-  async function runCompactConversation(instruction) {
-    if (!state.activeId || slashState.compacting || state.sending) return;
-    const targetConvId = state.activeId;
-    slashState.compacting = true;
-    const compactBtn = $("usage-compact-btn");
-    if (compactBtn) {
-      compactBtn.disabled = true;
-      compactBtn.textContent = "正在压缩续聊...";
-    }
-    $("send-btn").disabled = true;
-    showToast("正在提取上下文并创建压缩续聊会话...", 12000, { type: "info" });
-    try {
-      const res = await api(`/api/conversations/${encodeURIComponent(targetConvId)}/compact`, {
-        method: "POST",
-        body: JSON.stringify({ instruction: String(instruction || "").trim() }),
-      });
-      closeUsageModal();
-      const pctNote = res && res.source_context_pct ? `（原占用 ${res.source_context_pct}%）` : "";
-      showToast(`已创建低占用压缩续聊会话${pctNote}`, 3200, { type: "success" });
-      await loadConversations(true);
-      if (res && res.conversation_id) {
-        selectConversation(res.conversation_id);
-      }
-    } catch (err) {
-      showToast("压缩失败：" + err.message, 3400, { type: "error" });
-    } finally {
-      slashState.compacting = false;
-      $("send-btn").disabled = false;
-      if (compactBtn) {
-        compactBtn.disabled = false;
-        compactBtn.textContent = "一键压缩续聊 (/compact)";
-      }
-    }
-  }
-
   promptInput.addEventListener("input", () => {
     promptInput.style.height = "auto";
     promptInput.style.height = Math.min(promptInput.scrollHeight, 132) + "px";
@@ -4176,14 +4113,9 @@
         return;
       }
       if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-        // 若用户已完整输入 /compact 并直接按回车，放行直接触发压缩
-        if (e.key === "Enter" && /^\/compact$/i.test((promptInput.value || "").trim())) {
-          closeSlashMenu();
-        } else {
-          e.preventDefault();
-          applySlashSelection(slashState.activeIdx);
-          return;
-        }
+        e.preventDefault();
+        applySlashSelection(slashState.activeIdx);
+        return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
@@ -4208,16 +4140,13 @@
       }
       return;
     }
-    if (state.sending || slashState.compacting || !state.activeId) return;
-    const mCompact = !state.attachments.length ? rawText.match(/^\/compact(?:\s+([\s\S]*))?$/i) : null;
-    if (mCompact) {
-      const instr = (mCompact[1] || "").trim();
-      promptInput.value = "";
-      promptInput.style.height = "auto";
-      const curDraft = getConvDraft(state.activeId);
-      curDraft.text = "";
-      syncSendReady();
-      await runCompactConversation(instr);
+    if (state.sending || !state.activeId) return;
+    if (!state.attachments.length && /^\/(compact|boost|teamwork|btw)(?:\s|$)/i.test(rawText)) {
+      const hitCmd = rawText.match(/^\/([a-z]+)/i)[1].toLowerCase();
+      const warnMsg = hitCmd === "compact"
+        ? "Web 端无法触发原地 /compact，请到桌面端或官方 Remote Control 发送（接近上限会自动压缩）"
+        : `/${hitCmd} 需在电脑桌面端或官方 Remote Control 触发`;
+      showToast(warnMsg, 3600, { type: "warn" });
       return;
     }
     if (state.attachments.some((a) => a.uploading)) {
@@ -5279,12 +5208,6 @@
       renderUsageWindowSection();
     });
   });
-  if ($("usage-compact-btn")) {
-    $("usage-compact-btn").addEventListener("click", async () => {
-      await runCompactConversation("");
-    });
-  }
-
   $("search-input").addEventListener("input", () => loadConversations(true));
   if ($("toggle-archived-btn")) {
     $("toggle-archived-btn").addEventListener("click", () => {

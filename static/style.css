@@ -1832,9 +1832,6 @@ html, body {
   background: var(--surface-2);
   border-color: var(--border);
 }
-.slash-item.is-compact .slash-name {
-  color: var(--accent);
-}
 .slash-item.desktop-only {
   opacity: 0.58;
 }
@@ -1869,11 +1866,6 @@ html, body {
   border: 1px solid var(--border);
   flex-shrink: 0;
 }
-.slash-item.is-compact .slash-badge {
-  background: rgba(59, 130, 246, 0.12);
-  color: var(--accent);
-  border-color: rgba(59, 130, 246, 0.28);
-}
 .slash-desc {
   font-size: 11.5px;
   line-height: 1.4;
@@ -1884,53 +1876,7 @@ html, body {
   overflow: hidden;
 }
 
-/* 压缩续聊检查点折叠卡片 & 斜杠命令气泡标签 */
-.compact-handoff-card {
-  max-width: min(560px, 92%);
-  border: 1px solid rgba(59, 130, 246, 0.30);
-  border-radius: 13px;
-  background: var(--surface);
-  overflow: hidden;
-  text-align: left;
-  margin-bottom: 6px;
-}
-.compact-handoff-card summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 9px 12px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--text-strong);
-  background: rgba(59, 130, 246, 0.06);
-}
-.compact-handoff-card summary::-webkit-details-marker { display: none; }
-.ch-badge {
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: rgba(59, 130, 246, 0.16);
-  color: var(--accent);
-  flex-shrink: 0;
-}
-.ch-title {
-  flex: 1;
-  min-width: 0;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.ch-body {
-  padding: 10px 12px 12px;
-  border-top: 1px solid var(--border);
-  font-size: 12.5px;
-  max-height: 360px;
-  overflow-y: auto;
-}
+/* 斜杠命令气泡标签 */
 .slash-cmd-chip {
   display: inline-block;
   font-family: var(--mono);

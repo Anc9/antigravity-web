@@ -1350,14 +1350,6 @@ _INTERNAL_ONLY_SKILLS = {
 
 _BUILTIN_WORKFLOW_SLASH_CMDS: list[dict[str, Any]] = [
     {
-        "name": "compact",
-        "kind": "compact",
-        "badge": "压缩续聊",
-        "arg_hint": "[保留重点或后续指令]",
-        "description": "提取当前会话上下文检查点并自动创建低占用续聊会话（保留所属项目、模型与关键进度）",
-        "desktop_only": False,
-    },
-    {
         "name": "plan",
         "kind": "workflow",
         "badge": "规划",
@@ -1426,6 +1418,14 @@ _BUILTIN_WORKFLOW_SLASH_CMDS: list[dict[str, Any]] = [
 ]
 
 _DESKTOP_ONLY_SLASH_CMDS: list[dict[str, Any]] = [
+    {
+        "name": "compact",
+        "kind": "desktop_only",
+        "badge": "仅桌面端",
+        "arg_hint": "[保留重点]",
+        "description": "原地压缩上下文（需桌面端或官方 Remote Control；接近上限时桌面端会自动压缩）",
+        "desktop_only": True,
+    },
     {
         "name": "boost",
         "kind": "desktop_only",
@@ -1637,6 +1637,8 @@ def expand_slash_command(prompt: str, project_id: str = "") -> str:
             continue
         kind = item.get("kind")
         if kind == "desktop_only":
+            if item["name"] == "compact":
+                raise ValueError("/compact 原地压缩仅支持在电脑桌面端或官方 Remote Control 中触发（接近上下文上限时桌面端也会自动压缩）。")
             raise ValueError(f"/{item['name']} 需要桌面端底层宿主引擎支持，请在电脑桌面端或官方 Remote Control 中使用。")
         if kind == "workflow":
             directive = str(item.get("directive") or "").strip()
@@ -1651,209 +1653,6 @@ def expand_slash_command(prompt: str, project_id: str = "") -> str:
                 f"并严格遵循其中的步骤与规则处理以下请求：\n\n[USER_TASK]\n{body}"
             )
     return raw
-
-
-def _next_compact_title(old_title: str) -> str:
-    base = re.sub(r"\s*[（(]压缩续聊(?:\s*#\d+)?[)）]\s*$", "", (old_title or "").strip()).strip()
-    m_num = re.search(r"[（(]压缩续聊\s*#(\d+)[)）]\s*$", (old_title or "").strip())
-    if m_num:
-        nxt = int(m_num.group(1)) + 1
-        return f"{base or '会话'} (压缩续聊 #{nxt})"
-    if re.search(r"[（(]压缩续聊[)）]\s*$", (old_title or "").strip()):
-        return f"{base or '会话'} (压缩续聊 #2)"
-    return f"{base or '会话'} (压缩续聊)"
-
-
-def compact_conversation(conv_id: str, instruction: str, logger: logging.Logger) -> dict[str, Any]:
-    """
-    Web 端 `/compact` 压缩续聊引擎：
-    从旧会话的完整日志与产物目录提取高密度上下文检查点，并在同一所属项目与同一模型下
-    通过官方 `ConversationService/CreateConversation` 创建低占用续聊新会话。
-    """
-    if not UUID_RE.match(conv_id):
-        raise ValueError("非法的会话 ID")
-    tpath = resolve_transcript(conv_id)
-    if not tpath or not tpath.is_file():
-        raise ValueError("未找到当前会话的本地日志，无法压缩")
-
-    parsed = parse_conversation_messages(conv_id, tail=240)
-    msgs = parsed.get("messages") or []
-    has_assistant = any(m.get("role") == "assistant" and (m.get("content") or "").strip() for m in msgs)
-    if not has_assistant:
-        raise ValueError("当前会话尚无完整的助手回复，暂不需要压缩")
-
-    ls_item = _get_cached_ls_item(conv_id, ttl=1.0)
-    meta = ls_item.get("metadata") or {}
-    project_id = str(meta.get("projectId") or "").strip()
-    if project_id == "outside-of-project":
-        project_id = ""
-
-    old_title = str(parsed.get("title") or f"会话 {conv_id[:8]}").strip()
-    cur_model = str(parsed.get("current_model") or "").strip()
-    ctx_usage = parsed.get("context_usage") or {}
-    src_pct = float(ctx_usage.get("context_pct") or 0.0)
-    src_tokens = int(ctx_usage.get("context_tokens") or 0)
-
-    # 1. 收集用户需求列表、全局文件改动汇总、最近关键对话回合
-    user_reqs: list[str] = []
-    agg_files: dict[str, dict[str, int]] = {}
-    turns: list[tuple[str, str]] = []
-    cur_u = ""
-    cur_a_parts: list[str] = []
-
-    for m in msgs:
-        role = m.get("role")
-        txt = str(m.get("content") or "").strip()
-        fc = m.get("files_changed")
-        if isinstance(fc, dict):
-            for fobj in fc.get("files") or []:
-                fp = str(fobj.get("path") or fobj.get("name") or "").strip()
-                if not fp:
-                    continue
-                rec = agg_files.setdefault(fp, {"added": 0, "deleted": 0})
-                rec["added"] += int(fobj.get("added") or 0)
-                rec["deleted"] += int(fobj.get("deleted") or 0)
-        if role == "user":
-            if cur_u or cur_a_parts:
-                turns.append((cur_u, "\n\n".join(cur_a_parts).strip()))
-            # 若上一条本身是压缩检查点，剥离包装头保留核心意图
-            clean_u = txt
-            if clean_u.startswith("[AGY_WEB_COMPACT_HANDOFF"):
-                fu_idx = clean_u.find("[USER_FOLLOWUP]")
-                clean_u = clean_u[fu_idx + len("[USER_FOLLOWUP]") :].strip() if fu_idx >= 0 else "（继承上一次压缩检查点）"
-            elif clean_u.startswith("[AGY_WEB_SLASH"):
-                ut_idx = clean_u.find("[USER_TASK]")
-                if ut_idx >= 0:
-                    clean_u = clean_u[ut_idx + len("[USER_TASK]") :].strip()
-            cur_u = clean_u
-            cur_a_parts = []
-            if clean_u:
-                one_line = re.sub(r"\s+", " ", clean_u).strip()
-                user_reqs.append(one_line[:220])
-        elif role == "assistant" and txt and not m.get("intermediate"):
-            cur_a_parts.append(txt)
-    if cur_u or cur_a_parts:
-        turns.append((cur_u, "\n\n".join(cur_a_parts).strip()))
-
-    # 2. 扫描旧会话产物文档
-    brain_dir = BRAIN_DIR / conv_id
-    artifacts_lines: list[str] = []
-    if brain_dir.is_dir() and not brain_dir.is_symlink():
-        for ap in sorted(brain_dir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:12]:
-            if ap.name.startswith(".") or ap.is_symlink():
-                continue
-            try:
-                sz = ap.stat().st_size
-                artifacts_lines.append(f"- `{ap.name}` ({sz} bytes): `{str(ap.resolve()).replace(chr(92), '/')}`")
-            except OSError:
-                continue
-
-    # 3. 构造高密度检查点正文（总长度控制在 ~16,000 字符以内，确保新会话占用极低）
-    sections: list[str] = []
-    tpath_norm = str(tpath.resolve()).replace("\\", "/")
-    brain_norm = str(brain_dir.resolve()).replace("\\", "/")
-    sections.append(
-        "## 1. 会话来源与定位\n"
-        f"- 原会话标题：{old_title}\n"
-        f"- 原会话 ID：`{conv_id}`\n"
-        f"- 压缩前上下文占用：{src_pct:.1f}% ({src_tokens} tokens)\n"
-        f"- 原完整日志路径（按需查阅早期细节）：`{tpath_norm}`\n"
-        f"- 原会话产物目录：`{brain_norm}`"
-    )
-
-    if user_reqs:
-        req_slice = user_reqs if len(user_reqs) <= 16 else (user_reqs[:4] + ["...（中间轮次已压缩）..."] + user_reqs[-10:])
-        sections.append(
-            "## 2. 历史需求脉络\n" + "\n".join(f"{idx + 1}. {r}" for idx, r in enumerate(req_slice))
-        )
-
-    if agg_files:
-        file_lines = [
-            f"- `{fp}` (+{st['added']} / -{st['deleted']})"
-            for fp, st in list(agg_files.items())[:35]
-        ]
-        sections.append("## 3. 已涉及/修改文件汇总\n" + "\n".join(file_lines))
-
-    if artifacts_lines:
-        sections.append("## 4. 会话产物文档（Artifacts）\n" + "\n".join(artifacts_lines))
-
-    active_steps = parsed.get("active_steps") or []
-    if active_steps:
-        step_lines = [f"- [{s.get('status', 'pending')}] {s.get('title', '')}" for s in active_steps[:12]]
-        sections.append("## 5. 当前任务清单状态\n" + "\n".join(step_lines))
-
-    recent_turns = turns[-6:]
-    budget = 11500
-    per_turn_cap = max(1200, budget // max(1, len(recent_turns)))
-    turn_blocks: list[str] = []
-    for t_idx, (u_txt, a_txt) in enumerate(recent_turns, start=max(1, len(turns) - len(recent_turns) + 1)):
-        u_short = u_txt[:800] + ("…" if len(u_txt) > 800 else "")
-        a_cap = max(600, per_turn_cap - len(u_short))
-        a_short = a_txt[:a_cap] + ("\n…（内容已精简）" if len(a_txt) > a_cap else "")
-        turn_blocks.append(f"### 回合 {t_idx}\n**用户**：{u_short}\n\n**助手结论**：\n{a_short}")
-    if turn_blocks:
-        sections.append("## 6. 最近关键对话与进展\n\n" + "\n\n".join(turn_blocks))
-
-    clean_instr = str(instruction or "").strip()
-    safe_title_attr = old_title.replace('"', "'").replace("\n", " ")[:80]
-    header = (
-        f'[AGY_WEB_COMPACT_HANDOFF title="{safe_title_attr}" source_id="{conv_id}" context_pct="{src_pct:.1f}"]\n'
-        "以下是通过 Antigravity Web `/compact` 从原高占用会话自动提取的结构化上下文检查点。"
-        "你现在已无缝接管该会话的后续工作（如需查阅更早的完整工具输出或源码细节，可直接读取上述原日志或工作区文件）。\n\n"
-    )
-    if clean_instr:
-        footer = (
-            "\n\n---\n"
-            "请先吸收上述检查点上下文（重点留意用户指定的聚焦要求），然后**立即直接执行下方用户的后续指令**：\n\n"
-            f"[USER_FOLLOWUP]\n{clean_instr}"
-        )
-    else:
-        footer = (
-            "\n\n---\n"
-            "请吸收上述压缩检查点，用 **3~5 条简明要点** 确认你已接管当前进度、关键文件路径和待办事项；"
-            "**不要执行任何文件修改或破坏性命令**，回复完即结束本轮等待我的下一条指令。"
-        )
-    handoff_prompt = header + "\n\n".join(sections) + footer
-
-    # 4. 沿用原模型（若原模型为历史旧 ID 则自动平滑回退 default）
-    target_model = "default"
-    if cur_model:
-        canon = _canonical_model_id(cur_model)
-        avail_ids = {m["id"].lower() for m in get_available_models()}
-        if canon in avail_ids:
-            target_model = canon
-
-    new_title = _next_compact_title(old_title)
-    try:
-        new_cid = create_new_conv(handoff_prompt, target_model, new_title, logger, project_id=project_id)
-    except ValueError:
-        if target_model != "default":
-            target_model = "default"
-            new_cid = create_new_conv(handoff_prompt, target_model, new_title, logger, project_id=project_id)
-        else:
-            raise
-    if not new_cid:
-        raise RuntimeError("创建压缩续聊会话未返回有效会话 ID")
-
-    mark_web_active_conv(new_cid, created=True)
-    logger.info(
-        "Web /compact ok old=%s new=%s proj=%s model=%s chars=%d",
-        conv_id[:8],
-        new_cid[:8],
-        project_id or "<none>",
-        target_model,
-        len(handoff_prompt),
-    )
-    return {
-        "ok": True,
-        "conversation_id": new_cid,
-        "source_conversation_id": conv_id,
-        "title": new_title,
-        "model": target_model,
-        "model_label": resolve_model_label(target_model) if target_model != "default" else "默认模型",
-        "source_context_pct": round(src_pct, 1),
-        "digest_chars": len(handoff_prompt),
-    }
 
 
 def mark_web_active_conv(conv_id: str, created: bool = False) -> None:
@@ -5837,20 +5636,6 @@ def make_handler(
                 with _META_CACHE_LOCK:
                     _META_CACHE.pop(cid, None)
                 self._send_json(200, {"ok": True, "conversation": res, "title": ann_patch.get("title")})
-                return
-
-            m_compact = re.fullmatch(r"/api/conversations/([^/]+)/compact", path)
-            if m_compact:
-                cid = m_compact.group(1)
-                instr = str(body.get("instruction") or "").strip()
-                try:
-                    res_c = compact_conversation(cid, instr, logger)
-                    self._send_json(200, res_c)
-                except ValueError as exc:
-                    self._send_json(400, {"error": str(exc)})
-                except Exception as exc:
-                    logger.warning("Web /compact 失败 conv=%s: %s", cid[:8], exc)
-                    self._send_json(500, {"error": "压缩续聊会话创建失败，请稍后重试"})
                 return
 
             m_send = re.fullmatch(r"/api/conversations/([^/]+)/messages", path)

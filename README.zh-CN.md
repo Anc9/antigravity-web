@@ -31,10 +31,9 @@
 - **与桌面端 1:1 同步、项目管理与实时流**
   - 直接对接 `~/.gemini/config/projects/*.json` 与 `ConversationService`，按 **项目列表 + 独立会话** 紧凑分组，自动过滤内部子代理。
   - 支持在 Web / 手机端直接 **新建项目**（默认工作区 `scratch` 自动建目录并可选 `git init`、绑定已有授权目录或创建纯会话分组），支持新建、**重命名**、置顶、归档、搜索会话以及在线预览会话产物文档（Artifacts）。
-  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计、自然比例图片消息卡片与大图灯箱、语义化 Toast 提示条；顶栏精简为 **上下文占用圆环**（缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、离线读取 `agy-powertools` 剩余额度与重置倒计时，以及一键 **`/compact` 压缩续聊**）与 **`···` 更多菜单**。
-- **`/` 斜杠命令弹出菜单与 Web 端 `/compact` 压缩续聊**
-  - 输入框敲 **`/`**（或手机端一键点底部 `/` 快捷按钮）即可弹出可筛选的斜杠命令菜单：自动发现内置工作流（`/compact`、`/plan`、`/grill-me`、`/goal`、`/schedule`、`/browser`、`/learn`）、当前项目技能（`.agents/skills/`）、用户自定义技能（`~/.gemini/config/skills/`）、官方内置技能（`/swarm`、`/run-workflow`、`/automation` 等）与已启用插件技能，并明确标注仅桌面端命令（`/boost`、`/teamwork`、`/btw`）。
-  - **`/compact [保留重点或后续指令]`** 从当前高占用会话提取高密度结构化检查点（历史需求脉络、全局改动文件汇总、产物文档路径、当前步骤与最近关键回合），通过官方 `CreateConversation` 自动在**同一项目与同一模型**下创建低占用续聊新会话并无缝切换，首条检查点自动折叠为清爽卡片。
+  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计、自然比例图片消息卡片与大图灯箱、语义化 Toast 提示条；顶栏精简为 **上下文占用圆环**（缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、离线读取 `agy-powertools` 剩余额度与重置倒计时，以及接近上限自动压缩提示）与 **`···` 更多菜单**。
+- **`/` 斜杠命令弹出菜单**
+  - 输入框敲 **`/`**（或手机端直接点底栏 `/` 按钮，**不会误拉起输入法**）即可弹出可筛选的斜杠命令菜单：自动发现内置工作流（`/plan`、`/grill-me`、`/goal`、`/schedule`、`/browser`、`/learn`）、当前项目技能（`.agents/skills/`）、用户自定义技能（`~/.gemini/config/skills/` 与 `~/.agents/skills/`）、官方内置技能（`/swarm`、`/run-workflow`、`/automation`、`/plugin` 等）与已启用插件技能；同时明确灰显标注并拦截仅桌面端宿主命令（`/compact`、`/boost`、`/teamwork`、`/btw`），防止误发浪费轮次。
 - **Web 提问桥接（基于官方 `PreToolUse` Hook）**
   - 由于 Antigravity 官方 Sidecar 接口无法直接点击提交桌面端原生的 `ask_question` 弹窗，本项目内置官方 `PreToolUse` Hook（`ask_question_hook.py`），在右上角 **`···` → Web 提问桥接** 提供三档实时切换模式：
     - **智能按端识别（`web_active`，推荐）**：实时检测当前会话 `transcript.jsonl` 中本轮最新一条真实用户消息的来源——手机 Web 端发出的消息（含 Web 新建首轮）自动桥接为 Web 可直接点选提交的卡片；回到电脑桌面端在同一会话继续发消息时，**0 延迟立刻恢复桌面原生按钮弹窗**。
@@ -66,14 +65,37 @@
 | **新建会话选择模型** | ✅ 完整 20 个官方模型可选（支持 `agy models` 同步或内置目录兜底） | ✅ 完整模型选择 |
 | **已有会话中途切模型** | ❌ 官方 Sidecar 接口暂未开放（底栏点选其他模型会自动带入当前项目与草稿打开「新建会话」） | ✅ 支持在已有会话中随时切换 |
 | **`ask_question` 交互提问** | ✅ **通过官方 `PreToolUse` Hook 桥接解决**：支持 `智能按端识别 / 始终开启 / 关闭` 三档，按当前发言端 0 延迟切换为 Web 可直接点选提交的非阻塞卡片或桌面原生弹窗 | ✅ 直接点击原生弹窗的 `Submit / Skip` |
-| **手动 `/compact` 与斜杠命令** | ✅ **内置 `/` 弹出命令菜单**（全部自定义/插件/内置 Skill + `/plan`、`/grill-me`、`/goal`、`/schedule`、`/browser`、`/learn`）+ **`/compact` 一键压缩续聊**（提取检查点并在同项目同模型下自动开启低占用新会话；原会话原地 `/compact` 及 `/boost`、`/teamwork`、`/btw` 仍需桌面端） | ✅ 原生原地 `/compact` 及全部 UI 斜杠命令 |
+| **斜杠命令与 `/compact`** | ✅ **内置 `/` 弹出命令菜单**（全部自定义/插件/内置 Skill + `/plan`、`/grill-me`、`/goal`、`/schedule`、`/browser`、`/learn`）；❌ 宿主底层命令 `/compact`、`/boost`、`/teamwork`、`/btw` 暂不支持（上下文接近上限时桌面端会自动原地压缩） | ✅ 原生原地 `/compact` 及全部 UI 斜杠命令 |
 | **工具权限审批 / 中止任务** | ❌ 官方 Sidecar 接口未暴露交互审批与取消（建议配合桌面端 Auto / Turbo 权限策略） | ✅ 原生支持 Allow / Deny 审批与 Stop 中止 |
 | **语音输入** | ❌ 无内置语音（可直接使用手机系统输入法语音听写） | ✅ 内置语音模式 |
 | **电脑文件浏览与大文件上传** | ✅ 授权目录浏览、代码语法高亮预览、按文件看 Diff、80 MB 分片断点上传与图片压缩 | 基础文件引用与附件上传 |
 | **离线上下文与用量面板** | ✅ 上下文占比圆环、近 5 小时 / 今日 / 近 7 天离线 Token 统计、可选读取本地 `agy-powertools` 额度池 | 基础额度查看 |
 | **移动端 PWA 与推送** | ✅ 零 CDN 轻量 PWA + 自托管 RFC 8291/8292 Web Push 锁屏通知 | ✅ 官方 Web 应用与推送通知 |
 
-> **推荐搭配用法**：日常手机随时续聊、看进度、传图与看文件首选 **Antigravity Web**（将「Web 提问桥接」设为 **智能按端识别** 或出门时切 **始终开启**）；仅在需要“已有会话中途换模型”或“手动执行 `/compact`”时切回桌面端或官方 Remote Control。
+> **推荐搭配用法**：日常手机随时续聊、看进度、传图与看文件首选 **Antigravity Web**（将「Web 提问桥接」设为 **智能按端识别** 或出门时切 **始终开启**）；仅在需要“已有会话中途换模型”或“手动执行原地 `/compact`”时切回桌面端或官方 Remote Control。
+
+---
+
+## `/` 斜杠命令支持清单
+
+在输入框输入 **`/`**（或手机端直接点击底栏 **`/`** 按钮，不拉起键盘）可唤出斜杠命令联想菜单。受限于 Antigravity 公开 Sidecar 协议边界，当前支持与不支持的命令明确划分如下：
+
+### ✅ 当前支持（Web 端可直接使用）
+
+| 分类 | 支持的命令 | 实现机制说明 |
+| --- | --- | --- |
+| **内置工作流命令** | `/plan`、`/grill-me`、`/goal`、`/schedule`、`/browser`、`/learn` | 服务端自动展开为对应的结构化工作流指令（气泡中仅显示简洁 `/命令` 标签），直接驱动 Antigravity 内置工具（`schedule`、`browser` 子代理、产物文档等）。 |
+| **项目与用户自定义 Skill** | 自动扫描 `<项目目录>/.agents/skills/*/SKILL.md`、`~/.gemini/config/skills/*/SKILL.md`、`~/.agents/skills/*/SKILL.md` | 解析 `SKILL.md` 的 YAML frontmatter（自动跳过 `disable-slash-command: true`），服务端展开引导 Agent 读取对应 `SKILL.md` 并严格按流程执行。 |
+| **官方内置与已启用插件 Skill** | `/swarm`、`/run-workflow`、`/automation`、`/plugin`、`/antigravity-guide`、`/agy-customizations`、`/generative_ui`、`/mcp-app-development`，以及 `~/.gemini/config/plugins/*/skills/` 下所有已启用插件技能 | 与自定义 Skill 一致自动发现与展开；在 `~/.gemini/config/config.json` 中被禁用的插件会自动排除。 |
+
+### ❌ 当前不支持（需使用桌面端或官方 Remote Control）
+
+| 命令 | 不支持原因 | 替代建议 |
+| --- | --- | --- |
+| **`/compact`** | 原地压缩依赖桌面端私有接口改写底层历史为 `<CONTEXT_SUMMARY>`，官方 Sidecar 的 `agentapi send-message` 仅投递队列消息，无法触发宿主原地压缩。 | 留在原会话继续聊即可——接近上下文上限时桌面端会**自动原地压缩**；如需提前手动压缩，请切回桌面端或官方 Remote Control（Web 端已自动拦截 `/compact` 防止误发）。 |
+| **`/boost`**、**`/teamwork`** | 需要桌面端宿主在调用前切入内部专有多代理编排器与付费配额路由。 | 请在桌面端或官方 Remote Control 触发。 |
+| **`/btw`** | 需要宿主开启不写入主对话历史的隐藏只读旁路分支。 | 请在桌面端或官方 Remote Control 触发。 |
+| **CLI 终端界面命令**（`/diff`、`/context`、`/resume`、`/model`、`/effort`、`/permissions`、`/clear`、`/voice`） | 属于 `agy` 命令行 TUI 专属界面指令。 | 直接使用 Antigravity Web 原生界面功能（改动文件 Diff 查看器、顶栏上下文占用圆环、侧边栏会话列表、新建对话模型选择器）。 |
 
 ---
 
