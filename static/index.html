@@ -198,11 +198,19 @@
         <input id="image-upload-input" type="file" accept="image/*" multiple class="hidden" />
         <input id="file-upload-input" type="file" multiple class="hidden" />
         <div class="composer-tray">
+          <!-- / 斜杠命令弹出菜单（支持内置工作流、/compact 与本机全部 Skill 自动发现） -->
+          <div id="slash-menu" class="slash-menu hidden" role="listbox" aria-label="斜杠命令">
+            <div class="slash-menu-head">
+              <span>斜杠命令与技能</span>
+              <small id="slash-menu-meta">输入关键词筛选</small>
+            </div>
+            <div id="slash-menu-list" class="slash-menu-list"></div>
+          </div>
           <form id="composer" class="composer-card">
             <!-- 已添加附件预览区 -->
             <div id="attachments-bar" class="attachments-bar hidden"></div>
 
-            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="发消息，或点 + 添加图片与文件"></textarea>
+            <textarea id="prompt-input" rows="1" enterkeyhint="send" placeholder="发消息，输入 / 唤起命令，或点 + 添加附件"></textarea>
             <div class="composer-bar">
               <div class="composer-tools">
                 <!-- + 附件入口按钮 -->
@@ -240,6 +248,11 @@
                     </button>
                   </div>
                 </div>
+
+                <!-- / 斜杠命令快捷唤起钮（手机端一键呼出） -->
+                <button type="button" id="slash-trigger-btn" class="plus-btn slash-btn" title="斜杠命令与技能 (/)" aria-label="斜杠命令">
+                  <span aria-hidden="true">/</span>
+                </button>
 
                 <!-- 官方极简双色模型选择器（无底框） -->
                 <div class="popover-anchor">
@@ -463,10 +476,10 @@
           </div>
           <div class="usage-bar-sub">
             <span id="usage-ctx-detail">暂无上下文统计</span>
-            <button type="button" id="usage-compact-btn" class="usage-compact-btn hidden">复制 /compact</button>
+            <button type="button" id="usage-compact-btn" class="usage-compact-btn hidden">一键压缩续聊 (/compact)</button>
           </div>
           <div id="usage-compact-tip" class="usage-compact-tip hidden">
-            上下文占用较高：Sidecar 接口无法从 Web 端直接触发 <code>/compact</code>，请到电脑桌面端或官方 Remote Control 发送（接近上限时桌面端也会自动压缩）。
+            上下文占用较高：点击上方按钮将提取当前进度、修改文件与产物清单，自动在同一项目与模型下创建低占用续聊新会话（也可直接在输入框发 <code>/compact 后续指令</code>）。
           </div>
           <div class="usage-kpi-grid">
             <div class="usage-kpi"><span class="usage-kpi-label">缓存命中率</span><strong id="usage-kpi-hit">-</strong></div>

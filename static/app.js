@@ -1771,6 +1771,49 @@
     );
   }
 
+  function renderUserBubbleHtml(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return "";
+    if (raw.startsWith("[AGY_WEB_COMPACT_HANDOFF")) {
+      const mHead = raw.match(/^\[AGY_WEB_COMPACT_HANDOFF([^\]]*)\]\s*/);
+      const attrs = mHead ? mHead[1] : "";
+      const tMatch = attrs.match(/title="([^"]*)"/);
+      const pMatch = attrs.match(/context_pct="([^"]*)"/);
+      const srcTitle = tMatch ? tMatch[1] : "原会话";
+      const srcPct = pMatch ? pMatch[1] : "";
+      let body = mHead ? raw.slice(mHead[0].length) : raw;
+      let followup = "";
+      const fuIdx = body.indexOf("[USER_FOLLOWUP]");
+      if (fuIdx >= 0) {
+        followup = body.slice(fuIdx + "[USER_FOLLOWUP]".length).trim();
+        body = body.slice(0, fuIdx).replace(/---\s*[\s\S]*$/, "").trim();
+      } else {
+        body = body.replace(/\n---\n[\s\S]*$/, "").trim();
+      }
+      const pctLabel = srcPct && Number(srcPct) > 0 ? `，原占用 ${srcPct}%` : "";
+      const cardHtml =
+        `<details class="compact-handoff-card">` +
+        `<summary>` +
+        `<span class="ch-badge">/compact</span>` +
+        `<span class="ch-title">已压缩上下文检查点（来自「${escHtml(srcTitle)}」${escHtml(pctLabel)}）</span>` +
+        `</summary>` +
+        `<div class="ch-body md">${renderMarkdown(body)}</div>` +
+        `</details>`;
+      const fuHtml = followup ? `<div class="bubble">${escHtml(followup)}</div>` : "";
+      return `${cardHtml}${fuHtml}`;
+    }
+    if (raw.startsWith("[AGY_WEB_SLASH")) {
+      const mCmd = raw.match(/^\[AGY_WEB_SLASH\s+cmd="([^"]+)"\]/);
+      const utIdx = raw.indexOf("[USER_TASK]");
+      if (mCmd && utIdx >= 0) {
+        const cmd = mCmd[1];
+        const task = raw.slice(utIdx + "[USER_TASK]".length).trim();
+        return `<div class="bubble"><span class="slash-cmd-chip">${escHtml(cmd)}</span>${task ? ` ${escHtml(task)}` : ""}</div>`;
+      }
+    }
+    return `<div class="bubble">${escHtml(raw)}</div>`;
+  }
+
   function buildMessageElement(m, isRunning, isFresh, isLastMsg) {
     const wrap = document.createElement("div");
     wrap.dataset.msgId = m.id;
@@ -1803,7 +1846,7 @@
         }).join("");
         attHtml = `<div class="user-att-list${isSingleImg ? " single-img" : (imgCount > 1 ? " multi-img" : "")}">${cards}</div>`;
       }
-      const bubbleHtml = parsed.text ? `<div class="bubble">${escHtml(parsed.text)}</div>` : "";
+      const bubbleHtml = renderUserBubbleHtml(parsed.text);
       const copyBtn = parsed.text
         ? `<button type="button" class="ghost-act-btn msg-copy-btn" data-msg-copy="${escHtml(m.id)}" title="复制消息">${COPY_ICON_SVG}</button>`
         : "";
@@ -2520,6 +2563,8 @@
       });
     }
     loadArtifacts(convId, false);
+    const curC = state.conversations.find((c) => c.id === convId);
+    loadSlashCommands(curC ? (curC.project_id || "") : "");
   }
 
   // --- 模型加载与官方家族+档位胶囊选择器 ---
@@ -3778,9 +3823,10 @@
     if ($("attach-btn")) $("attach-btn").classList.remove("open");
     if ($("model-menu")) $("model-menu").classList.add("hidden");
     if ($("topbar-more-menu")) $("topbar-more-menu").classList.add("hidden");
+    closeSlashMenu();
   }
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".popover-anchor")) closePopovers();
+    if (!e.target.closest(".popover-anchor, #slash-menu, #slash-trigger-btn, #prompt-input")) closePopovers();
   });
   if ($("topbar-more-btn")) {
     $("topbar-more-btn").addEventListener("click", (e) => {
@@ -3909,10 +3955,189 @@
     setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 220);
     setTimeout(() => { syncViewportHeight(); updateScrollBtn(); }, 380);
   });
+  // --- 斜杠命令弹出菜单（/compact + 内置工作流 + 本机全部 Skill） ---
+  const slashState = {
+    commands: [],
+    filtered: [],
+    activeIdx: 0,
+    open: false,
+    loadedProj: null,
+    compacting: false,
+  };
+
+  async function loadSlashCommands(projectId) {
+    const pid = String(projectId || "").trim();
+    if (slashState.loadedProj === pid && slashState.commands.length) return;
+    try {
+      const qs = pid ? `?project_id=${encodeURIComponent(pid)}` : "";
+      const data = await api(`/api/slash-commands${qs}`);
+      if (data && Array.isArray(data.commands)) {
+        slashState.commands = data.commands;
+        slashState.loadedProj = pid;
+        if (slashState.open) updateSlashMenuFromInput();
+      }
+    } catch {}
+  }
+
+  function closeSlashMenu() {
+    slashState.open = false;
+    const menu = $("slash-menu");
+    if (menu) menu.classList.add("hidden");
+  }
+
+  function renderSlashMenu(query) {
+    const menu = $("slash-menu");
+    const list = $("slash-menu-list");
+    const meta = $("slash-menu-meta");
+    if (!menu || !list) return;
+    const q = String(query || "").trim().toLowerCase();
+    const all = slashState.commands || [];
+    const matched = q
+      ? all.filter((c) => {
+          const hay = `${c.name || ""} ${c.badge || ""} ${c.description || ""}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : all;
+    // 精确前缀匹配排前面
+    if (q) {
+      matched.sort((a, b) => {
+        const ap = String(a.name || "").toLowerCase().startsWith(q) ? 0 : 1;
+        const bp = String(b.name || "").toLowerCase().startsWith(q) ? 0 : 1;
+        return ap - bp;
+      });
+    }
+    slashState.filtered = matched;
+    if (slashState.activeIdx >= matched.length) slashState.activeIdx = 0;
+    if (meta) meta.textContent = matched.length ? `共 ${matched.length} 项` : "无匹配命令";
+
+    if (!matched.length) {
+      list.innerHTML = '<div class="slash-empty">未匹配到对应斜杠命令或技能</div>';
+    } else {
+      list.innerHTML = matched
+        .map((c, idx) => {
+          const isAct = idx === slashState.activeIdx;
+          const cls = `slash-item${isAct ? " active" : ""}${c.desktop_only ? " desktop-only" : ""}${c.kind === "compact" ? " is-compact" : ""}`;
+          const hint = c.arg_hint ? `<span class="slash-arg">${escHtml(c.arg_hint)}</span>` : "";
+          const badge = c.badge ? `<span class="slash-badge">${escHtml(c.badge)}</span>` : "";
+          return (
+            `<button type="button" class="${cls}" role="option" aria-selected="${isAct ? "true" : "false"}" data-slash-idx="${idx}">` +
+            `<div class="slash-item-top">` +
+            `<span class="slash-name">/${escHtml(c.name)}${hint}</span>` +
+            `${badge}` +
+            `</div>` +
+            `<div class="slash-desc">${escHtml(c.description || "")}</div>` +
+            `</button>`
+          );
+        })
+        .join("");
+    }
+    slashState.open = true;
+    menu.classList.remove("hidden");
+  }
+
+  function applySlashSelection(idx) {
+    const cmd = slashState.filtered[idx];
+    if (!cmd) return;
+    closeSlashMenu();
+    if (cmd.desktop_only) {
+      showToast(`/${cmd.name} 需要桌面端底层宿主引擎支持，请在桌面端或官方 Remote Control 使用`, 3200, { type: "info" });
+      return;
+    }
+    const nextVal = `/${cmd.name} `;
+    promptInput.value = nextVal;
+    promptInput.style.height = "auto";
+    promptInput.style.height = Math.min(promptInput.scrollHeight, 132) + "px";
+    promptInput.focus();
+    try { promptInput.setSelectionRange(nextVal.length, nextVal.length); } catch {}
+    syncSendReady();
+  }
+
+  function updateSlashMenuFromInput() {
+    const val = promptInput.value || "";
+    const m = val.match(/^\/([A-Za-z0-9_.:-]*)$/);
+    if (!m) {
+      closeSlashMenu();
+      return;
+    }
+    if (!slashState.commands.length) {
+      const curConv = state.conversations.find((c) => c.id === state.activeId);
+      loadSlashCommands(curConv ? (curConv.project_id || "") : "");
+    }
+    renderSlashMenu(m[1] || "");
+  }
+
+  if ($("slash-menu-list")) {
+    $("slash-menu-list").addEventListener("mousedown", (e) => {
+      // 阻止点击菜单项时输入框失焦收起手机键盘
+      e.preventDefault();
+    });
+    $("slash-menu-list").addEventListener("click", (e) => {
+      const item = e.target.closest(".slash-item");
+      if (!item) return;
+      applySlashSelection(Number(item.dataset.slashIdx || "0"));
+    });
+  }
+
+  if ($("slash-trigger-btn")) {
+    $("slash-trigger-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (slashState.open) {
+        closeSlashMenu();
+        return;
+      }
+      closePopovers();
+      const curConv = state.conversations.find((c) => c.id === state.activeId);
+      loadSlashCommands(curConv ? (curConv.project_id || "") : "");
+      if (!promptInput.value.trim()) {
+        promptInput.value = "/";
+        syncSendReady();
+      }
+      slashState.activeIdx = 0;
+      renderSlashMenu(promptInput.value.startsWith("/") && !/\s/.test(promptInput.value) ? promptInput.value.slice(1) : "");
+      promptInput.focus();
+    });
+  }
+
+  async function runCompactConversation(instruction) {
+    if (!state.activeId || slashState.compacting || state.sending) return;
+    const targetConvId = state.activeId;
+    slashState.compacting = true;
+    const compactBtn = $("usage-compact-btn");
+    if (compactBtn) {
+      compactBtn.disabled = true;
+      compactBtn.textContent = "正在压缩续聊...";
+    }
+    $("send-btn").disabled = true;
+    showToast("正在提取上下文并创建压缩续聊会话...", 12000, { type: "info" });
+    try {
+      const res = await api(`/api/conversations/${encodeURIComponent(targetConvId)}/compact`, {
+        method: "POST",
+        body: JSON.stringify({ instruction: String(instruction || "").trim() }),
+      });
+      closeUsageModal();
+      const pctNote = res && res.source_context_pct ? `（原占用 ${res.source_context_pct}%）` : "";
+      showToast(`已创建低占用压缩续聊会话${pctNote}`, 3200, { type: "success" });
+      await loadConversations(true);
+      if (res && res.conversation_id) {
+        selectConversation(res.conversation_id);
+      }
+    } catch (err) {
+      showToast("压缩失败：" + err.message, 3400, { type: "error" });
+    } finally {
+      slashState.compacting = false;
+      $("send-btn").disabled = false;
+      if (compactBtn) {
+        compactBtn.disabled = false;
+        compactBtn.textContent = "一键压缩续聊 (/compact)";
+      }
+    }
+  }
+
   promptInput.addEventListener("input", () => {
     promptInput.style.height = "auto";
     promptInput.style.height = Math.min(promptInput.scrollHeight, 132) + "px";
     syncSendReady();
+    updateSlashMenuFromInput();
   });
   // 仅点击输入卡片顶部空白处聚焦拉起键盘（严格排除工具栏、按钮、文件输入与浮层）
   $("composer").addEventListener("click", (e) => {
@@ -3921,6 +4146,39 @@
     }
   });
   promptInput.addEventListener("keydown", (e) => {
+    if (slashState.open && slashState.filtered.length) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        slashState.activeIdx = (slashState.activeIdx + 1) % slashState.filtered.length;
+        renderSlashMenu((promptInput.value || "").replace(/^\//, ""));
+        const actEl = $("slash-menu-list") && $("slash-menu-list").querySelector(".slash-item.active");
+        if (actEl) actEl.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        slashState.activeIdx = (slashState.activeIdx - 1 + slashState.filtered.length) % slashState.filtered.length;
+        renderSlashMenu((promptInput.value || "").replace(/^\//, ""));
+        const actEl = $("slash-menu-list") && $("slash-menu-list").querySelector(".slash-item.active");
+        if (actEl) actEl.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        // 若用户已完整输入 /compact 并直接按回车，放行直接触发压缩
+        if (e.key === "Enter" && /^\/compact$/i.test((promptInput.value || "").trim())) {
+          closeSlashMenu();
+        } else {
+          e.preventDefault();
+          applySlashSelection(slashState.activeIdx);
+          return;
+        }
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeSlashMenu();
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && window.innerWidth > 820) {
       e.preventDefault();
       $("composer").requestSubmit();
@@ -3929,6 +4187,7 @@
 
   $("composer").addEventListener("submit", async (e) => {
     e.preventDefault();
+    closeSlashMenu();
     const rawText = promptInput.value.trim();
     if (!rawText && !state.attachments.length) {
       if (state.activeRunState === "RUN_STATE_RUNNING") {
@@ -3937,9 +4196,16 @@
       }
       return;
     }
-    if (state.sending || !state.activeId) return;
-    if (!state.attachments.length && /^\/compact(?:\s|$)/i.test(rawText)) {
-      showToast("Web 端无法直接触发 /compact，请到桌面端或官方 Remote Control 发送（超限会自动压缩）", 3600, { type: "warn" });
+    if (state.sending || slashState.compacting || !state.activeId) return;
+    const mCompact = !state.attachments.length ? rawText.match(/^\/compact(?:\s+([\s\S]*))?$/i) : null;
+    if (mCompact) {
+      const instr = (mCompact[1] || "").trim();
+      promptInput.value = "";
+      promptInput.style.height = "auto";
+      const curDraft = getConvDraft(state.activeId);
+      curDraft.text = "";
+      syncSendReady();
+      await runCompactConversation(instr);
       return;
     }
     if (state.attachments.some((a) => a.uploading)) {
@@ -5003,12 +5269,7 @@
   });
   if ($("usage-compact-btn")) {
     $("usage-compact-btn").addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText("/compact");
-        showToast("已复制 /compact（请到桌面端或官方 Remote Control 发送）", 2800, { type: "info" });
-      } catch {
-        showToast("请在电脑桌面端或官方 Remote Control 中发送 /compact", 2800, { type: "info" });
-      }
+      await runCompactConversation("");
     });
   }
 
@@ -5160,6 +5421,8 @@
     }
     syncPushStatusQuiet();
     loadQuestionBridgeState();
+    const activeConv0 = state.conversations.find((c) => c.id === state.activeId);
+    loadSlashCommands(activeConv0 ? (activeConv0.project_id || "") : "");
   }
 
   async function init() {

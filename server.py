@@ -1337,6 +1337,525 @@ def set_question_bridge_mode(mode: str, logger: Optional[logging.Logger] = None)
     return get_question_bridge_state()
 
 
+# --- 斜杠命令自动发现与展开 + 真实 /compact 压缩续聊引擎 ---
+_SLASH_CACHE_LOCK = threading.Lock()
+_SLASH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_INTERNAL_ONLY_SKILLS = {
+    "swarm_monitor",
+    "swarm_pane",
+    "swarm_narrator",
+    "permissioned-github",
+    "conversations",
+}
+
+_BUILTIN_WORKFLOW_SLASH_CMDS: list[dict[str, Any]] = [
+    {
+        "name": "compact",
+        "kind": "compact",
+        "badge": "压缩续聊",
+        "arg_hint": "[保留重点或后续指令]",
+        "description": "提取当前会话上下文检查点并自动创建低占用续聊会话（保留所属项目、模型与关键进度）",
+        "desktop_only": False,
+    },
+    {
+        "name": "plan",
+        "kind": "workflow",
+        "badge": "规划",
+        "arg_hint": "<任务描述>",
+        "description": "先只读探索代码、澄清需求并产出可审阅的实施计划，经你确认后再修改代码",
+        "desktop_only": False,
+        "directive": (
+            "先进入只读规划模式：充分阅读相关代码并梳理设计方案，输出清晰的实施计划"
+            "（关键改动文件、步骤与验证方式），在获得用户明确确认前不要修改源码文件。"
+        ),
+    },
+    {
+        "name": "grill-me",
+        "kind": "workflow",
+        "badge": "访谈",
+        "arg_hint": "<需求或方案>",
+        "description": "动手前逐题追问关键设计决策并给出推荐选项（配合 Web 提问桥接可直接在手机点选）",
+        "desktop_only": False,
+        "directive": (
+            "在开始实现之前，围绕关键设计决策与边界条件逐题向用户发问（每次聚焦核心问题并给出推荐选项），"
+            "等需求全部对齐后再动手实现。"
+        ),
+    },
+    {
+        "name": "goal",
+        "kind": "workflow",
+        "badge": "目标模式",
+        "arg_hint": "<最终目标>",
+        "description": "持续自主推进直到端到端验证目标完全达成，中途不无故停下确认",
+        "desktop_only": False,
+        "directive": (
+            "以端到端达成目标为导向持续推进：自主拆解步骤、编写与修改代码、运行实测验证并修复发现的问题，"
+            "除非遇到必须由用户拍板的高风险或外部阻塞，否则不要中途停下，直到目标彻底验证通过。"
+        ),
+    },
+    {
+        "name": "schedule",
+        "kind": "workflow",
+        "badge": "定时任务",
+        "arg_hint": "<延时或 Cron> <任务>",
+        "description": "在当前会话设置一次性延时提醒或周期性 Cron 定时任务",
+        "desktop_only": False,
+        "directive": "请使用内置 schedule 工具按用户要求在当前会话中创建定时提醒或周期性 Cron 任务，并回显设定详情。",
+    },
+    {
+        "name": "browser",
+        "kind": "workflow",
+        "badge": "浏览器",
+        "arg_hint": "<网页任务>",
+        "description": "委派内置浏览器子代理打开网页、交互操作与截图验证",
+        "desktop_only": False,
+        "directive": "请直接委派内置 browser 子代理完成以下网页浏览、交互操作或页面验证任务，并返回验证结果。",
+    },
+    {
+        "name": "learn",
+        "kind": "workflow",
+        "badge": "沉淀规则",
+        "arg_hint": "[经验或纠偏]",
+        "description": "把本会话的纠偏、偏好或复杂配置沉淀为持久化的 Rule 或 Skill 提案",
+        "desktop_only": False,
+        "directive": (
+            "请梳理本会话中用户的纠偏、偏好或已解决的复杂配置，给出可复用的 Rule 或 Skill 草案（含建议落盘路径），"
+            "经用户确认后再写入对应配置目录。"
+        ),
+    },
+]
+
+_DESKTOP_ONLY_SLASH_CMDS: list[dict[str, Any]] = [
+    {
+        "name": "boost",
+        "kind": "desktop_only",
+        "badge": "仅桌面端",
+        "arg_hint": "<复杂任务>",
+        "description": "多代理深度推理引擎（需在桌面端或官方 Remote Control 触发）",
+        "desktop_only": True,
+    },
+    {
+        "name": "teamwork",
+        "kind": "desktop_only",
+        "badge": "仅桌面端",
+        "arg_hint": "<大型项目>",
+        "description": "多代理协作团队模式（需在桌面端或官方 Remote Control 触发）",
+        "desktop_only": True,
+    },
+    {
+        "name": "btw",
+        "kind": "desktop_only",
+        "badge": "仅桌面端",
+        "arg_hint": "<旁路问题>",
+        "description": "不写入主历史的只读旁路提问（需在桌面端或官方 Remote Control 触发）",
+        "desktop_only": True,
+    },
+]
+
+
+def _parse_skill_frontmatter(skill_md: Path) -> Optional[dict[str, Any]]:
+    """轻量解析 SKILL.md 的 YAML frontmatter（纯标准库，支持单行与多行折叠描述）。"""
+    try:
+        with open(skill_md, "rb") as f:
+            head = f.read(8192).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    if not head.startswith("---"):
+        return None
+    lines = head.splitlines()
+    end_idx = -1
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx <= 0:
+        return None
+
+    meta: dict[str, str] = {}
+    i = 1
+    while i < end_idx:
+        ln = lines[i]
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", ln)
+        if m:
+            k = m.group(1).strip().lower()
+            v = m.group(2).strip()
+            if v in (">", ">-", "|", "|-"):
+                buf: list[str] = []
+                i += 1
+                while i < end_idx and (lines[i].startswith("  ") or lines[i].startswith("\t") or not lines[i].strip()):
+                    buf.append(lines[i].strip())
+                    i += 1
+                meta[k] = " ".join(x for x in buf if x).strip()
+                continue
+            meta[k] = v.strip('"').strip("'")
+        i += 1
+
+    if meta.get("disable-slash-command", "").lower() in ("true", "yes", "1"):
+        return None
+    name = (meta.get("name") or skill_md.parent.name).strip()
+    if not name or name.lower() in _INTERNAL_ONLY_SKILLS:
+        return None
+    desc = (meta.get("description") or "").strip()
+    if len(desc) > 160:
+        desc = desc[:157].rstrip() + "..."
+    return {
+        "name": name,
+        "description": desc or f"调用技能 /{name}",
+        "skill_path": str(skill_md.resolve()).replace("\\", "/"),
+    }
+
+
+def _get_disabled_plugins() -> set[str]:
+    disabled: set[str] = set()
+    cfg_p = GEMINI_HOME / "config" / "config.json"
+    try:
+        if cfg_p.is_file():
+            obj = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+            plugs = obj.get("plugins") if isinstance(obj, dict) else None
+            if isinstance(plugs, dict):
+                for pname, pcfg in plugs.items():
+                    if isinstance(pcfg, dict) and pcfg.get("enabled") is False:
+                        disabled.add(str(pname).strip().lower())
+    except Exception:
+        pass
+    return disabled
+
+
+def _list_slash_commands_internal(project_id: str = "") -> list[dict[str, Any]]:
+    cache_key = (project_id or "").strip()
+    now = time.time()
+    with _SLASH_CACHE_LOCK:
+        hit = _SLASH_CACHE.get(cache_key)
+        if hit and (now - hit[0]) < 30.0:
+            return hit[1]
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(entry: dict[str, Any]) -> None:
+        key = str(entry.get("name") or "").strip().lower()
+        if not key or key in seen:
+            return
+        seen.add(key)
+        items.append(entry)
+
+    for w in _BUILTIN_WORKFLOW_SLASH_CMDS:
+        _add(dict(w))
+
+    def _scan_skills_dir(base_dir: Path, source: str, badge: str) -> None:
+        if not base_dir.is_dir():
+            return
+        try:
+            children = sorted(base_dir.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            return
+        for child in children:
+            if not child.is_dir():
+                continue
+            smd = child / "SKILL.md"
+            if not smd.is_file():
+                continue
+            parsed = _parse_skill_frontmatter(smd)
+            if not parsed:
+                continue
+            _add(
+                {
+                    "name": parsed["name"],
+                    "kind": "skill",
+                    "source": source,
+                    "badge": badge,
+                    "arg_hint": "[任务说明]",
+                    "description": parsed["description"],
+                    "skill_path": parsed["skill_path"],
+                    "desktop_only": False,
+                }
+            )
+
+    # 1. 当前项目内技能（.agents/skills）
+    if cache_key and cache_key != "outside-of-project":
+        for proj in load_projects():
+            if proj.get("id") == cache_key and proj.get("folder"):
+                _scan_skills_dir(Path(proj["folder"]) / ".agents" / "skills", "project", "项目")
+                break
+
+    # 2. 用户自定义全局技能
+    _scan_skills_dir(GEMINI_HOME / "config" / "skills", "user", "自定义")
+    _scan_skills_dir(Path.home() / ".agents" / "skills", "user", "自定义")
+
+    # 3. Antigravity 官方内置技能（含 /swarm、/run-workflow、/automation 等）
+    _scan_skills_dir(GEMINI_HOME / "antigravity" / "builtin" / "skills", "builtin", "内置")
+
+    # 4. 已启用插件技能
+    disabled_plugs = _get_disabled_plugins()
+    plugs_root = GEMINI_HOME / "config" / "plugins"
+    if plugs_root.is_dir():
+        try:
+            for pdir in sorted(plugs_root.iterdir(), key=lambda x: x.name.lower()):
+                if not pdir.is_dir() or pdir.name.lower() in disabled_plugs:
+                    continue
+                _scan_skills_dir(pdir / "skills", "plugin", pdir.name)
+        except OSError:
+            pass
+
+    # 5. 仅桌面端命令（放底部灰显，避免用户疑惑）
+    for d in _DESKTOP_ONLY_SLASH_CMDS:
+        _add(dict(d))
+
+    with _SLASH_CACHE_LOCK:
+        _SLASH_CACHE[cache_key] = (now, items)
+    return items
+
+
+def list_slash_commands(project_id: str = "") -> list[dict[str, Any]]:
+    """返回脱敏后的斜杠命令列表供前端 `/` 补全菜单使用（不暴露本机绝对路径）。"""
+    out: list[dict[str, Any]] = []
+    for item in _list_slash_commands_internal(project_id):
+        out.append(
+            {
+                "name": item["name"],
+                "kind": item["kind"],
+                "badge": item.get("badge", ""),
+                "arg_hint": item.get("arg_hint", ""),
+                "description": item.get("description", ""),
+                "desktop_only": bool(item.get("desktop_only")),
+            }
+        )
+    return out
+
+
+def expand_slash_command(prompt: str, project_id: str = "") -> str:
+    """将 Web 端输入的 `/命令 参数` 规范展开为 Antigravity Agent 可执行的完整指令。"""
+    raw = str(prompt or "").strip()
+    m = re.match(r"^/([A-Za-z0-9_.:-]+)(?:\s+([\s\S]*))?$", raw)
+    if not m:
+        return raw
+    cmd_name = m.group(1).strip().lower()
+    args = (m.group(2) or "").strip()
+
+    for item in _list_slash_commands_internal(project_id):
+        if str(item.get("name") or "").strip().lower() != cmd_name:
+            continue
+        kind = item.get("kind")
+        if kind == "desktop_only":
+            raise ValueError(f"/{item['name']} 需要桌面端底层宿主引擎支持，请在电脑桌面端或官方 Remote Control 中使用。")
+        if kind == "workflow":
+            directive = str(item.get("directive") or "").strip()
+            body = args or "请结合当前会话上下文开始执行。"
+            return f"[AGY_WEB_SLASH cmd=\"/{item['name']}\"]\n{directive}\n\n[USER_TASK]\n{body}"
+        if kind == "skill":
+            spath = str(item.get("skill_path") or "").strip()
+            body = args or f"请按 /{item['name']} 技能流程开始协助。"
+            return (
+                f"[AGY_WEB_SLASH cmd=\"/{item['name']}\"]\n"
+                f"用户显式调用了斜杠技能 `/{item['name']}`。请先使用 `read_file` 阅读技能文档 `{spath}`，"
+                f"并严格遵循其中的步骤与规则处理以下请求：\n\n[USER_TASK]\n{body}"
+            )
+    return raw
+
+
+def _next_compact_title(old_title: str) -> str:
+    base = re.sub(r"\s*[（(]压缩续聊(?:\s*#\d+)?[)）]\s*$", "", (old_title or "").strip()).strip()
+    m_num = re.search(r"[（(]压缩续聊\s*#(\d+)[)）]\s*$", (old_title or "").strip())
+    if m_num:
+        nxt = int(m_num.group(1)) + 1
+        return f"{base or '会话'} (压缩续聊 #{nxt})"
+    if re.search(r"[（(]压缩续聊[)）]\s*$", (old_title or "").strip()):
+        return f"{base or '会话'} (压缩续聊 #2)"
+    return f"{base or '会话'} (压缩续聊)"
+
+
+def compact_conversation(conv_id: str, instruction: str, logger: logging.Logger) -> dict[str, Any]:
+    """
+    Web 端 `/compact` 压缩续聊引擎：
+    从旧会话的完整日志与产物目录提取高密度上下文检查点，并在同一所属项目与同一模型下
+    通过官方 `ConversationService/CreateConversation` 创建低占用续聊新会话。
+    """
+    if not UUID_RE.match(conv_id):
+        raise ValueError("非法的会话 ID")
+    tpath = resolve_transcript(conv_id)
+    if not tpath or not tpath.is_file():
+        raise ValueError("未找到当前会话的本地日志，无法压缩")
+
+    parsed = parse_conversation_messages(conv_id, tail=240)
+    msgs = parsed.get("messages") or []
+    has_assistant = any(m.get("role") == "assistant" and (m.get("content") or "").strip() for m in msgs)
+    if not has_assistant:
+        raise ValueError("当前会话尚无完整的助手回复，暂不需要压缩")
+
+    ls_item = _get_cached_ls_item(conv_id, ttl=1.0)
+    meta = ls_item.get("metadata") or {}
+    project_id = str(meta.get("projectId") or "").strip()
+    if project_id == "outside-of-project":
+        project_id = ""
+
+    old_title = str(parsed.get("title") or f"会话 {conv_id[:8]}").strip()
+    cur_model = str(parsed.get("current_model") or "").strip()
+    ctx_usage = parsed.get("context_usage") or {}
+    src_pct = float(ctx_usage.get("context_pct") or 0.0)
+    src_tokens = int(ctx_usage.get("context_tokens") or 0)
+
+    # 1. 收集用户需求列表、全局文件改动汇总、最近关键对话回合
+    user_reqs: list[str] = []
+    agg_files: dict[str, dict[str, int]] = {}
+    turns: list[tuple[str, str]] = []
+    cur_u = ""
+    cur_a_parts: list[str] = []
+
+    for m in msgs:
+        role = m.get("role")
+        txt = str(m.get("content") or "").strip()
+        fc = m.get("files_changed")
+        if isinstance(fc, dict):
+            for fobj in fc.get("files") or []:
+                fp = str(fobj.get("path") or fobj.get("name") or "").strip()
+                if not fp:
+                    continue
+                rec = agg_files.setdefault(fp, {"added": 0, "deleted": 0})
+                rec["added"] += int(fobj.get("added") or 0)
+                rec["deleted"] += int(fobj.get("deleted") or 0)
+        if role == "user":
+            if cur_u or cur_a_parts:
+                turns.append((cur_u, "\n\n".join(cur_a_parts).strip()))
+            # 若上一条本身是压缩检查点，剥离包装头保留核心意图
+            clean_u = txt
+            if clean_u.startswith("[AGY_WEB_COMPACT_HANDOFF"):
+                fu_idx = clean_u.find("[USER_FOLLOWUP]")
+                clean_u = clean_u[fu_idx + len("[USER_FOLLOWUP]") :].strip() if fu_idx >= 0 else "（继承上一次压缩检查点）"
+            elif clean_u.startswith("[AGY_WEB_SLASH"):
+                ut_idx = clean_u.find("[USER_TASK]")
+                if ut_idx >= 0:
+                    clean_u = clean_u[ut_idx + len("[USER_TASK]") :].strip()
+            cur_u = clean_u
+            cur_a_parts = []
+            if clean_u:
+                one_line = re.sub(r"\s+", " ", clean_u).strip()
+                user_reqs.append(one_line[:220])
+        elif role == "assistant" and txt and not m.get("intermediate"):
+            cur_a_parts.append(txt)
+    if cur_u or cur_a_parts:
+        turns.append((cur_u, "\n\n".join(cur_a_parts).strip()))
+
+    # 2. 扫描旧会话产物文档
+    brain_dir = BRAIN_DIR / conv_id
+    artifacts_lines: list[str] = []
+    if brain_dir.is_dir() and not brain_dir.is_symlink():
+        for ap in sorted(brain_dir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:12]:
+            if ap.name.startswith(".") or ap.is_symlink():
+                continue
+            try:
+                sz = ap.stat().st_size
+                artifacts_lines.append(f"- `{ap.name}` ({sz} bytes): `{str(ap.resolve()).replace(chr(92), '/')}`")
+            except OSError:
+                continue
+
+    # 3. 构造高密度检查点正文（总长度控制在 ~16,000 字符以内，确保新会话占用极低）
+    sections: list[str] = []
+    tpath_norm = str(tpath.resolve()).replace("\\", "/")
+    brain_norm = str(brain_dir.resolve()).replace("\\", "/")
+    sections.append(
+        "## 1. 会话来源与定位\n"
+        f"- 原会话标题：{old_title}\n"
+        f"- 原会话 ID：`{conv_id}`\n"
+        f"- 压缩前上下文占用：{src_pct:.1f}% ({src_tokens} tokens)\n"
+        f"- 原完整日志路径（按需查阅早期细节）：`{tpath_norm}`\n"
+        f"- 原会话产物目录：`{brain_norm}`"
+    )
+
+    if user_reqs:
+        req_slice = user_reqs if len(user_reqs) <= 16 else (user_reqs[:4] + ["...（中间轮次已压缩）..."] + user_reqs[-10:])
+        sections.append(
+            "## 2. 历史需求脉络\n" + "\n".join(f"{idx + 1}. {r}" for idx, r in enumerate(req_slice))
+        )
+
+    if agg_files:
+        file_lines = [
+            f"- `{fp}` (+{st['added']} / -{st['deleted']})"
+            for fp, st in list(agg_files.items())[:35]
+        ]
+        sections.append("## 3. 已涉及/修改文件汇总\n" + "\n".join(file_lines))
+
+    if artifacts_lines:
+        sections.append("## 4. 会话产物文档（Artifacts）\n" + "\n".join(artifacts_lines))
+
+    active_steps = parsed.get("active_steps") or []
+    if active_steps:
+        step_lines = [f"- [{s.get('status', 'pending')}] {s.get('title', '')}" for s in active_steps[:12]]
+        sections.append("## 5. 当前任务清单状态\n" + "\n".join(step_lines))
+
+    recent_turns = turns[-6:]
+    budget = 11500
+    per_turn_cap = max(1200, budget // max(1, len(recent_turns)))
+    turn_blocks: list[str] = []
+    for t_idx, (u_txt, a_txt) in enumerate(recent_turns, start=max(1, len(turns) - len(recent_turns) + 1)):
+        u_short = u_txt[:800] + ("…" if len(u_txt) > 800 else "")
+        a_cap = max(600, per_turn_cap - len(u_short))
+        a_short = a_txt[:a_cap] + ("\n…（内容已精简）" if len(a_txt) > a_cap else "")
+        turn_blocks.append(f"### 回合 {t_idx}\n**用户**：{u_short}\n\n**助手结论**：\n{a_short}")
+    if turn_blocks:
+        sections.append("## 6. 最近关键对话与进展\n\n" + "\n\n".join(turn_blocks))
+
+    clean_instr = str(instruction or "").strip()
+    safe_title_attr = old_title.replace('"', "'").replace("\n", " ")[:80]
+    header = (
+        f'[AGY_WEB_COMPACT_HANDOFF title="{safe_title_attr}" source_id="{conv_id}" context_pct="{src_pct:.1f}"]\n'
+        "以下是通过 Antigravity Web `/compact` 从原高占用会话自动提取的结构化上下文检查点。"
+        "你现在已无缝接管该会话的后续工作（如需查阅更早的完整工具输出或源码细节，可直接读取上述原日志或工作区文件）。\n\n"
+    )
+    if clean_instr:
+        footer = (
+            "\n\n---\n"
+            "请先吸收上述检查点上下文（重点留意用户指定的聚焦要求），然后**立即直接执行下方用户的后续指令**：\n\n"
+            f"[USER_FOLLOWUP]\n{clean_instr}"
+        )
+    else:
+        footer = (
+            "\n\n---\n"
+            "请吸收上述压缩检查点，用 **3~5 条简明要点** 确认你已接管当前进度、关键文件路径和待办事项；"
+            "**不要执行任何文件修改或破坏性命令**，回复完即结束本轮等待我的下一条指令。"
+        )
+    handoff_prompt = header + "\n\n".join(sections) + footer
+
+    # 4. 沿用原模型（若原模型为历史旧 ID 则自动平滑回退 default）
+    target_model = "default"
+    if cur_model:
+        canon = _canonical_model_id(cur_model)
+        avail_ids = {m["id"].lower() for m in get_available_models()}
+        if canon in avail_ids:
+            target_model = canon
+
+    new_title = _next_compact_title(old_title)
+    try:
+        new_cid = create_new_conv(handoff_prompt, target_model, new_title, logger, project_id=project_id)
+    except ValueError:
+        if target_model != "default":
+            target_model = "default"
+            new_cid = create_new_conv(handoff_prompt, target_model, new_title, logger, project_id=project_id)
+        else:
+            raise
+    if not new_cid:
+        raise RuntimeError("创建压缩续聊会话未返回有效会话 ID")
+
+    mark_web_active_conv(new_cid, created=True)
+    logger.info(
+        "Web /compact ok old=%s new=%s proj=%s model=%s chars=%d",
+        conv_id[:8],
+        new_cid[:8],
+        project_id or "<none>",
+        target_model,
+        len(handoff_prompt),
+    )
+    return {
+        "ok": True,
+        "conversation_id": new_cid,
+        "source_conversation_id": conv_id,
+        "title": new_title,
+        "model": target_model,
+        "model_label": resolve_model_label(target_model) if target_model != "default" else "默认模型",
+        "source_context_pct": round(src_pct, 1),
+        "digest_chars": len(handoff_prompt),
+    }
+
+
 def mark_web_active_conv(conv_id: str, created: bool = False) -> None:
     """记录近期通过 Web 端交互或新建的会话 ID，供 `web_active` 智能桥接模式按轮次实时判定。"""
     if not conv_id or not UUID_RE.match(conv_id):
@@ -4879,6 +5398,11 @@ def make_handler(
                 self._send_json(200, get_question_bridge_state())
                 return
 
+            if path == "/api/slash-commands":
+                req_proj = (qs.get("project_id") or [""])[0].strip()
+                self._send_json(200, {"commands": list_slash_commands(project_id=req_proj)})
+                return
+
             if path == "/api/usage/summary":
                 self._send_json(200, get_local_usage_summary())
                 return
@@ -5256,7 +5780,8 @@ def make_handler(
                     self._send_json(400, {"error": "请输入首条消息内容"})
                     return
                 try:
-                    cid = create_new_conv(prompt, model, title, logger, project_id=project_id)
+                    expanded_prompt = expand_slash_command(prompt, project_id=project_id)
+                    cid = create_new_conv(expanded_prompt, model, title, logger, project_id=project_id)
                     if cid:
                         mark_web_active_conv(cid, created=True)
                     self._send_json(200, {"ok": True, "conversation_id": cid})
@@ -5314,6 +5839,20 @@ def make_handler(
                 self._send_json(200, {"ok": True, "conversation": res, "title": ann_patch.get("title")})
                 return
 
+            m_compact = re.fullmatch(r"/api/conversations/([^/]+)/compact", path)
+            if m_compact:
+                cid = m_compact.group(1)
+                instr = str(body.get("instruction") or "").strip()
+                try:
+                    res_c = compact_conversation(cid, instr, logger)
+                    self._send_json(200, res_c)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("Web /compact 失败 conv=%s: %s", cid[:8], exc)
+                    self._send_json(500, {"error": "压缩续聊会话创建失败，请稍后重试"})
+                return
+
             m_send = re.fullmatch(r"/api/conversations/([^/]+)/messages", path)
             if m_send:
                 cid = m_send.group(1)
@@ -5322,8 +5861,11 @@ def make_handler(
                     self._send_json(400, {"error": "消息不能为空"})
                     return
                 try:
+                    ls_item = _get_cached_ls_item(cid, ttl=5.0)
+                    conv_proj = str((ls_item.get("metadata") or {}).get("projectId") or "").strip()
+                    expanded_prompt = expand_slash_command(prompt, project_id=conv_proj)
                     mark_web_active_conv(cid)
-                    send_message_to_conv(cid, prompt, logger)
+                    send_message_to_conv(cid, expanded_prompt, logger)
                     self._send_json(200, {"ok": True})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
