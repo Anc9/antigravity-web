@@ -26,6 +26,8 @@
     fsParentPath: "",
     fsSort: localStorage.getItem("agy_fs_sort") || "mtime",
     agentapiReady: false,
+    lsSynced: true,
+    lsFromCache: false,
     optimisticMsgs: [],
     pollTimer: null,
     listTimer: null,
@@ -1222,7 +1224,19 @@
       const q = $("search-input").value.trim();
       const arch = state.includeArchived ? "&include_archived=1" : "";
       const data = await api(`/api/conversations?limit=100&q=${encodeURIComponent(q)}${arch}`);
-      state.conversations = data.conversations || [];
+      const incoming = Array.isArray(data.conversations) ? data.conversations : [];
+      const lsSynced = data.ls_synced !== false;
+      const lsFromCache = !!data.ls_from_cache;
+      const hadProjectConvs = state.conversations.some((c) => !!c.project_id);
+      const incomingHasProjectConvs = incoming.some((c) => !!c.project_id);
+
+      // 防分组坍塌兜底：若本次后端 LS 同步异常且未命中元数据缓存、导致已有项目归属全部丢失，则保留上次正常分组
+      const degradedWipeout = !lsSynced && !lsFromCache && !q && hadProjectConvs && !incomingHasProjectConvs;
+      if (!degradedWipeout) {
+        state.conversations = incoming;
+      }
+      state.lsSynced = lsSynced;
+      state.lsFromCache = lsFromCache;
       if (Array.isArray(data.projects)) {
         state.projects = data.projects;
         state.hasProjectMeta = true;
@@ -1235,7 +1249,7 @@
 
       if (!state.activeId && state.conversations.length) {
         selectConversation(state.conversations[0].id);
-      } else if (state.activeId && !state.conversations.some((c) => c.id === state.activeId) && !q && state.conversations.length) {
+      } else if (state.activeId && !state.conversations.some((c) => c.id === state.activeId) && !q && state.conversations.length && lsSynced) {
         selectConversation(state.conversations[0].id);
       }
     } catch (err) {
@@ -1246,13 +1260,18 @@
   function updateStatusPill() {
     const pill = $("status-pill");
     const txt = pill.querySelector(".status-text");
-    if (state.agentapiReady) {
-      txt.textContent = state.sseConnected ? "桌面端实时流已连" : "桌面端实时同步";
-      pill.className = "status-pill ok";
-    } else {
+    if (!state.agentapiReady) {
       txt.textContent = "只读模式（未经 Sidecar）";
       pill.className = "status-pill warn";
+      return;
     }
+    if (!state.lsSynced) {
+      txt.textContent = state.lsFromCache ? "桌面端同步暂缓（缓存分组）" : "桌面端同步暂缓";
+      pill.className = "status-pill warn";
+      return;
+    }
+    txt.textContent = state.sseConnected ? "桌面端实时流已连" : "桌面端实时同步";
+    pill.className = "status-pill ok";
   }
 
   // --- 滚动检测（控制回到底部按钮） ---

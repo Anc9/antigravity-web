@@ -92,10 +92,19 @@ _META_CACHE: dict[str, tuple[float, str, Optional[bool]]] = {}
 _RUN_STATE_LOCK = threading.Lock()
 _RUN_STATE_CACHE: dict[str, tuple[float, str]] = {}
 
-# LS 会话元信息短缓存（conv_id -> (ts, ls_item)）与进程级标题缓存，消除切会话时重复 RPC 与 SSE 标题抖动
+# LS 会话元信息短缓存（conv_id -> (ts, ls_item)）与进程级标题/快照持久化缓存
+# 消除切会话时重复 RPC、SSE 标题抖动，以及 LS 短暂超时/高负载时项目分组坍塌问题
 _LS_ITEM_LOCK = threading.Lock()
 _LS_ITEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CONV_TITLE_CACHE: dict[str, str] = {}
+_LS_META_DISK_CACHE = DATA_DIR / "ls_meta_cache.json"
+_LS_LAST_GOOD_MAP: dict[str, dict[str, Any]] = {}
+_LS_LAST_GOOD_TS: float = 0.0
+_LS_DISK_LOADED: bool = False
+_LS_DISK_SAVED_TS: float = 0.0
+_LS_DISK_SAVED_SIG: str = ""
+_LS_LIST_DEGRADED: bool = False
+_LS_LIST_LAST_FAIL_TS: float = 0.0
 
 # Transcript 磁盘解析结果 LRU 缓存（conv_id -> (mtime_ns, size, parsed_raw)）
 _TRANSCRIPT_CACHE_LOCK = threading.Lock()
@@ -1912,15 +1921,19 @@ def call_ls_service(method: str, body: dict[str, Any], timeout: float = 3) -> Op
 
 
 def fetch_meta_via_agentapi(conv_id: str) -> tuple[str, Optional[bool]]:
-    """通过 `agentapi get-conversation-metadata` 获取 `(title, is_child_subagent)`。"""
+    """通过 `agentapi get-conversation-metadata` 获取 `(title, is_child_subagent)`；失败时不毒化长缓存。"""
     now = time.time()
+    prev_cached: Optional[tuple[float, str, Optional[bool]]] = None
     with _META_CACHE_LOCK:
         cached = _META_CACHE.get(conv_id)
-        if cached and now - cached[0] < 300:
-            return (cached[1], cached[2])
+        if cached:
+            if now - cached[0] < 300:
+                return (cached[1], cached[2])
+            prev_cached = cached
     base = get_agentapi_cmd()
     title = ""
     is_child: Optional[bool] = None
+    ok = False
     if base:
         try:
             proc = subprocess.run(
@@ -1934,6 +1947,7 @@ def fetch_meta_via_agentapi(conv_id: str) -> tuple[str, Optional[bool]]:
             if proc.returncode == 0 and proc.stdout.strip():
                 md = json.loads(proc.stdout)
                 if isinstance(md, dict):
+                    ok = True
                     resp_obj = md.get("response") if isinstance(md.get("response"), dict) else md
                     cm = resp_obj.get("conversationMetadata") if isinstance(resp_obj.get("conversationMetadata"), dict) else resp_obj
                     inner_meta = cm.get("metadata") if isinstance(cm.get("metadata"), dict) else {}
@@ -1962,8 +1976,15 @@ def fetch_meta_via_agentapi(conv_id: str) -> tuple[str, Optional[bool]]:
         except Exception:
             pass
     with _META_CACHE_LOCK:
-        _META_CACHE[conv_id] = (now, title, is_child)
-    return (title, is_child)
+        if ok:
+            _META_CACHE[conv_id] = (now, title, is_child)
+            return (title, is_child)
+        # 失败/超时仅短冷却 15 秒，且若历史已有有效元数据则保留
+        if prev_cached and (prev_cached[1] or prev_cached[2] is not None):
+            _META_CACHE[conv_id] = (now - 285.0, prev_cached[1], prev_cached[2])
+            return (prev_cached[1], prev_cached[2])
+        _META_CACHE[conv_id] = (now - 285.0, "", None)
+    return ("", None)
 
 
 def fetch_title_via_agentapi(conv_id: str) -> str:
@@ -2035,8 +2056,25 @@ def extract_external_system_user_msg(raw: str) -> Optional[str]:
     return None
 
 
+def _clean_peeked_title(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    # 剥离 Web 端内部协议前缀（如斜杠指令展开头、附件头）
+    if txt.startswith("[AGY_WEB_SLASH"):
+        m_cmd = re.search(r"command=([^\s\]]+)", txt)
+        if m_cmd:
+            return m_cmd.group(1)[:48]
+    if txt.startswith("请结合以下本地文件/附件处理我的请求"):
+        parts = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith(("-", "•", "请结合以下本地文件"))]
+        if parts:
+            txt = parts[-1]
+    return re.sub(r"\s+", " ", txt).strip()[:48]
+
+
 def peek_first_user_title(tpath: Path) -> str:
-    """快速扫描前 40 行提取首条用户提问作为兜底标题。"""
+    """快速扫描前 40 行提取首条用户提问（含 Web 端发起消息）作为兜底标题。"""
+    ext_fallback = ""
     try:
         with open(tpath, "r", encoding="utf-8", errors="replace") as f:
             for i, line in enumerate(f):
@@ -2049,13 +2087,18 @@ def peek_first_user_title(tpath: Path) -> str:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if obj.get("type") == "USER_INPUT":
-                    txt = clean_user_text(str(obj.get("content") or ""))
+                t = obj.get("type")
+                if t == "USER_INPUT":
+                    txt = _clean_peeked_title(clean_user_text(str(obj.get("content") or "")))
                     if txt:
-                        return txt.replace("\n", " ")[:48]
+                        return txt
+                elif t == "SYSTEM_MESSAGE" and not ext_fallback:
+                    ext = extract_external_system_user_msg(str(obj.get("content") or ""))
+                    if ext:
+                        ext_fallback = _clean_peeked_title(ext)
     except OSError:
         pass
-    return ""
+    return ext_fallback
 
 
 _WIN_RESERVED_NAMES = {
@@ -2452,34 +2495,304 @@ def create_project(
     }
 
 
-def list_conversations(limit: int = 100, search: str = "", include_archived: bool = False) -> list[dict[str, Any]]:
-    """优先同步官方 ConversationService 主会话及项目归属；离线时自动降级扫描 brain/ 目录。"""
+def _compact_ls_item(item: dict[str, Any], include_run_state: bool = False) -> dict[str, Any]:
+    """提取会话列表与项目分组所需的精简 LS 元数据字段，供内存快照与磁盘缓存使用。"""
+    cid = str(item.get("id") or "").strip()
+    meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    ann = item.get("annotations") if isinstance(item.get("annotations"), dict) else {}
+    st = item.get("state") if isinstance(item.get("state"), dict) else {}
+    compact_meta: dict[str, Any] = {}
+    for k in ("projectId", "parentConversationId", "createTime"):
+        val = meta.get(k)
+        if val not in (None, ""):
+            compact_meta[k] = val
+    compact_ann: dict[str, Any] = {}
+    if isinstance(ann.get("title"), str) and ann["title"].strip():
+        compact_ann["title"] = ann["title"].strip()
+    for k in ("pinned", "starred", "archived"):
+        if k in ann:
+            compact_ann[k] = bool(ann[k])
+    compact_st: dict[str, Any] = {}
+    st_keys = ("summary", "updateTime", "runState") if include_run_state else ("summary", "updateTime")
+    for k in st_keys:
+        val = st.get(k)
+        if val not in (None, ""):
+            compact_st[k] = val
+    return {
+        "id": cid,
+        "metadata": compact_meta,
+        "annotations": compact_ann,
+        "state": compact_st,
+    }
+
+
+def _strip_ls_run_state(item: dict[str, Any]) -> dict[str, Any]:
+    """返回剥离过时 runState 的副本，避免 RPC 失败兜底时锁死旧运行态。"""
+    if not isinstance(item, dict) or not item:
+        return {}
+    copied = dict(item)
+    st = copied.get("state")
+    if isinstance(st, dict) and "runState" in st:
+        st_copy = dict(st)
+        st_copy.pop("runState", None)
+        copied["state"] = st_copy
+    return copied
+
+
+def _ensure_ls_meta_disk_loaded() -> None:
+    """进程冷启动时从 DATA_DIR/ls_meta_cache.json 预热上次成功的 LS 项目归属与标题缓存。"""
+    global _LS_DISK_LOADED, _LS_LAST_GOOD_TS
+    with _LS_ITEM_LOCK:
+        if _LS_DISK_LOADED:
+            return
+        _LS_DISK_LOADED = True
+    try:
+        if not _LS_META_DISK_CACHE.is_file():
+            return
+        raw = json.loads(_LS_META_DISK_CACHE.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(raw, dict):
+            return
+        saved_at = float(raw.get("saved_at") or 0.0)
+        convs = raw.get("conversations")
+        if not isinstance(convs, dict):
+            return
+        now = time.time()
+        with _LS_ITEM_LOCK:
+            for cid, item in convs.items():
+                if not isinstance(cid, str) or not UUID_RE.match(cid) or not isinstance(item, dict):
+                    continue
+                compact = _compact_ls_item(item, include_run_state=False)
+                if not compact.get("id"):
+                    compact["id"] = cid
+                if cid not in _LS_LAST_GOOD_MAP:
+                    _LS_LAST_GOOD_MAP[cid] = compact
+                if cid not in _LS_ITEM_CACHE:
+                    # 设为已过期时间戳：LS 正常时仍会刷新，LS 失败时可作为有效兜底
+                    _LS_ITEM_CACHE[cid] = (0.0, compact)
+                ann_i = compact.get("annotations") or {}
+                st_i = compact.get("state") or {}
+                t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+                if t_i and cid not in _CONV_TITLE_CACHE:
+                    _CONV_TITLE_CACHE[cid] = t_i
+            if saved_at > _LS_LAST_GOOD_TS and _LS_LAST_GOOD_MAP:
+                _LS_LAST_GOOD_TS = min(saved_at, now)
+    except Exception:
+        pass
+
+
+def _save_ls_meta_disk_cache(force: bool = False) -> None:
+    """将最近一次健康的 LS 会话项目归属/标题快照防抖持久化到磁盘（重启后仍可防分组坍塌）。"""
+    global _LS_DISK_SAVED_TS, _LS_DISK_SAVED_SIG
+    now = time.time()
+    with _LS_ITEM_LOCK:
+        if not _LS_LAST_GOOD_MAP:
+            return
+        snapshot = {
+            cid: _compact_ls_item(it, include_run_state=False)
+            for cid, it in list(_LS_LAST_GOOD_MAP.items())[:400]
+            if cid
+        }
+        sig = hashlib.blake2b(
+            json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        if not force and sig == _LS_DISK_SAVED_SIG:
+            return
+        if not force and (now - _LS_DISK_SAVED_TS) < 15.0:
+            return
+        _LS_DISK_SAVED_TS = now
+        _LS_DISK_SAVED_SIG = sig
+        saved_at = _LS_LAST_GOOD_TS or now
+    try:
+        payload = {"version": 1, "saved_at": saved_at, "conversations": snapshot}
+        _write_restricted_text(
+            _LS_META_DISK_CACHE,
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+        )
+    except OSError:
+        pass
+
+
+def _upsert_ls_cached_item(item: dict[str, Any], persist: bool = False) -> None:
+    """新建或更新会话后立即同步内存与磁盘 LS 元数据缓存。"""
+    global _LS_LAST_GOOD_TS
+    if not isinstance(item, dict):
+        return
+    cid = str(item.get("id") or "").strip()
+    if not cid or not UUID_RE.match(cid):
+        return
+    now = time.time()
+    compact = _compact_ls_item(item, include_run_state=False)
+    ann_i = item.get("annotations") or {}
+    st_i = item.get("state") or {}
+    t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+    with _LS_ITEM_LOCK:
+        _LS_ITEM_CACHE[cid] = (now, item)
+        _LS_LAST_GOOD_MAP[cid] = compact
+        if not _LS_LAST_GOOD_TS:
+            _LS_LAST_GOOD_TS = now
+        if t_i:
+            _CONV_TITLE_CACHE[cid] = t_i
+    if persist:
+        _save_ls_meta_disk_cache(force=True)
+
+
+def _fetch_ls_conversations_all(
+    include_archived: bool = False, retry_once: bool = True
+) -> tuple[bool, list[dict[str, Any]]]:
+    """
+    从官方 ConversationService/ListConversations 拉取主会话列表：
+    - 放宽单页超时并在健康态偶发抖动时自动短退避重试 1 次
+    - 自动跟随 nextPageToken 翻页（最多 3 页 / 300 条），避免项目会话被 100 条截断
+    返回 `(ls_live_ok, items)`。
+    """
+    if not (os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()):
+        return False, []
+
+    max_pages = 3
+    page_token = ""
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    max_attempts = 2 if retry_once else 1
+
+    for page_idx in range(max_pages):
+        body: dict[str, Any] = {
+            "pageSize": 100,
+            "parentConversationId": "",
+            "includeArchived": bool(include_archived),
+        }
+        if page_token:
+            body["pageToken"] = page_token
+
+        resp: Optional[dict[str, Any]] = None
+        status = 0
+        for attempt in range(max_attempts):
+            req_timeout = 5.0 if (attempt == 0 and retry_once) else 3.5
+            resp, status, _ = call_ls_service_detailed("ListConversations", body, timeout=req_timeout)
+            if status == 200 and isinstance(resp, dict):
+                # 首次返回空列表但此前已有健康缓存时复核一次，防范 LS 重启刚就绪尚未加载完索引
+                convs_raw = resp.get("conversations")
+                if page_idx == 0 and attempt == 0 and max_attempts > 1 and not convs_raw:
+                    with _LS_ITEM_LOCK:
+                        has_prev = bool(_LS_LAST_GOOD_MAP)
+                    if has_prev:
+                        time.sleep(0.35)
+                        continue
+                break
+            if attempt + 1 < max_attempts:
+                time.sleep(0.35)
+
+        if status != 200 or not isinstance(resp, dict):
+            if page_idx > 0 and collected:
+                break
+            return False, []
+
+        convs = resp.get("conversations")
+        if isinstance(convs, list):
+            for it in convs:
+                if not isinstance(it, dict):
+                    continue
+                cid = str(it.get("id") or "").strip()
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    collected.append(it)
+
+        next_tok = str(resp.get("nextPageToken") or "").strip()
+        if not next_tok or next_tok == page_token:
+            break
+        page_token = next_tok
+
+    return True, collected
+
+
+def list_conversations_with_meta(
+    limit: int = 100, search: str = "", include_archived: bool = False
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    优先同步官方 ConversationService 主会话及项目归属；
+    LS 短暂超时/高负载时优先复用最近一次健康快照（含磁盘持久化缓存），绝不清空项目分组或把历史 brain/ 目录倾倒进独立列表；
+    仅当实时 LS 与历史缓存均为空（首次离线启动）时才降级扫描 brain/ 目录。
+    返回 `(conversations, sync_meta)`。
+    """
+    global _LS_LAST_GOOD_TS, _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS
+    _ensure_ls_meta_disk_loaded()
+
     projects = load_projects()
     proj_map = {p["id"]: p["name"] for p in projects}
 
-    ls_resp = call_ls_service(
-        "ListConversations",
-        {"pageSize": 100, "parentConversationId": "", "includeArchived": include_archived},
+    now = time.time()
+    ls_configured = bool(
+        os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     )
-    ls_map: dict[str, dict[str, Any]] = {}
-    ls_available = bool(ls_resp and isinstance(ls_resp.get("conversations"), list))
-    if ls_available:
-        now_ls = time.time()
+    skip_probe = False
+    was_degraded = False
+    with _LS_ITEM_LOCK:
+        was_degraded = _LS_LIST_DEGRADED
+        if _LS_LIST_DEGRADED and _LS_LAST_GOOD_MAP and (now - _LS_LIST_LAST_FAIL_TS) < 4.0:
+            skip_probe = True
+
+    ls_live_ok = False
+    ls_items: list[dict[str, Any]] = []
+    if ls_configured and not skip_probe:
+        ls_live_ok, ls_items = _fetch_ls_conversations_all(
+            include_archived=include_archived,
+            retry_once=not was_degraded,
+        )
         with _LS_ITEM_LOCK:
-            for item in ls_resp["conversations"]:
-                cid = item.get("id")
-                if cid:
-                    ls_map[cid] = item
-                    _LS_ITEM_CACHE[cid] = (now_ls, item)
-                    ann_i = item.get("annotations") or {}
-                    st_i = item.get("state") or {}
-                    t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
-                    if t_i:
-                        _CONV_TITLE_CACHE[cid] = t_i
+            if ls_live_ok:
+                _LS_LIST_DEGRADED = False
+                _LS_LIST_LAST_FAIL_TS = 0.0
+            else:
+                _LS_LIST_DEGRADED = True
+                _LS_LIST_LAST_FAIL_TS = time.time()
+
+    ls_map: dict[str, dict[str, Any]] = {}
+    used_cached_ls = False
+    cache_snapshot_ts = 0.0
+
+    if ls_live_ok:
+        now_ls = time.time()
+        for item in ls_items:
+            cid = str(item.get("id") or "").strip()
+            if cid:
+                ls_map[cid] = item
+        with _LS_ITEM_LOCK:
+            for cid, item in ls_map.items():
+                _LS_ITEM_CACHE[cid] = (now_ls, item)
+                ann_i = item.get("annotations") or {}
+                st_i = item.get("state") or {}
+                t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+                if t_i:
+                    _CONV_TITLE_CACHE[cid] = t_i
+            new_good: dict[str, dict[str, Any]] = {}
+            if not include_archived:
+                for old_cid, old_item in _LS_LAST_GOOD_MAP.items():
+                    if old_cid not in ls_map and (old_item.get("annotations") or {}).get("archived"):
+                        new_good[old_cid] = old_item
+            for cid, item in ls_map.items():
+                new_good[cid] = _compact_ls_item(item, include_run_state=False)
+            _LS_LAST_GOOD_MAP.clear()
+            _LS_LAST_GOOD_MAP.update(new_good)
+            _LS_LAST_GOOD_TS = now_ls
+        _save_ls_meta_disk_cache(force=False)
+    else:
+        with _LS_ITEM_LOCK:
+            if _LS_LAST_GOOD_MAP:
+                ls_map = dict(_LS_LAST_GOOD_MAP)
+                used_cached_ls = True
+                cache_snapshot_ts = _LS_LAST_GOOD_TS
+            else:
+                for cid, (_, cached_item) in _LS_ITEM_CACHE.items():
+                    if isinstance(cached_item, dict) and cached_item.get("id"):
+                        ls_map[cid] = _compact_ls_item(cached_item, include_run_state=False)
+                if ls_map:
+                    used_cached_ls = True
+                    cache_snapshot_ts = now
 
     rows: list[tuple[float, str, Optional[Path]]] = []
-    if ls_available:
-        # 严格对齐桌面端活跃主会话，不混入已删/已归档的 brain/ 遗留目录
+    if ls_live_ok or used_cached_ls:
+        # 严格对齐桌面端活跃主会话（实时或最近一次健康快照），不混入已删/已归档的 brain/ 遗留目录
         for cid, item in ls_map.items():
             tpath = BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl"
             tpath_opt: Optional[Path] = tpath if tpath.is_file() else None
@@ -2496,6 +2809,24 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
                     file_mtime = 0.0
             mtime = max(ls_mtime, file_mtime) or time.time()
             rows.append((mtime, cid, tpath_opt))
+
+        # 缓存降级期间，仅补充“快照之后新出现”的非子代理目录，防止降级窗口内新开会话短暂隐身
+        if used_cached_ls and cache_snapshot_ts > 0 and BRAIN_DIR.exists():
+            cutoff = cache_snapshot_ts + 2.0
+            for child in BRAIN_DIR.iterdir():
+                cid = child.name
+                if cid in ls_map or not child.is_dir() or not UUID_RE.match(cid):
+                    continue
+                tpath = resolve_transcript(cid)
+                if tpath is None:
+                    continue
+                try:
+                    fmtime = tpath.stat().st_mtime
+                except OSError:
+                    continue
+                if fmtime <= cutoff:
+                    continue
+                rows.append((fmtime, cid, tpath))
     elif BRAIN_DIR.exists():
         for child in BRAIN_DIR.iterdir():
             if not child.is_dir() or not UUID_RE.match(child.name):
@@ -2512,6 +2843,8 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
     rows.sort(key=lambda x: x[0], reverse=True)
     q = search.strip().lower()
     result: list[dict[str, Any]] = []
+    agentapi_meta_budget = 0 if (ls_configured and not ls_live_ok) else 6
+    now_run = time.time()
 
     for mtime, cid, tpath in rows:
         ls_item = ls_map.get(cid)
@@ -2531,12 +2864,17 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
         else:
             if tpath is not None and is_likely_subagent_transcript(tpath):
                 continue
-            api_title, is_child = fetch_meta_via_agentapi(cid)
-            if is_child is True:
-                continue
+            with _LS_ITEM_LOCK:
+                cached_title = _CONV_TITLE_CACHE.get(cid, "")
+            api_title = ""
+            if agentapi_meta_budget > 0:
+                agentapi_meta_budget -= 1
+                api_title, is_child = fetch_meta_via_agentapi(cid)
+                if is_child is True:
+                    continue
             ann = {}
             st = {}
-            title = api_title
+            title = api_title or cached_title
 
         project_id = "" if (not raw_pid or raw_pid == "outside-of-project") else raw_pid
         project_name = proj_map.get(project_id, "") if project_id else ""
@@ -2549,8 +2887,24 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
         if q and q not in title.lower() and q not in cid.lower() and q not in project_name.lower():
             continue
 
-        run_state = st.get("runState", "")
-        if not run_state and (time.time() - mtime < 4.0):
+        if ls_live_ok:
+            run_state = str(st.get("runState") or "")
+            if run_state:
+                with _RUN_STATE_LOCK:
+                    _RUN_STATE_CACHE[cid] = (now_run, run_state)
+        else:
+            run_state = ""
+            with _RUN_STATE_LOCK:
+                rc = _RUN_STATE_CACHE.get(cid)
+                if rc and (now_run - rc[0]) < 15.0:
+                    run_state = rc[1]
+        if not run_state and tpath is not None:
+            try:
+                if now_run - tpath.stat().st_mtime < 5.0:
+                    run_state = "RUN_STATE_RUNNING"
+            except OSError:
+                pass
+        elif not run_state and (now_run - mtime < 4.0):
             run_state = "RUN_STATE_RUNNING"
 
         result.append(
@@ -2573,28 +2927,64 @@ def list_conversations(limit: int = 100, search: str = "", include_archived: boo
 
     # 置顶会话排最前，其余按更新时间倒序
     result.sort(key=lambda x: (0 if x["pinned"] else 1, -x["mtime"]))
-    return result
+    sync_meta = {
+        "ls_synced": bool(ls_live_ok),
+        "ls_from_cache": bool(used_cached_ls),
+        "ls_configured": bool(ls_configured),
+    }
+    return result, sync_meta
+
+
+def list_conversations(limit: int = 100, search: str = "", include_archived: bool = False) -> list[dict[str, Any]]:
+    """优先同步官方 ConversationService 主会话及项目归属；异常时自动复用健康缓存。"""
+    items, _ = list_conversations_with_meta(limit=limit, search=search, include_archived=include_archived)
+    return items
 
 
 def _get_cached_ls_item(conv_id: str, ttl: float = 2.0) -> dict[str, Any]:
-    """带短 TTL 缓存获取单会话 LS 元信息，优先复用 list_conversations 预热结果。"""
+    """带短 TTL 缓存获取单会话 LS 元信息，优先复用 list_conversations 预热结果；RPC 超时不覆盖已有缓存。"""
+    _ensure_ls_meta_disk_loaded()
     now = time.time()
+    prev_item: dict[str, Any] = {}
     with _LS_ITEM_LOCK:
         cached = _LS_ITEM_CACHE.get(conv_id)
-        if cached and (now - cached[0]) < ttl:
-            return cached[1]
-    fetched = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=1.5) or {}
+        if cached:
+            if (now - cached[0]) < ttl:
+                return cached[1]
+            if cached[1]:
+                prev_item = cached[1]
+        if not prev_item and conv_id in _LS_LAST_GOOD_MAP:
+            prev_item = _LS_LAST_GOOD_MAP[conv_id]
+
+    raw_fetched = call_ls_service("GetConversation", {"conversationId": conv_id}, timeout=2.5)
+    fetched: Optional[dict[str, Any]] = None
+    if isinstance(raw_fetched, dict):
+        if isinstance(raw_fetched.get("conversation"), dict):
+            fetched = raw_fetched["conversation"]
+        elif raw_fetched:
+            fetched = raw_fetched
+
+    if fetched:
+        with _LS_ITEM_LOCK:
+            _LS_ITEM_CACHE[conv_id] = (now, fetched)
+            if len(_LS_ITEM_CACHE) > 256:
+                oldest = min(_LS_ITEM_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _LS_ITEM_CACHE.pop(oldest, None)
+            ann = fetched.get("annotations") or {}
+            st = fetched.get("state") or {}
+            t = (ann.get("title") or "").strip() or (st.get("summary") or "").strip()
+            if t:
+                _CONV_TITLE_CACHE[conv_id] = t
+        return fetched
+
+    # RPC 失败或超时：绝不用空 dict 覆盖历史有效元数据；剥离旧 runState 以便交由日志 mtime 实时判断
+    fallback = _strip_ls_run_state(prev_item) if prev_item else {}
     with _LS_ITEM_LOCK:
-        _LS_ITEM_CACHE[conv_id] = (now, fetched)
+        _LS_ITEM_CACHE[conv_id] = (now, fallback)
         if len(_LS_ITEM_CACHE) > 256:
             oldest = min(_LS_ITEM_CACHE.items(), key=lambda kv: kv[1][0])[0]
             _LS_ITEM_CACHE.pop(oldest, None)
-        ann = fetched.get("annotations") or {}
-        st = fetched.get("state") or {}
-        t = (ann.get("title") or "").strip() or (st.get("summary") or "").strip()
-        if t:
-            _CONV_TITLE_CACHE[conv_id] = t
-    return fetched
+    return fallback
 
 
 def _get_conv_run_state(
@@ -4137,6 +4527,7 @@ def create_new_conv(prompt: str, model: str, title: str, logger: logging.Logger,
     if ls_res and isinstance(ls_res.get("conversation"), dict):
         new_cid = str(ls_res["conversation"].get("id") or "").strip()
         if new_cid:
+            _upsert_ls_cached_item(ls_res["conversation"], persist=True)
             logger.info(
                 "CreateConversation via LS ok cid=%s proj=%s model=%s",
                 new_cid[:8],
@@ -5111,13 +5502,17 @@ def make_handler(
                 q = (qs.get("q") or [""])[0]
                 limit = self._parse_int_qs(qs, "limit", 100)
                 inc_arch = (qs.get("include_archived") or ["0"])[0] in ("1", "true", "yes")
-                items = list_conversations(limit=max(1, min(limit, 200)), search=q, include_archived=inc_arch)
+                items, sync_meta = list_conversations_with_meta(
+                    limit=max(1, min(limit, 200)), search=q, include_archived=inc_arch
+                )
                 self._send_json(
                     200,
                     {
                         "conversations": items,
                         "projects": load_projects(),
                         "agentapi_ready": bool(get_agentapi_cmd()),
+                        "ls_synced": bool(sync_meta.get("ls_synced")),
+                        "ls_from_cache": bool(sync_meta.get("ls_from_cache")),
                     },
                 )
                 return
@@ -5771,14 +6166,23 @@ def make_handler(
                 if res is None:
                     self._send_json(502, {"error": "桌面端 ConversationService 不可用"})
                     return
-                # 同步刷新进程内标题与 LS 元数据缓存，避免 SSE / 顶栏回弹旧标题
+                # 同步刷新进程内标题与 LS 元数据/磁盘快照缓存，避免 SSE / 顶栏回弹旧标题或旧分组
                 conv_obj = res.get("conversation") if isinstance(res, dict) and isinstance(res.get("conversation"), dict) else res
-                with _LS_ITEM_LOCK:
-                    if isinstance(conv_obj, dict) and conv_obj.get("id"):
-                        _LS_ITEM_CACHE[cid] = (time.time(), conv_obj)
-                    else:
+                if isinstance(conv_obj, dict) and conv_obj.get("id"):
+                    _upsert_ls_cached_item(conv_obj, persist=True)
+                else:
+                    with _LS_ITEM_LOCK:
                         _LS_ITEM_CACHE.pop(cid, None)
-                    if "title" in ann_patch:
+                        if cid in _LS_LAST_GOOD_MAP:
+                            patched = dict(_LS_LAST_GOOD_MAP[cid])
+                            patched_ann = dict(patched.get("annotations") or {})
+                            for k, v in ann_patch.items():
+                                patched_ann[k] = v
+                            patched["annotations"] = patched_ann
+                            _LS_LAST_GOOD_MAP[cid] = patched
+                    _save_ls_meta_disk_cache(force=True)
+                if "title" in ann_patch:
+                    with _LS_ITEM_LOCK:
                         if ann_patch["title"]:
                             _CONV_TITLE_CACHE[cid] = ann_patch["title"]
                         else:
