@@ -21,6 +21,7 @@ import gzip
 import hashlib
 import hmac
 import http.cookies
+import io
 import json
 import logging
 import mimetypes
@@ -40,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 import zlib
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -541,6 +543,9 @@ def _get_allowed_fs_roots(extra_shortcuts: str = "") -> list[tuple[str, Path]]:
         lp = Path(part).expanduser()
         _push(lp.name or str(lp), lp)
 
+    if SCRATCH_DIR.is_dir():
+        _push("默认工作区 (scratch)", SCRATCH_DIR)
+
     if BRAIN_DIR.is_dir():
         _push("会话产物 (brain)", BRAIN_DIR)
 
@@ -601,6 +606,111 @@ def _resolve_authorized_path(
             raise PermissionError("出于安全保护，禁止远程读取 .env / 私钥 / 凭据等敏感文件")
 
     return resolved
+
+
+def build_authorized_files_zip(
+    raw_paths: list[str],
+    extra_shortcuts: str = "",
+    *,
+    max_files: int = 120,
+    max_total_bytes: int = 50 * 1024 * 1024,
+) -> tuple[bytes, int, list[str]]:
+    """
+    将多个位于授权目录内的已修改文件打包为内存 ZIP（零第三方依赖）：
+    - 每个路径均严格经过 `_resolve_authorized_path(..., must_be_file=True)` 校验；
+    - 自动提取公共父目录作为相对归档路径，防止绝对路径泄露与同名冲突；
+    - 限制最大文件数与总字节上限，避免内存膨胀。
+    """
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise ValueError("请提供至少一个文件路径")
+    if len(raw_paths) > max_files:
+        raise ValueError(f"单次最多打包下载 {max_files} 个文件")
+
+    resolved_files: list[Path] = []
+    seen_real: set[str] = set()
+    skipped: list[str] = []
+    total_bytes = 0
+    last_perm_err = ""
+
+    for item in raw_paths:
+        raw_p = str(item or "").strip()
+        if not raw_p:
+            continue
+        clean_p, _, _ = _parse_path_and_lines(raw_p)
+        try:
+            target = _resolve_authorized_path(clean_p, extra_shortcuts, must_be_file=True)
+        except PermissionError as exc:
+            last_perm_err = str(exc)
+            skipped.append(raw_p)
+            continue
+        except (FileNotFoundError, ValueError):
+            skipped.append(raw_p)
+            continue
+
+        key = str(target).lower() if os.name == "nt" else str(target)
+        if key in seen_real:
+            continue
+        seen_real.add(key)
+
+        try:
+            sz = target.stat().st_size
+        except OSError:
+            skipped.append(raw_p)
+            continue
+        if total_bytes + sz > max_total_bytes:
+            raise OverflowError(f"选中文件总大小超过 {max_total_bytes // (1024 * 1024)} MB 打包限制")
+        total_bytes += sz
+        resolved_files.append(target)
+
+    if not resolved_files:
+        if last_perm_err:
+            raise PermissionError(last_perm_err)
+        raise FileNotFoundError("未找到可下载的已修改文件（文件可能已删除或移出授权目录）")
+
+    # 计算相对归档路径，尽量保留项目内目录结构且不暴露本机用户路径
+    common_parent: Optional[Path] = None
+    if len(resolved_files) == 1:
+        common_parent = resolved_files[0].parent
+    else:
+        try:
+            cp = Path(os.path.commonpath([str(p.parent) for p in resolved_files]))
+            if cp.parent != cp:  # 排除磁盘根目录 /
+                common_parent = cp
+        except ValueError:
+            common_parent = None
+
+    used_arcnames: set[str] = set()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for target in resolved_files:
+            arc = ""
+            if common_parent is not None:
+                try:
+                    rel = target.relative_to(common_parent).as_posix()
+                    if rel and not rel.startswith(".."):
+                        arc = rel
+                except ValueError:
+                    arc = ""
+            if not arc:
+                p_name = target.parent.name
+                arc = f"{p_name}/{target.name}" if p_name else target.name
+            arc = arc.replace("\\", "/").lstrip("/")
+            # 防极端重名覆盖
+            if arc.lower() in used_arcnames:
+                stem = Path(arc).stem
+                suf = Path(arc).suffix
+                par = str(Path(arc).parent).replace("\\", "/")
+                idx = 2
+                while True:
+                    cand = f"{stem}_{idx}{suf}" if par in ("", ".") else f"{par}/{stem}_{idx}{suf}"
+                    if cand.lower() not in used_arcnames:
+                        arc = cand
+                        break
+                    idx += 1
+            used_arcnames.add(arc.lower())
+            zf.write(target, arcname=arc)
+
+    return buf.getvalue(), len(resolved_files), skipped
 
 
 def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "", sort_by: str = "mtime") -> dict[str, Any]:
@@ -5178,7 +5288,7 @@ def make_handler(
                     self._send_json(404, {"error": "附件不存在"})
                     return
                 dl = (qs.get("download") or ["0"])[0] in ("1", "true")
-                self._send_file_safe(target, force_download=dl, max_size=25 * 1024 * 1024)
+                self._send_file_safe(target, force_download=dl, max_size=50 * 1024 * 1024 if dl else 25 * 1024 * 1024)
                 return
 
             if path == "/api/projects/candidates":
@@ -5535,6 +5645,46 @@ def make_handler(
                 return
             except Exception:
                 self._send_json(400, {"error": "请求体 JSON 错误"}, close_conn=True)
+                return
+
+            if path == "/api/fs/download-zip":
+                raw_paths = body.get("paths")
+                req_name = str(body.get("filename") or "modified-files.zip").strip()
+                safe_stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", Path(req_name).stem).strip(" ._") or "modified-files"
+                zip_fname = f"{safe_stem[:64]}.zip"
+                try:
+                    zip_bytes, inc_cnt, skipped = build_authorized_files_zip(
+                        raw_paths if isinstance(raw_paths, list) else [],
+                        extra_shortcuts=extra_shortcuts,
+                    )
+                except OverflowError as exc:
+                    self._send_json(413, {"error": str(exc)})
+                    return
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                    return
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+
+                quoted_fn = urllib.parse.quote(zip_fname)
+                self.send_response(200)
+                self._add_common_security_headers()
+                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quoted_fn}")
+                self.send_header("Content-Length", str(len(zip_bytes)))
+                self.send_header("X-Zip-File-Count", str(inc_cnt))
+                self.send_header("X-Zip-Skipped-Count", str(len(skipped)))
+                self.end_headers()
+                try:
+                    self.wfile.write(zip_bytes)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
                 return
 
             if path == "/api/projects":

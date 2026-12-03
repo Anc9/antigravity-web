@@ -1349,6 +1349,32 @@ html, body {
 }
 .fc-add { color: var(--green); }
 .fc-del { color: var(--red); }
+.fc-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.fc-dl-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.fc-dl-all-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+.fc-dl-all-btn:disabled { opacity: 0.45; cursor: wait; }
 .fc-chevron {
   display: inline-flex;
   align-items: center;
@@ -1364,8 +1390,14 @@ html, body {
   flex-direction: column;
   gap: 2px;
 }
+.fc-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
 .fc-file-row {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1382,6 +1414,26 @@ html, body {
   transition: background 0.12s ease;
 }
 .fc-file-row:hover { background: var(--sb-hover); }
+.fc-dl-one-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.fc-dl-one-btn:hover:not(:disabled) {
+  background: var(--sb-hover);
+  border-color: var(--border);
+  color: var(--text-strong);
+}
+.fc-dl-one-btn:disabled { opacity: 0.45; cursor: wait; }
 .fc-file-name {
   min-width: 0;
   overflow: hidden;

@@ -1479,6 +1479,38 @@
       return;
     }
 
+    const fcDlAllBtn = e.target.closest(".fc-dl-all-btn");
+    if (fcDlAllBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const fcid = fcDlAllBtn.dataset.fcId || "";
+      const paths = filesChangedPathsMap.get(fcid) || [];
+      if (!paths.length) {
+        showToast("没有可下载的修改文件", 2200, { type: "warn" });
+        return;
+      }
+      if (paths.length === 1) {
+        await downloadLocalFile(paths[0]);
+      } else {
+        const titleSlug = (($("active-title") && $("active-title").textContent) || "modified-files")
+          .replace(/[\\/:*?"<>|\s]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 32) || "modified-files";
+        await downloadModifiedFilesZip(paths, `${titleSlug}-${paths.length}files.zip`, fcDlAllBtn);
+      }
+      return;
+    }
+
+    const fcDlOneBtn = e.target.closest(".fc-dl-one-btn");
+    if (fcDlOneBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const fp = fcDlOneBtn.dataset.filePath || "";
+      const fname = fcDlOneBtn.dataset.fileName || "";
+      if (fp) await downloadLocalFile(fp, fname, fcDlOneBtn);
+      return;
+    }
+
     const reviewBtn = e.target.closest(".fc-review-btn");
     if (reviewBtn) {
       e.preventDefault();
@@ -1726,10 +1758,104 @@
     );
   }
 
+  const DOWNLOAD_ICON_SVG = '<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+  const filesChangedPathsMap = new Map();
+
+  function parseDispositionFilename(hdr, fallback) {
+    const raw = String(hdr || "");
+    const mStar = raw.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+    if (mStar) {
+      try { return decodeURIComponent(mStar[1].trim()); } catch {}
+    }
+    const mPlain = raw.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+    if (mPlain && mPlain[1]) return mPlain[1].trim();
+    return fallback || "download";
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "download";
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try { a.remove(); } catch {}
+      try { URL.revokeObjectURL(url); } catch {}
+    }, 15000);
+  }
+
+  async function downloadLocalFile(filePath, fallbackName = "", btnEl = null) {
+    const fp = String(filePath || "").trim();
+    if (!fp) return;
+    const baseName = fallbackName || fp.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "file";
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const res = await fetch(`/api/fs/raw?path=${encodeURIComponent(fp)}&download=1`, {
+        credentials: "same-origin",
+      });
+      if (res.status === 401) {
+        resetAppOnLogout();
+        return;
+      }
+      if (!res.ok) {
+        const errObj = await res.json().catch(() => ({}));
+        throw new Error(errObj.error || `下载失败 (${res.status})`);
+      }
+      const blob = await res.blob();
+      const finalName = parseDispositionFilename(res.headers.get("Content-Disposition"), baseName);
+      triggerBlobDownload(blob, finalName);
+      showToast(`已开始下载：${finalName}`, 2200, { type: "success" });
+    } catch (err) {
+      showToast("下载失败：" + (err && err.message ? err.message : "未知错误"), 3000, { type: "error" });
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  async function downloadModifiedFilesZip(paths, zipName = "modified-files.zip", btnEl = null) {
+    const cleanPaths = (paths || []).map((p) => String(p || "").trim()).filter(Boolean);
+    if (!cleanPaths.length) return;
+    if (btnEl) btnEl.disabled = true;
+    showToast(`正在打包 ${cleanPaths.length} 个修改文件...`, 8000, { type: "info" });
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (state.csrfToken) headers["X-CSRF-Token"] = state.csrfToken;
+      const res = await fetch("/api/fs/download-zip", {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify({ paths: cleanPaths, filename: zipName }),
+      });
+      if (res.status === 401) {
+        resetAppOnLogout();
+        return;
+      }
+      if (!res.ok) {
+        const errObj = await res.json().catch(() => ({}));
+        throw new Error(errObj.error || `打包下载失败 (${res.status})`);
+      }
+      const blob = await res.blob();
+      const incCnt = Number(res.headers.get("X-Zip-File-Count") || cleanPaths.length);
+      const skipCnt = Number(res.headers.get("X-Zip-Skipped-Count") || 0);
+      const finalName = parseDispositionFilename(res.headers.get("Content-Disposition"), zipName);
+      triggerBlobDownload(blob, finalName);
+      const skipNote = skipCnt > 0 ? `（跳过 ${skipCnt} 个已删除或未授权文件）` : "";
+      showToast(`已打包下载 ${incCnt} 个文件${skipNote}`, 2800, { type: "success" });
+    } catch (err) {
+      showToast("打包下载失败：" + (err && err.message ? err.message : "未知错误"), 3200, { type: "error" });
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
   function buildFilesChangedHtml(msgId, fc) {
     if (!fc || !fc.count || !Array.isArray(fc.files) || !fc.files.length) return "";
     const isOpen = state.openFilesChangedIds.has(msgId);
-    const firstPath = fc.files[0].path || "";
+    const validPaths = fc.files.map((f) => String(f.path || "").trim()).filter(Boolean);
+    filesChangedPathsMap.set(msgId, validPaths);
     const statsHtml =
       (fc.added ? `<span class="fc-add">+${fc.added}</span>` : "") +
       (fc.deleted ? `<span class="fc-del">-${fc.deleted}</span>` : "");
@@ -1749,14 +1875,23 @@
         const fStats =
           (f.added ? `<span class="fc-add">+${f.added}</span>` : "") +
           (f.deleted ? `<span class="fc-del">-${f.deleted}</span>` : "");
+        const dlBtn = f.path
+          ? `<button type="button" class="fc-dl-one-btn" data-file-path="${escHtml(f.path)}" data-file-name="${escHtml(baseName)}" title="下载 ${escHtml(baseName)}" aria-label="下载 ${escHtml(baseName)}">${DOWNLOAD_ICON_SVG}</button>`
+          : "";
         return (
+          `<div class="fc-row-wrap">` +
           `<button type="button" class="fc-file-row" data-file-path="${escHtml(f.path || "")}" title="点击查看：${escHtml(f.path || baseName)}">` +
           `<span class="fc-file-name">${escHtml(dispName)}</span>` +
           `<span class="fc-file-stats">${fStats}</span>` +
-          `</button>`
+          `</button>` +
+          `${dlBtn}` +
+          `</div>`
         );
       })
       .join("");
+    const dlAllBtn = validPaths.length
+      ? `<button type="button" class="fc-dl-all-btn" data-fc-id="${escHtml(msgId)}" title="${validPaths.length > 1 ? "将本轮所有修改文件打包为 ZIP 下载" : "下载该修改文件"}">${DOWNLOAD_ICON_SVG}<span>${validPaths.length > 1 ? "打包下载" : "下载"}</span></button>`
+      : "";
     return (
       `<details class="files-changed-card" data-fc-id="${escHtml(msgId)}" ${isOpen ? "open" : ""}>` +
       `<summary class="fc-head">` +
@@ -1764,7 +1899,7 @@
       `<span class="fc-count">${fc.count} 个文件已修改</span>` +
       `${statsHtml}` +
       `</span>` +
-      `<span class="fc-chevron">${CHEVRON_RIGHT_SVG}</span>` +
+      `<span class="fc-head-right">${dlAllBtn}<span class="fc-chevron">${CHEVRON_RIGHT_SVG}</span></span>` +
       `</summary>` +
       `<div class="fc-list">${rowsHtml}</div>` +
       `</details>`
@@ -2426,6 +2561,16 @@
     });
   }
 
+  if ($("download-artifact-btn")) {
+    $("download-artifact-btn").addEventListener("click", () => {
+      const art = currentArtifacts[currentArtifactIdx];
+      if (!art) return;
+      const blob = new Blob([art.content || ""], { type: "text/markdown;charset=utf-8" });
+      triggerBlobDownload(blob, art.name || "artifact.md");
+      showToast(`已开始下载：${art.name || "artifact.md"}`, 2200, { type: "success" });
+    });
+  }
+
   if ($("copy-artifact-btn")) {
     $("copy-artifact-btn").addEventListener("click", async () => {
       const art = currentArtifacts[currentArtifactIdx];
@@ -2491,6 +2636,7 @@
     state.activeRunState = "RUN_STATE_IDLE";
     state.openTraceIds.clear();
     state.openFilesChangedIds.clear();
+    filesChangedPathsMap.clear();
     state.stepsCardOpen = false;
     currentArtifactsFullConv = "";
     localStorage.setItem("agy_last_conv", convId);
@@ -3669,6 +3815,7 @@
     fvState.data = null;
     fvState.activeDiffIdx = -1;
     if ($("fv-attach-btn")) $("fv-attach-btn").disabled = true;
+    if ($("fv-download-btn")) $("fv-download-btn").disabled = true;
 
     const modal = $("file-viewer-modal");
     const body = $("fv-body");
@@ -3720,6 +3867,7 @@
       fvState.activeDiffIdx = -1;
       fvState.mdAsSource = Boolean(data.kind === "markdown" && startLn > 0);
       if ($("fv-attach-btn")) $("fv-attach-btn").disabled = false;
+      if ($("fv-download-btn")) $("fv-download-btn").disabled = false;
       $("fv-title").textContent = data.name || $("fv-title").textContent;
       $("fv-path").textContent = data.path || cleanPath;
       renderFileViewerBody();
@@ -3777,6 +3925,14 @@
       } catch {
         showToast("复制失败");
       }
+    });
+  }
+  if ($("fv-download-btn")) {
+    $("fv-download-btn").addEventListener("click", async () => {
+      const d = fvState.data;
+      const p = (d && d.path) || $("fv-path").textContent || "";
+      if (!p) return;
+      await downloadLocalFile(p, d && d.name ? d.name : "", $("fv-download-btn"));
     });
   }
   if ($("fv-attach-btn")) {
