@@ -16,6 +16,7 @@ from __future__ import annotations
 import atexit
 import base64
 from collections import OrderedDict
+import ctypes
 import difflib
 import gzip
 import hashlib
@@ -125,6 +126,224 @@ _LS_CONN_IDLE_TTL = 25.0
 # 项目配置短缓存（按目录 mtime/文件签名校验，避免每次列表刷新重复读盘）
 _PROJECTS_CACHE_LOCK = threading.Lock()
 _PROJECTS_CACHE: tuple[float, tuple[int, int, int], list[dict[str, Any]]] = (0.0, (0, 0, 0), [])
+
+# 全局会话变更通知总线（Windows 下由 ReadDirectoryChangesW 驱动，<10ms 唤醒 SSE 与推送监听，空闲 0 轮询）
+class BrainChangeHub:
+    """统一管理 `brain/` 文件变更通知与进程内写操作唤醒，支持多路 SSE 订阅与 PushManager 共享。"""
+
+    def __init__(self, brain_dir: Path) -> None:
+        self._dir = brain_dir
+        self._lock = threading.Lock()
+        self._waiters: dict[str, set[threading.Event]] = {}
+        self._any_callbacks: list[Any] = []
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._win_handle: int = 0
+        self._native_active: bool = False
+        self._last_any_notify: float = 0.0
+
+    @property
+    def native_active(self) -> bool:
+        return self._native_active
+
+    def add_any_callback(self, cb: Any) -> None:
+        with self._lock:
+            if cb not in self._any_callbacks:
+                self._any_callbacks.append(cb)
+
+    def notify(self, conv_id: str) -> None:
+        cid = str(conv_id or "").strip()
+        if not cid:
+            return
+        now = time.monotonic()
+        with self._lock:
+            waiters = list(self._waiters.get(cid) or ())
+            fire_any = (now - self._last_any_notify) >= 0.35
+            if fire_any:
+                self._last_any_notify = now
+            cbs = list(self._any_callbacks) if fire_any else []
+        for ev in waiters:
+            ev.set()
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def wait_for(self, conv_id: str, timeout: float) -> bool:
+        ev = threading.Event()
+        with self._lock:
+            self._waiters.setdefault(conv_id, set()).add(ev)
+        try:
+            return ev.wait(timeout=max(0.05, float(timeout)))
+        finally:
+            with self._lock:
+                bucket = self._waiters.get(conv_id)
+                if bucket is not None:
+                    bucket.discard(ev)
+                    if not bucket:
+                        self._waiters.pop(conv_id, None)
+
+    def start(self, logger: Optional[logging.Logger] = None) -> None:
+        if os.name != "nt":
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if not self._dir.is_dir():
+            return
+        self._stop_event.clear()
+
+        def _win_watch_loop() -> None:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            FILE_LIST_DIRECTORY = 0x0001
+            FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+            OPEN_EXISTING = 3
+            FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            NOTIFY_FILTER = 0x00000001 | 0x00000008 | 0x00000010  # FILE_NAME | SIZE | LAST_WRITE
+
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.ReadDirectoryChangesW.argtypes = [
+                wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL,
+                wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            kernel32.ReadDirectoryChangesW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.CreateFileW(
+                str(self._dir),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            if not handle or handle == INVALID_HANDLE_VALUE:
+                if logger:
+                    logger.debug("ReadDirectoryChangesW 句柄打开失败，回退常规轮询模式")
+                return
+
+            self._win_handle = int(handle)
+            self._native_active = True
+            if logger:
+                logger.info("已启用 Windows 原生 ReadDirectoryChangesW 实时事件监听")
+            buf_size = 65536
+            buf = ctypes.create_string_buffer(buf_size)
+            bytes_returned = wintypes.DWORD(0)
+
+            try:
+                while not self._stop_event.is_set():
+                    ok = kernel32.ReadDirectoryChangesW(
+                        handle,
+                        buf,
+                        buf_size,
+                        True,
+                        NOTIFY_FILTER,
+                        ctypes.byref(bytes_returned),
+                        None,
+                        None,
+                    )
+                    if self._stop_event.is_set():
+                        break
+                    if not ok:
+                        if self._stop_event.wait(0.5):
+                            break
+                        continue
+                    nbytes = int(bytes_returned.value)
+                    if nbytes < 12:
+                        continue
+                    raw = buf.raw[:nbytes]
+                    pos = 0
+                    notified_cids: set[str] = set()
+                    while pos + 12 <= nbytes:
+                        next_off = int.from_bytes(raw[pos : pos + 4], "little")
+                        fname_len = int.from_bytes(raw[pos + 8 : pos + 12], "little")
+                        if pos + 12 + fname_len > nbytes:
+                            break
+                        rel = raw[pos + 12 : pos + 12 + fname_len].decode("utf-16-le", errors="ignore")
+                        if rel:
+                            head_seg = rel.replace("/", "\\").split("\\", 1)[0]
+                            low_rel = rel.lower()
+                            if (
+                                head_seg not in notified_cids
+                                and UUID_RE.match(head_seg)
+                                and ("transcript" in low_rel or low_rel.endswith(".md"))
+                            ):
+                                notified_cids.add(head_seg)
+                                self.notify(head_seg)
+                        if next_off <= 0:
+                            break
+                        pos += next_off
+            except Exception as exc:
+                if logger and not self._stop_event.is_set():
+                    logger.debug("ReadDirectoryChangesW 监听退出，已回退轮询: %s", exc)
+            finally:
+                self._native_active = False
+                h_close = self._win_handle
+                self._win_handle = 0
+                if h_close:
+                    try:
+                        kernel32.CloseHandle(wintypes.HANDLE(h_close))
+                    except Exception:
+                        pass
+
+        self._thread = threading.Thread(target=_win_watch_loop, name="brain-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if os.name == "nt" and self._win_handle:
+            try:
+                from ctypes import wintypes
+
+                kernel32 = ctypes.windll.kernel32
+                if hasattr(kernel32, "CancelIoEx"):
+                    kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+                    kernel32.CancelIoEx.restype = wintypes.BOOL
+                    kernel32.CancelIoEx(wintypes.HANDLE(self._win_handle), None)
+            except Exception:
+                pass
+        with self._lock:
+            for bucket in self._waiters.values():
+                for ev in bucket:
+                    ev.set()
+
+
+_BRAIN_HUB = BrainChangeHub(BRAIN_DIR)
+
+
+def _sse_msg_sig(msg: dict[str, Any]) -> str:
+    """计算单条消息的稳定内容指纹，用于 SSE 增量补丁（event: patch）精确前缀比对。"""
+    encoded = json.dumps(msg, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.blake2b(encoded, digest_size=8).hexdigest()
+
+
+# 静态资源内存预压缩缓存（rel_name -> (mtime_ns, hash_sig, ctype, raw_bytes, gzip_bytes, etag)）
+_STATIC_MEM_CACHE_LOCK = threading.Lock()
+_STATIC_MEM_CACHE: dict[str, tuple[int, str, str, bytes, Optional[bytes], str]] = {}
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match or not etag:
+        return False
+    raw = if_none_match.strip()
+    if raw == "*":
+        return True
+    norm_target = etag[2:] if etag.startswith("W/") else etag
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok == etag or (tok.startswith("W/") and tok[2:] == norm_target) or tok == norm_target:
+            return True
+    return False
+
 
 # Transcript 磁盘解析结果增量 LRU 缓存（conv_id -> _TranscriptParseState）
 _TRANSCRIPT_CACHE_LOCK = threading.Lock()
@@ -3832,6 +4051,7 @@ class _TranscriptParseState:
         "last_user_ts",
         "last_model",
         "fallback_title",
+        "pruned_msg_count",
         "snapshot",
     )
 
@@ -3872,7 +4092,29 @@ class _TranscriptParseState:
         self.last_user_ts = ""
         self.last_model = ""
         self.fallback_title = ""
+        self.pruned_msg_count = 0
         self.snapshot: Optional[dict[str, Any]] = None
+
+    def compact_old_messages(self, keep_max: int = 260) -> None:
+        """超出前端 240 条展示窗口的早年消息裁剪出内存，同时保留精确计数，防止超长会话持续涨内存。"""
+        if len(self.messages) <= keep_max + 40:
+            return
+        max_drop = len(self.messages) - keep_max
+        guards = [self.turn_start_idx]
+        if self.pending_question_idx is not None:
+            guards.append(self.pending_question_idx)
+        if self.bridged_question_idx is not None:
+            guards.append(self.bridged_question_idx)
+        drop = min(max_drop, min(guards))
+        if drop <= 0:
+            return
+        del self.messages[:drop]
+        self.pruned_msg_count += drop
+        self.turn_start_idx = max(0, self.turn_start_idx - drop)
+        if self.pending_question_idx is not None:
+            self.pending_question_idx -= drop
+        if self.bridged_question_idx is not None:
+            self.bridged_question_idx -= drop
 
     def flush_orphan_trace(self, tag_step: int, end_ts: str = "") -> None:
         if self.cur_trace:
@@ -4275,6 +4517,7 @@ class _TranscriptParseState:
             "last_user_ts": self.last_user_ts,
             "last_model": self.last_model,
             "fallback_title": self.fallback_title,
+            "pruned_msg_count": self.pruned_msg_count,
             "file_mtime": self.file_mtime,
             "usage": {
                 "total_input": self.usage_total_in,
@@ -4392,6 +4635,7 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
             if state.snapshot is None:
                 state.reset(tpath_str)
 
+        state.compact_old_messages(keep_max=260)
         state.mtime_ns = f_mtime_ns
         state.size = f_size
         state.file_mtime = f_mtime
@@ -4914,7 +5158,7 @@ def parse_conversation_messages(conv_id: str, tail: int = 240) -> dict[str, Any]
         "active_steps": cur_steps,
         "live_focus": ("等待确认选项" if waiting_question else (cur_focus if is_running else "")),
         "waiting_hint": waiting_hint,
-        "total_messages": len(messages),
+        "total_messages": len(messages) + int(raw.get("pruned_msg_count") or 0),
         "has_more": remaining > 0,
         "remaining_count": remaining,
         "tail": eff_tail,
@@ -5767,48 +6011,83 @@ def make_handler(
             static_root = STATIC_DIR.resolve()
             try:
                 target = (static_root / clean).resolve(strict=True)
+                st_file = target.stat()
             except OSError:
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
-            if not target.is_relative_to(static_root) or not target.is_file():
+            if not target.is_relative_to(static_root) or not stat.S_ISREG(st_file.st_mode):
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
-            data = target.read_bytes()
+
+            mtime_ns = int(st_file.st_mtime_ns)
             if clean in ("index.html", "sw.js"):
-                data = _inject_static_asset_hashes(data.decode("utf-8")).encode("utf-8")
-            ctype, _ = mimetypes.guess_type(str(target))
-            compressible = False
-            if target.suffix == ".js":
-                ctype = "application/javascript; charset=utf-8"
-                compressible = True
-            elif target.suffix == ".css":
-                ctype = "text/css; charset=utf-8"
-                compressible = True
-            elif target.suffix == ".html":
-                ctype = "text/html; charset=utf-8"
-                compressible = True
-            elif target.suffix == ".json":
-                ctype = "application/manifest+json; charset=utf-8"
-                compressible = True
-            elif target.suffix == ".svg":
-                ctype = "image/svg+xml"
-                compressible = True
-            use_gzip = compressible and len(data) >= 1024 and self._accepts_gzip()
-            if use_gzip:
-                data = gzip.compress(data, compresslevel=5)
-            self.send_response(HTTPStatus.OK)
-            self._add_common_security_headers()
-            self.send_header("Content-Type", ctype or "application/octet-stream")
-            if use_gzip:
-                self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
-            self.send_header("Content-Length", str(len(data)))
+                # index.html / sw.js 会内联其余静态文件哈希，签名需关联关键资源指纹确保升级即刻刷新
+                dep_sig = "|".join(_get_static_asset_hash(n) for n in ("app.js", "style.css", "qr.js", "manifest.json"))
+            else:
+                dep_sig = _get_static_asset_hash(clean)
+
+            cached_entry = None
+            with _STATIC_MEM_CACHE_LOCK:
+                hit = _STATIC_MEM_CACHE.get(clean)
+                if hit and hit[0] == mtime_ns and hit[1] == dep_sig:
+                    cached_entry = hit
+
+            if cached_entry is None:
+                raw_data = target.read_bytes()
+                if clean in ("index.html", "sw.js"):
+                    raw_data = _inject_static_asset_hashes(raw_data.decode("utf-8")).encode("utf-8")
+                ctype, _ = mimetypes.guess_type(str(target))
+                compressible = False
+                if target.suffix == ".js":
+                    ctype = "application/javascript; charset=utf-8"
+                    compressible = True
+                elif target.suffix == ".css":
+                    ctype = "text/css; charset=utf-8"
+                    compressible = True
+                elif target.suffix == ".html":
+                    ctype = "text/html; charset=utf-8"
+                    compressible = True
+                elif target.suffix == ".json":
+                    ctype = "application/manifest+json; charset=utf-8"
+                    compressible = True
+                elif target.suffix == ".svg":
+                    ctype = "image/svg+xml"
+                    compressible = True
+                gz_data = gzip.compress(raw_data, compresslevel=6) if (compressible and len(raw_data) >= 1024) else None
+                etag = '"' + hashlib.blake2b(raw_data, digest_size=8).hexdigest() + '"'
+                cached_entry = (mtime_ns, dep_sig, ctype or "application/octet-stream", raw_data, gz_data, etag)
+                with _STATIC_MEM_CACHE_LOCK:
+                    _STATIC_MEM_CACHE[clean] = cached_entry
+
+            _, _, ctype, raw_data, gz_data, etag = cached_entry
             is_fingerprinted = (
                 clean not in ("index.html", "sw.js", "manifest.json")
                 and bool(req_hash)
                 and req_hash == _get_static_asset_hash(clean)
             )
             cache_ctrl = "public, max-age=31536000, immutable" if is_fingerprinted else "no-cache"
+
+            if _etag_matches(self.headers.get("If-None-Match", ""), etag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self._add_common_security_headers()
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_ctrl)
+                if clean == "sw.js":
+                    self.send_header("Service-Worker-Allowed", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            use_gzip = gz_data is not None and self._accepts_gzip()
+            data = gz_data if use_gzip and gz_data is not None else raw_data
+            self.send_response(HTTPStatus.OK)
+            self._add_common_security_headers()
+            self.send_header("Content-Type", ctype)
+            self.send_header("ETag", etag)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_ctrl)
             if clean == "sw.js":
                 self.send_header("Service-Worker-Allowed", "/")
@@ -5838,10 +6117,25 @@ def make_handler(
                     head = fb.read(32)
                     fb.seek(0)
                     safe_img_mime = None if force_download else _sniff_safe_raster_mime(target.suffix.lower(), head)
+                    if safe_img_mime:
+                        img_etag = f'W/"{int(st.st_mtime_ns):x}-{sz:x}"'
+                        if _etag_matches(self.headers.get("If-None-Match", ""), img_etag):
+                            self.send_response(HTTPStatus.NOT_MODIFIED)
+                            self._add_common_security_headers()
+                            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                            self.send_header("ETag", img_etag)
+                            self.send_header("Cache-Control", "private, max-age=86400")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                     self.send_response(200)
                     self._add_common_security_headers()
                     self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
-                    self.send_header("Cache-Control", "no-store")
+                    if safe_img_mime:
+                        self.send_header("ETag", img_etag)
+                        self.send_header("Cache-Control", "private, max-age=86400")
+                    else:
+                        self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(sz))
                     if safe_img_mime:
                         self.send_header("Content-Type", safe_img_mime)
@@ -6006,16 +6300,36 @@ def make_handler(
                 items, sync_meta = list_conversations_with_meta(
                     limit=max(1, min(limit, 200)), search=q, include_archived=inc_arch, force=force_sync
                 )
-                self._send_json(
-                    200,
-                    {
-                        "conversations": items,
-                        "projects": load_projects(),
-                        "agentapi_ready": bool(get_agentapi_cmd()),
-                        "ls_synced": bool(sync_meta.get("ls_synced")),
-                        "ls_from_cache": bool(sync_meta.get("ls_from_cache")),
-                    },
-                )
+                payload_obj = {
+                    "conversations": items,
+                    "projects": load_projects(),
+                    "agentapi_ready": bool(get_agentapi_cmd()),
+                    "ls_synced": bool(sync_meta.get("ls_synced")),
+                    "ls_from_cache": bool(sync_meta.get("ls_from_cache")),
+                }
+                raw_json = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                list_etag = 'W/"' + hashlib.blake2b(raw_json, digest_size=8).hexdigest() + '"'
+                if not force_sync and _etag_matches(self.headers.get("If-None-Match", ""), list_etag):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self._add_common_security_headers()
+                    self.send_header("ETag", list_etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                use_gzip = len(raw_json) >= 1024 and self._accepts_gzip()
+                out_body = gzip.compress(raw_json, compresslevel=5) if use_gzip else raw_json
+                self.send_response(HTTPStatus.OK)
+                self._add_common_security_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("ETag", list_etag)
+                self.send_header("Cache-Control", "no-cache")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(out_body)))
+                self.end_headers()
+                self.wfile.write(out_body)
                 return
 
             m_sse = re.fullmatch(r"/api/conversations/([^/]+)/stream", path)
@@ -6066,6 +6380,22 @@ def make_handler(
                     with _LS_ITEM_LOCK:
                         cached_title = _CONV_TITLE_CACHE.get(cid, "")
 
+                    # 预热增量补丁基线：若前端传来的 version 与服务端当前一致，首条变动即可直接走 1–6 KB 的 event: patch
+                    last_sent_ver = ""
+                    last_sent_sigs: list[tuple[str, str]] = []
+                    if last_ver:
+                        try:
+                            seed_data = parse_conversation_messages(cid, tail=tail_n)
+                            if str(seed_data.get("version") or "") == last_ver:
+                                seed_msgs = seed_data.get("messages") or []
+                                last_sent_sigs = [(str(m.get("id") or ""), _sse_msg_sig(m)) for m in seed_msgs]
+                                last_sent_ver = last_ver
+                                cached_run_state = str(seed_data.get("run_state") or cached_run_state)
+                                cached_title = str(seed_data.get("title") or cached_title)
+                                last_state_check = started
+                        except Exception:
+                            pass
+
                     # 最长保活 4 分钟后主动结束连接定界，由前端带最新 version 自动重连
                     while (time.monotonic() - started) < 240.0:
                         now_mono = time.monotonic()
@@ -6092,23 +6422,78 @@ def make_handler(
                             cur_ver = last_ver
                         if cur_ver != last_ver:
                             data = parse_conversation_messages(cid, tail=tail_n)
-                            last_ver = str(data.get("version") or cur_ver)
+                            new_ver = str(data.get("version") or cur_ver)
+                            msgs = data.get("messages") or []
+                            cur_sigs = [(str(m.get("id") or ""), _sse_msg_sig(m)) for m in msgs]
+
+                            sent_patch = False
+                            if last_sent_ver and last_sent_ver == last_ver and last_sent_sigs and cur_sigs:
+                                # 同时支持普通追加（drop_prefix=0）与满 tail 滑动窗口左移（drop_prefix=1..8）
+                                drop_prefix = 0
+                                if last_sent_sigs[0] != cur_sigs[0]:
+                                    first_sig = cur_sigs[0]
+                                    max_shift = min(12, len(last_sent_sigs) - 1)
+                                    for sh in range(1, max_shift + 1):
+                                        if last_sent_sigs[sh] == first_sig:
+                                            drop_prefix = sh
+                                            break
+                                common = 0
+                                lim = min(len(last_sent_sigs) - drop_prefix, len(cur_sigs))
+                                while common < lim and last_sent_sigs[drop_prefix + common] == cur_sigs[common]:
+                                    common += 1
+                                replace_tail = msgs[common:]
+                                if common > 0 and (len(replace_tail) <= 4 or len(replace_tail) * 2 < len(msgs)):
+                                    patch_payload = {
+                                        "id": data.get("id"),
+                                        "base_version": last_sent_ver,
+                                        "version": new_ver,
+                                        "drop_prefix": drop_prefix,
+                                        "keep_prefix": common,
+                                        "replace_tail": replace_tail,
+                                        "title": data.get("title"),
+                                        "run_state": data.get("run_state"),
+                                        "current_model": data.get("current_model"),
+                                        "current_model_label": data.get("current_model_label"),
+                                        "active_steps": data.get("active_steps"),
+                                        "live_focus": data.get("live_focus"),
+                                        "waiting_hint": data.get("waiting_hint"),
+                                        "total_messages": data.get("total_messages"),
+                                        "has_more": data.get("has_more"),
+                                        "remaining_count": data.get("remaining_count"),
+                                        "tail": data.get("tail"),
+                                        "context_usage": data.get("context_usage"),
+                                    }
+                                    body = json.dumps(patch_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                                    self.wfile.write(b"event: patch\ndata: " + body + b"\n\n")
+                                    self.wfile.flush()
+                                    sent_patch = True
+
+                            if not sent_patch:
+                                body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                                self.wfile.write(b"event: update\ndata: " + body + b"\n\n")
+                                self.wfile.flush()
+
+                            last_ver = new_ver
+                            last_sent_ver = new_ver
+                            last_sent_sigs = cur_sigs
                             cached_run_state = str(data.get("run_state") or cached_run_state)
                             cached_title = str(data.get("title") or cached_title)
                             last_state_check = now_mono
                             last_activity_mono = now_mono
-                            body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                            self.wfile.write(b"event: update\ndata: " + body + b"\n\n")
-                            self.wfile.flush()
                             last_ping = now_mono
                         elif (now_mono - last_ping) >= 15.0:
                             self.wfile.write(b": ping\n\n")
                             self.wfile.flush()
                             last_ping = now_mono
 
-                        # 运行中或刚有变化维持 0.25s 极速流式响应；纯空闲自动降至 1.0s 省电脑 CPU
+                        # Windows 原生文件监听启用时事件驱动秒醒（<10ms），空闲 0 轮询；否则回退自适应短睡
                         still_active = (cached_run_state == "RUN_STATE_RUNNING") or ((now_mono - last_activity_mono) < 12.0)
-                        time.sleep(0.25 if still_active else 1.0)
+                        if _BRAIN_HUB.native_active:
+                            wait_s = 1.5 if still_active else 5.0
+                        else:
+                            wait_s = 0.25 if still_active else 1.0
+                        if _BRAIN_HUB.wait_for(cid, wait_s):
+                            last_activity_mono = time.monotonic()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
                     pass
                 finally:
@@ -6705,6 +7090,7 @@ def make_handler(
                             _CONV_TITLE_CACHE.pop(cid, None)
                 with _META_CACHE_LOCK:
                     _META_CACHE.pop(cid, None)
+                _BRAIN_HUB.notify(cid)
                 self._send_json(200, {"ok": True, "conversation": res, "title": ann_patch.get("title")})
                 return
 
@@ -6721,6 +7107,7 @@ def make_handler(
                     expanded_prompt = expand_slash_command(prompt, project_id=conv_proj)
                     mark_web_active_conv(cid)
                     send_message_to_conv(cid, expanded_prompt, logger)
+                    _BRAIN_HUB.notify(cid)
                     if push_mgr:
                         push_mgr.notify_activity()
                     self._send_json(200, {"ok": True})
@@ -6865,12 +7252,18 @@ class CloudflaredManager:
 
         def _runner() -> None:
             while not self._stop_event.is_set():
-                # 最小化子进程环境：剥离 Antigravity LS 凭据，并通过 TUNNEL_TOKEN 环境变量安全传入隧道令牌
+                # 最小化子进程环境：剥离 Antigravity LS 凭据，通过环境变量安全传入隧道令牌并收紧 Go 运行时内存上限
                 child_env = {
                     k: v
                     for k, v in os.environ.items()
                     if not k.startswith("ANTIGRAVITY_") and not k.startswith("WEB_ACCESS_")
                 }
+                gomem = (self._cfg.get("CLOUDFLARE_GOMEMLIMIT") or os.environ.get("GOMEMLIMIT") or "48MiB").strip()
+                gogc = (self._cfg.get("CLOUDFLARE_GOGC") or os.environ.get("GOGC") or "50").strip()
+                if gomem:
+                    child_env["GOMEMLIMIT"] = gomem
+                if gogc:
+                    child_env["GOGC"] = gogc
                 if named_token:
                     cmd = [cf_bin, "tunnel", "--no-autoupdate", "run"]
                     child_env["TUNNEL_TOKEN"] = named_token
@@ -7033,11 +7426,14 @@ def main() -> None:
 
     cf_mgr = CloudflaredManager(cfg, port, logger)
     events_cleaner = EventsRetentionCleaner(EVENTS_DIR, logger)
+    _BRAIN_HUB.add_any_callback(push_mgr.notify_activity)
+    atexit.register(_BRAIN_HUB.stop)
     atexit.register(cf_mgr.stop)
     atexit.register(push_mgr.stop)
     atexit.register(events_cleaner.stop)
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        _BRAIN_HUB.stop()
         events_cleaner.stop()
         push_mgr.stop()
         cf_mgr.stop()
@@ -7050,8 +7446,9 @@ def main() -> None:
             except (ValueError, OSError):
                 pass
 
-    # 启动后台静默预热模型清单、事件缓存保洁与 Web Push 监听线程（零订阅时自动休眠）
+    # 启动后台静默预热模型清单、原生事件监听、事件缓存保洁与 Web Push 监听线程（零订阅时自动休眠）
     trigger_models_refresh_async()
+    _BRAIN_HUB.start(logger=logger)
     events_cleaner.start()
     push_mgr.start()
     cf_mgr.start()
@@ -7068,6 +7465,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        _BRAIN_HUB.stop()
         events_cleaner.stop()
         push_mgr.stop()
         cf_mgr.stop()

@@ -974,6 +974,12 @@ html, body {
   display: flex;
   flex-direction: column;
 }
+/* 离屏历史消息自动跳过布局与绘制，240 条长对话依然 60/120fps 顺滑滚动且不干扰末尾流式输出 */
+.msg:not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+  contain: layout style;
+}
 .msg.user { align-items: flex-end; }
 .msg.assistant, .msg.error { align-items: stretch; }
 

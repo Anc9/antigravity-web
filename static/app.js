@@ -41,6 +41,12 @@
     renderedConvId: "",
     renderedItems: [], // [{id, sig, el}]
     lastPayload: null,
+    pendingRenderPayload: null,
+    pendingRenderOpts: null,
+    renderRafId: 0,
+    convListEtag: "",
+    convListEtagUrl: "",
+    lastConvListHtml: "",
     stepsCardEl: null,
     stepsCardSig: "",
     stepsCardOpen: false,
@@ -933,6 +939,12 @@
     state.conversations = [];
     state.optimisticMsgs = [];
     state.lastPayload = null;
+    state.pendingRenderPayload = null;
+    if (state.renderRafId) { cancelAnimationFrame(state.renderRafId); state.renderRafId = 0; }
+    state.convListEtag = "";
+    state.convListEtagUrl = "";
+    state.lastConvListHtml = "";
+    try { localStorage.removeItem("agy_shell_list_v1"); } catch {}
     state.activeVersion = "";
     if (state.convAbortCtrl) { try { state.convAbortCtrl.abort(); } catch {} state.convAbortCtrl = null; }
     state.convCache.clear();
@@ -1018,7 +1030,11 @@
     const hasSearch = Boolean($("search-input").value.trim());
 
     if (!state.conversations.length && !state.projects.length) {
-      box.innerHTML = '<div class="empty-hint">未找到匹配的本地会话</div>';
+      const emptyHtml = '<div class="empty-hint">未找到匹配的本地会话</div>';
+      if (state.lastConvListHtml !== emptyHtml) {
+        box.innerHTML = emptyHtml;
+        state.lastConvListHtml = emptyHtml;
+      }
       return;
     }
 
@@ -1127,7 +1143,12 @@
       }
     }
 
-    box.innerHTML = html.join("");
+    const nextHtml = html.join("");
+    if (nextHtml === state.lastConvListHtml) {
+      return;
+    }
+    state.lastConvListHtml = nextHtml;
+    box.innerHTML = nextHtml;
 
     // 绑定项目折叠
     box.querySelectorAll("[data-proj-toggle]").forEach((el) => {
@@ -1219,12 +1240,61 @@
     });
   }
 
+  function hydrateConvListFromShellCache() {
+    try {
+      const raw = localStorage.getItem("agy_shell_list_v1");
+      if (!raw) return;
+      const cached = JSON.parse(raw);
+      if (!cached || !Array.isArray(cached.conversations)) return;
+      if (Date.now() - Number(cached.ts || 0) > 24 * 3600 * 1000) return;
+      state.conversations = cached.conversations;
+      if (Array.isArray(cached.projects)) {
+        state.projects = cached.projects;
+        state.hasProjectMeta = true;
+        renderProjectOptions();
+      }
+      renderConvList();
+    } catch {}
+  }
+
+  function persistConvListShellCache() {
+    try {
+      if ($("search-input").value.trim() || state.includeArchived) return;
+      const snap = {
+        ts: Date.now(),
+        projects: (state.projects || []).slice(0, 40),
+        conversations: (state.conversations || []).slice(0, 60),
+      };
+      localStorage.setItem("agy_shell_list_v1", JSON.stringify(snap));
+    } catch {}
+  }
+
   async function loadConversations(quiet = false, opts = {}) {
     try {
       const q = $("search-input").value.trim();
       const arch = state.includeArchived ? "&include_archived=1" : "";
-      const forceParam = opts && opts.force ? "&force=1" : "";
-      const data = await api(`/api/conversations?limit=100&q=${encodeURIComponent(q)}${arch}${forceParam}`);
+      const isForce = Boolean(opts && opts.force);
+      const forceParam = isForce ? "&force=1" : "";
+      const url = `/api/conversations?limit=100&q=${encodeURIComponent(q)}${arch}${forceParam}`;
+      const headers = {};
+      if (!isForce && state.convListEtag && state.convListEtagUrl === url) {
+        headers["If-None-Match"] = state.convListEtag;
+      }
+      const res = await fetch(url, { credentials: "same-origin", headers });
+      if (res.status === 304) {
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        resetAppOnLogout();
+        throw new Error(data.error || "请先登录");
+      }
+      if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+      const etag = res.headers.get("ETag") || "";
+      if (etag) {
+        state.convListEtag = etag;
+        state.convListEtagUrl = `/api/conversations?limit=100&q=${encodeURIComponent(q)}${arch}`;
+      }
       const incoming = Array.isArray(data.conversations) ? data.conversations : [];
       const lsSynced = data.ls_synced !== false;
       const lsFromCache = !!data.ls_from_cache;
@@ -1247,6 +1317,9 @@
       updateStatusPill();
       updateTopbarRenameBtn();
       renderConvList();
+      if (lsSynced && !degradedWipeout) {
+        persistConvListShellCache();
+      }
 
       if (!state.activeId && state.conversations.length) {
         selectConversation(state.conversations[0].id);
@@ -1254,7 +1327,10 @@
         selectConversation(state.conversations[0].id);
       }
     } catch (err) {
-      if (!quiet) $("conv-list").innerHTML = `<div class="empty-hint">${escHtml(err.message)}</div>`;
+      if (!quiet) {
+        state.lastConvListHtml = "";
+        $("conv-list").innerHTML = `<div class="empty-hint">${escHtml(err.message)}</div>`;
+      }
     }
   }
 
@@ -1960,7 +2036,7 @@
           if (a.isImage && a.previewUrl) {
             return (
               `<button type="button" class="user-img-card${isSingleImg ? " single" : ""}" data-img-src="${escHtml(a.previewUrl)}" data-img-cap="${escHtml(a.displayName)}" data-file-path="${escHtml(a.path)}" title="点击放大查看：${escHtml(a.displayName)}">` +
-              `<img src="${escHtml(a.previewUrl)}" alt="${escHtml(a.displayName)}" loading="lazy" />` +
+              `<img src="${escHtml(a.previewUrl)}" alt="${escHtml(a.displayName)}" loading="lazy" decoding="async" />` +
               `<span class="user-img-cap">${escHtml(a.displayName)}</span>` +
               `</button>`
             );
@@ -2236,6 +2312,12 @@
 
   // --- 增量渲染对话流（对标官方 Web 端交替流 + 零闪屏局部 Diff + 按需首屏分片） ---
   function renderMessages(payload, opts = {}) {
+    if (state.renderRafId) {
+      cancelAnimationFrame(state.renderRafId);
+      state.renderRafId = 0;
+      state.pendingRenderPayload = null;
+      state.pendingRenderOpts = null;
+    }
     const preserveScroll = Boolean(opts && opts.preserveScroll);
     const prevScrollH = msgContainer.scrollHeight;
     const prevScrollTop = msgContainer.scrollTop;
@@ -2343,6 +2425,33 @@
     const totalNorm = normalizedMsgs.length;
     const nextSigs = normalizedMsgs.map((m, idx) => msgSignature(m, isRunning, idx === totalNorm - 1));
 
+    // 满 tail 窗口左移优化：若仅滑出顶部 1–12 条早年消息，只摘除顶部旧 DOM，完整复用其余 39–239 个已渲染节点
+    if (
+      state.renderedItems.length > 1 &&
+      totalNorm > 0 &&
+      state.renderedItems[0].id !== normalizedMsgs[0].id
+    ) {
+      let dropTop = 0;
+      const maxTopShift = Math.min(12, state.renderedItems.length - 1);
+      for (let sh = 1; sh <= maxTopShift; sh++) {
+        if (state.renderedItems[sh].id === normalizedMsgs[0].id && state.renderedItems[sh].sig === nextSigs[0]) {
+          dropTop = sh;
+          break;
+        }
+      }
+      for (let k = 0; k < dropTop; k++) {
+        const shifted = state.renderedItems.shift();
+        if (shifted) {
+          if (shifted.el) shifted.el.remove();
+          rawMsgMap.delete(shifted.id);
+          const prefix = `${shifted.id}:`;
+          for (const ck of Array.from(codeBlockMap.keys())) {
+            if (ck.startsWith(prefix)) codeBlockMap.delete(ck);
+          }
+        }
+      }
+    }
+
     // 计算稳定公共前缀：完全未变化的历史消息节点原封不动保留，0 闪屏不打断选中
     let commonLen = 0;
     const minLen = Math.min(state.renderedItems.length, totalNorm);
@@ -2416,6 +2525,22 @@
     updateStatusPill();
   }
 
+  function scheduleRenderMessages(payload, opts = {}) {
+    state.pendingRenderPayload = payload;
+    state.pendingRenderOpts = opts;
+    if (state.renderRafId) return;
+    state.renderRafId = requestAnimationFrame(() => {
+      state.renderRafId = 0;
+      const p = state.pendingRenderPayload;
+      const o = state.pendingRenderOpts || {};
+      state.pendingRenderPayload = null;
+      state.pendingRenderOpts = null;
+      if (p && p.id === state.activeId) {
+        renderMessages(p, o);
+      }
+    });
+  }
+
   function connectConversationStream(convId) {
     closeConversationStream();
     if (!state.authenticated || !state.sseSupported || !convId || document.hidden || typeof EventSource === "undefined") return;
@@ -2439,9 +2564,55 @@
       try {
         const data = JSON.parse(ev.data);
         if (!data || data.id !== state.activeId) return;
-        renderMessages(data);
         if (data.version) state.activeVersion = data.version;
+        scheduleRenderMessages(data);
       } catch {}
+    });
+
+    es.addEventListener("patch", (ev) => {
+      if (state.sse !== es || state.activeId !== targetId || state.convReqSeq !== reqSeq) return;
+      try {
+        const patch = JSON.parse(ev.data);
+        if (!patch || patch.id !== state.activeId) return;
+        const basePayload = state.pendingRenderPayload && state.pendingRenderPayload.id === targetId
+          ? state.pendingRenderPayload
+          : state.lastPayload;
+        const baseVer = basePayload ? String(basePayload.version || "") : "";
+        const baseMsgs = basePayload && Array.isArray(basePayload.messages) ? basePayload.messages : null;
+        const dropPrefix = Number(patch.drop_prefix || 0);
+        const keepPrefix = Number(patch.keep_prefix);
+        const verMatched = !patch.base_version || patch.base_version === baseVer || patch.base_version === state.activeVersion;
+        if (
+          !basePayload || !baseMsgs || !verMatched
+          || !Number.isInteger(dropPrefix) || dropPrefix < 0
+          || !Number.isInteger(keepPrefix) || keepPrefix < 0
+          || (dropPrefix + keepPrefix) > baseMsgs.length
+        ) {
+          loadActiveConversation(true);
+          return;
+        }
+        const merged = {
+          ...basePayload,
+          title: patch.title !== undefined ? patch.title : basePayload.title,
+          run_state: patch.run_state !== undefined ? patch.run_state : basePayload.run_state,
+          current_model: patch.current_model !== undefined ? patch.current_model : basePayload.current_model,
+          current_model_label: patch.current_model_label !== undefined ? patch.current_model_label : basePayload.current_model_label,
+          active_steps: patch.active_steps !== undefined ? patch.active_steps : basePayload.active_steps,
+          live_focus: patch.live_focus !== undefined ? patch.live_focus : basePayload.live_focus,
+          waiting_hint: patch.waiting_hint !== undefined ? patch.waiting_hint : basePayload.waiting_hint,
+          total_messages: patch.total_messages !== undefined ? patch.total_messages : basePayload.total_messages,
+          has_more: patch.has_more !== undefined ? patch.has_more : basePayload.has_more,
+          remaining_count: patch.remaining_count !== undefined ? patch.remaining_count : basePayload.remaining_count,
+          tail: patch.tail !== undefined ? patch.tail : basePayload.tail,
+          context_usage: patch.context_usage !== undefined ? patch.context_usage : basePayload.context_usage,
+          version: patch.version || basePayload.version,
+          messages: baseMsgs.slice(dropPrefix, dropPrefix + keepPrefix).concat(Array.isArray(patch.replace_tail) ? patch.replace_tail : []),
+        };
+        if (merged.version) state.activeVersion = merged.version;
+        scheduleRenderMessages(merged);
+      } catch {
+        loadActiveConversation(true);
+      }
     });
 
     es.onerror = () => {
@@ -2928,7 +3099,7 @@
             : `<span class="att-done-badge" title="上传完成">${ATT_CHECK_SVG}</span>`;
           return (
             `<div class="att-img-card${a.uploading ? " uploading" : " ready"}" data-att-preview="${idx}" title="${escHtml(dispName)}${a.size ? ` (${fmtBytes(a.size)})` : ""} · 点击预览">` +
-            `<img class="att-img-preview" src="${escHtml(imgSrc)}" alt="${escHtml(dispName)}" />` +
+            `<img class="att-img-preview" src="${escHtml(imgSrc)}" alt="${escHtml(dispName)}" loading="lazy" decoding="async" />` +
             `${overlayHtml}` +
             `<button type="button" class="att-img-del" data-att-idx="${idx}" aria-label="移除" title="移除">✕</button>` +
             `</div>`
@@ -3677,7 +3848,7 @@
       copyCodeBtn.classList.add("hidden");
       body.innerHTML =
         `<div class="fv-img-stage">` +
-        `<img id="fv-preview-img" src="${escHtml(data.raw_url)}" alt="${escHtml(data.name)}" />` +
+        `<img id="fv-preview-img" src="${escHtml(data.raw_url)}" alt="${escHtml(data.name)}" decoding="async" />` +
         `<div class="msg-meta">${escHtml(data.name)} · ${fmtBytes(data.size)} · 点击图片放大</div>` +
         `</div>`;
       const pImg = $("fv-preview-img");
@@ -5540,13 +5711,29 @@
   // --- 启动与轮询 ---
   async function bootAuthenticated() {
     state.authenticated = true;
-    await Promise.all([loadModels(), loadConversations(false)]);
-    if (state.activeId) {
+    hydrateConvListFromShellCache();
+    const initialActiveId = state.activeId;
+    if (initialActiveId) {
       $("prompt-input").disabled = false;
       $("send-btn").disabled = state.sending;
-      await loadActiveConversation(true);
-      connectConversationStream(state.activeId);
-      loadArtifacts(state.activeId);
+      await Promise.all([
+        loadModels(),
+        loadConversations(false),
+        loadActiveConversation(true),
+      ]);
+      if (state.activeId) {
+        connectConversationStream(state.activeId);
+        loadArtifacts(state.activeId);
+      }
+    } else {
+      await Promise.all([loadModels(), loadConversations(false)]);
+      if (state.activeId) {
+        $("prompt-input").disabled = false;
+        $("send-btn").disabled = state.sending;
+        await loadActiveConversation(true);
+        connectConversationStream(state.activeId);
+        loadArtifacts(state.activeId);
+      }
     }
     scheduleNextPoll();
     if (!state.elapsedTimer) {
