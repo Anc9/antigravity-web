@@ -12,26 +12,31 @@ Built purely with the Python standard library and vanilla frontend assets (no ex
 
 ![Desktop Dark Console](docs/screenshots/desktop-dark.png)
 
-| Mobile PWA (Dark & Light) | One-Time QR Pairing (Light) |
+| Mobile PWA (Dark & Light) | Interactive `/` Slash Command Palette (Dark) |
 | :---: | :---: |
-| ![Mobile PWA Preview](docs/screenshots/mobile-pwa.png) | ![QR Code Pairing Modal](docs/screenshots/desktop-light-qr.png) |
+| ![Mobile PWA Preview](docs/screenshots/mobile-pwa.png) | ![Slash Command Palette](docs/screenshots/desktop-slash.png) |
 
-| Context & Local Quota Pools (Dark) | Create New Project (Light) |
+| Context & Local Quota Pools (Dark) | One-Time QR Pairing (Light) |
 | :---: | :---: |
-| ![Context and Quota Panel](docs/screenshots/desktop-usage.png) | ![Create New Project Modal](docs/screenshots/desktop-new-project.png) |
+| ![Context and Quota Panel](docs/screenshots/desktop-usage.png) | ![QR Code Pairing Modal](docs/screenshots/desktop-light-qr.png) |
+
+| Create New Project (Light) | Web Question Bridge Modes (Dark) |
+| :---: | :---: |
+| ![Create New Project Modal](docs/screenshots/desktop-new-project.png) | ![Web Question Bridge Modal](docs/screenshots/desktop-bridge.png) |
 
 ---
 
 ## Key Features
 
-- **Zero Python Package Dependencies & Instant Cache Busting**
-  - Backend uses only the Python 3.10+ standard library; frontend has zero external CDN dependencies with a CommonMark line-by-line fenced code parser and offline syntax highlighting (including JSON/JSONC).
-  - Automatic SHA-256 asset fingerprinting (`?h=<8hex>`) with `immutable` caching ensures frontend updates take effect immediately on reload without manual cache clearing.
-  - LRU transcript parsing cache, automatic Gzip compression, tail slicing (`?tail=40`) for initial load, and in-memory frontend caching deliver instant conversation switching.
+- **Ultra-Low Host Overhead, Event-Driven Streaming & Zero Dependencies**
+  - Backend uses only the Python 3.10+ standard library; frontend has zero external CDN dependencies with a CommonMark line-by-line fenced code parser, offline syntax highlighting (including JSON/JSONC), and natural inline-wrapping file links with deduplicated line numbers.
+  - **Native Windows Event-Driven Watcher + Shared Hub**: Pure stdlib `ctypes` `ReadDirectoryChangesW` (`BrainChangeHub`) wakes SSE streams and `PushManager` in **< 10 ms** on transcript writes with zero idle `stat()` polling (transparently falling back to adaptive polling on macOS/Linux).
+  - **Sliding-Window SSE Delta Patches (`event: patch`)**: Streams only the 1–2 appended/changed tail messages (with sliding-window `drop_prefix` support and matching top-shift DOM pruning), shrinking long-session SSE payloads by **50×–700×**; paired with `requestAnimationFrame` render coalescing, sidebar HTML-signature diffing, 180ms search debounce, user-cancellable image-load bottom pinning, and `localStorage` instant shell hydration for silky mobile UX.
+  - **End-to-End CPU, Memory & Disk Hygiene**: Incremental append-only `seek()` parsing for both `transcript_full.jsonl` and token analytics (with fast large-`GENERIC` skip and 260-message memory window trimming); IPv4-first HTTP/1.1 Keep-Alive connection pool to Language Server (eliminating the ~2s Windows `localhost` IPv6 fallback penalty); fast `pageSize=12` head probes + 45s full sync + `ETag/304` + persisted snapshot fallback (`ls_meta_cache.json`); adaptive `PushManager` idle backoff (`3s → 8s → 15s` with instant activity wakeup); in-memory pre-compressed static assets + SHA-256 fingerprinting (`?h=<8hex>`), `private` 24h image caching, rotating `web.log`, automatic 24h Sidecar `events/` cleanup, and default `GOMEMLIMIT=48MiB` + `GOGC=50` for managed `cloudflared`.
 - **1:1 Desktop Sync, Project Management & Live Streaming**
-  - Organizes conversations by **Projects** and **Standalone Sessions** (synced directly with `~/.gemini/config/projects/*.json` and Antigravity `ConversationService`), automatically filtering out internal subagents.
+  - Organizes conversations by **Projects** and **Standalone Sessions** (synced directly with `~/.gemini/config/projects/*.json` and Antigravity `ConversationService`), automatically filtering out internal subagents and preserving project groupings/titles during transient LS hiccups.
   - Supports **creating new projects** directly from the Web/PWA console (auto-create a folder under `~/.gemini/antigravity/scratch/` with optional `git init`, bind an existing authorized folder, or create a folder-less project group), and creating, **renaming**, pinning, archiving, and searching conversations, plus browsing generated **Artifacts**.
-  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts, interactive `ask_question` cards (single/multi-select and custom replies), natural-aspect image message cards with lightbox viewer, semantic toast pills, and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and automatic-compaction reminders) with a clean `···` overflow menu.
+  - Live SSE streaming displays interleaved output, step durations, per-turn file diff counts with one-click ZIP download, interactive `ask_question` cards (single/multi-select and custom replies), natural-aspect image message cards with lightbox viewer, semantic toast pills, and a compact topbar pairing a live **Context & Local Usage** ring pill (context window usage, prompt cache hit rate, offline 5h / today / 7d token breakdown, optional local `agy-powertools` 5h/weekly quota pools with reset timers, and automatic-compaction reminders) with a clean `···` overflow menu.
 - **Interactive Slash Command Palette (`/`)**
   - Typing **`/`** (or tapping the bottom-bar `/` button on mobile without pulling up the keyboard) opens a searchable command palette that auto-discovers built-in workflow commands (`/plan`, `/grill-me`, `/goal`, `/schedule`, `/browser`, `/learn`), project skills (`.agents/skills/`), user global skills (`~/.gemini/config/skills/` & `~/.agents/skills/`), Antigravity built-in skills (`/swarm`, `/run-workflow`, `/automation`, `/plugin`, etc.), and enabled plugin skills, while clearly flagging unsupported host-only commands (`/compact`, `/boost`, `/teamwork`, `/btw`) to prevent accidental sends.
 - **Web Question Bridge (`ask_question` via Official `PreToolUse` Hook)**
@@ -194,6 +199,8 @@ See [.env.example](.env.example) for the full template:
 | `WEB_EXTRA_SHORTCUTS` | *(empty)* | Extra read-only directories authorized for the remote file browser, separated by `;`. |
 | `WEB_ENABLE_TUNNEL` | `false` | Let the sidecar manage a local `cloudflared` process (auto-cleaned on exit). |
 | `CLOUDFLARE_TUNNEL_TOKEN` | *(empty)* | Cloudflare Named Tunnel token (passed via env, full SSE support). When empty with tunnel enabled, falls back to Quick Tunnel + adaptive polling. |
+| `CLOUDFLARE_GOMEMLIMIT` | `48MiB` | Optional Go soft memory limit injected into managed `cloudflared` to curb long-running heap growth. |
+| `CLOUDFLARE_GOGC` | `50` | Optional Go GC target percentage injected into managed `cloudflared`. |
 | `WEB_PUSH_SUBJECT` | `mailto:antigravity-web@...` | Optional VAPID contact URI (`mailto:` or `https:`) for Web Push notifications. |
 | `WEB_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 

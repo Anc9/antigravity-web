@@ -12,26 +12,31 @@
 
 ![桌面端深色主界面](docs/screenshots/desktop-dark.png)
 
-| 移动端 PWA（深色对话 / 浅色项目抽屉） | 浅色主题与手机扫码登录 |
+| 移动端 PWA（深色对话 / 浅色项目抽屉） | `/` 斜杠命令面板与实时状态（深色） |
 | :---: | :---: |
-| ![移动端 PWA 预览](docs/screenshots/mobile-pwa.png) | ![手机扫码登录弹窗](docs/screenshots/desktop-light-qr.png) |
+| ![移动端 PWA 预览](docs/screenshots/mobile-pwa.png) | ![斜杠命令弹出菜单](docs/screenshots/desktop-slash.png) |
 
-| 上下文与本地额度面板（深色） | 新建项目弹窗（浅色） |
+| 上下文与本地额度面板（深色） | 浅色主题与手机扫码登录 |
 | :---: | :---: |
-| ![上下文与额度面板](docs/screenshots/desktop-usage.png) | ![新建项目弹窗](docs/screenshots/desktop-new-project.png) |
+| ![上下文与额度面板](docs/screenshots/desktop-usage.png) | ![手机扫码登录弹窗](docs/screenshots/desktop-light-qr.png) |
+
+| 新建项目弹窗（浅色） | Web 提问桥接模式切换（深色） |
+| :---: | :---: |
+| ![新建项目弹窗](docs/screenshots/desktop-new-project.png) | ![Web 提问桥接设置](docs/screenshots/desktop-bridge.png) |
 
 ---
 
 ## 核心特性
 
-- **零第三方包依赖与自动指纹缓存**
-  - 后端 100% 使用 Python 3.10+ 标准库，前端零外部 CDN，内置基于 CommonMark 逐行解析的围栏代码块渲染与离线语法高亮（支持 JSON / JSONC）。
-  - 静态资源自动注入 SHA-256 内容指纹（`?h=<8hex>`）与 `immutable` 缓存头，升级前端后刷新即生效，无需手动清缓存。
-  - 后端内置会话 LRU 解析缓存、自动 Gzip 压缩与首屏尾部切片（`?tail=40`），配合前端内存缓存，超大历史会话亦可瞬间切换。
+- **极低电脑端占用、事件驱动实时流与零第三方依赖**
+  - 后端 100% 使用 Python 3.10+ 标准库，前端零外部 CDN，内置基于 CommonMark 逐行解析的围栏代码块渲染、离线语法高亮（支持 JSON / JSONC）与随正文自然折行的行内文件链接（自动行号去重）。
+  - **Windows 原生文件监听 + 共享通知总线**：基于纯标准库 `ctypes` 接入 `ReadDirectoryChangesW`（`BrainChangeHub`），本地日志落盘 **< 10 ms** 毫秒级唤醒 SSE 与后台推送，空闲时零高频 `stat()` 轮询（macOS / Linux 自动无缝回退自适应轮询）。
+  - **滑动窗口 SSE 增量补丁（`event: patch`）**：流式更新仅推送末尾变更的 1–2 条消息（完整支持满 `tail=40/240` 窗口左移与顶部平滑 DOM 摘除），长会话单帧体积缩小 **50× – 700×**；前端配合 `requestAnimationFrame` 帧合并、侧边栏 HTML 签名防重绘、搜索 180ms 防抖、切会话图片解码自动置底锁与 `localStorage` 瞬时冷启动水合，移动端加载更快、滚动更跟手。
+  - **全链路 CPU / 内存 / 磁盘减负**：`transcript_full.jsonl` 与 Token 统计均采用 `seek` 增量追加解析并跳过非提问态大块 `GENERIC` 正文反序列化，自动裁剪超出 260 条的早年消息内存驻留；本地 Language Server 读接口采用 **IPv4 优先 + HTTP/1.1 Keep-Alive 连接池**（消除 Windows `localhost` IPv6 2 秒回退与 `TIME_WAIT` 抖动），列表轮询走轻量 `pageSize=12` 头部早停探测 + 45 秒周期全量校准 + `ETag / 304`，LS 波动时自动复用内存与磁盘快照（`ls_meta_cache.json`）绝不丢失项目分组；静态资源内存预压缩 + SHA-256 指纹（`?h=<8hex>`）与 `304`、安全图片 `private` 24 小时缓存、`web.log` 滚动轮转、Sidecar `events/` 目录 24 小时自动保洁，以及托管 `cloudflared` 默认注入 `GOMEMLIMIT=48MiB` + `GOGC=50`。
 - **与桌面端 1:1 同步、项目管理与实时流**
-  - 直接对接 `~/.gemini/config/projects/*.json` 与 `ConversationService`，按 **项目列表 + 独立会话** 紧凑分组，自动过滤内部子代理。
+  - 直接对接 `~/.gemini/config/projects/*.json` 与 `ConversationService`，按 **项目列表 + 独立会话** 紧凑分组，自动过滤内部子代理；LS 短暂超时或高负载时自动兜底复用健康快照，防止项目分组坍塌与标题回退。
   - 支持在 Web / 手机端直接 **新建项目**（默认工作区 `scratch` 自动建目录并可选 `git init`、绑定已有授权目录或创建纯会话分组），支持新建、**重命名**、置顶、归档、搜索会话以及在线预览会话产物文档（Artifacts）。
-  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计、自然比例图片消息卡片与大图灯箱、语义化 Toast 提示条；顶栏精简为 **上下文占用圆环**（缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、离线读取 `agy-powertools` 剩余额度与重置倒计时，以及接近上限自动压缩提示）与 **`···` 更多菜单**。
+  - 通过 SSE 实时呈现交错输出、步骤耗时、本轮改动文件增删行统计与一键打包下载、自然比例图片消息卡片与大图灯箱、语义化 Toast 提示条；顶栏精简为 **上下文占用圆环**（缓存命中率、近 5 小时 / 今日 / 近 7 天消耗统计、离线读取 `agy-powertools` 剩余额度与重置倒计时，以及接近上限自动压缩提示）与 **`···` 更多菜单**。
 - **`/` 斜杠命令弹出菜单**
   - 输入框敲 **`/`**（或手机端直接点底栏 `/` 按钮，**不会误拉起输入法**）即可弹出可筛选的斜杠命令菜单：自动发现内置工作流（`/plan`、`/grill-me`、`/goal`、`/schedule`、`/browser`、`/learn`）、当前项目技能（`.agents/skills/`）、用户自定义技能（`~/.gemini/config/skills/` 与 `~/.agents/skills/`）、官方内置技能（`/swarm`、`/run-workflow`、`/automation`、`/plugin` 等）与已启用插件技能；同时明确灰显标注并拦截仅桌面端宿主命令（`/compact`、`/boost`、`/teamwork`、`/btw`），防止误发浪费轮次。
 - **Web 提问桥接（基于官方 `PreToolUse` Hook）**
@@ -193,6 +198,8 @@ chmod +x install.sh && ./install.sh
 | `WEB_EXTRA_SHORTCUTS` | *（空）* | 显式授权给远程文件浏览器的额外只读目录，多个路径用英文分号 `;` 分隔 |
 | `WEB_ENABLE_TUNNEL` | `false` | 是否由 Sidecar 自动托管本机 `cloudflared` 进程（退出时自动回收） |
 | `CLOUDFLARE_TUNNEL_TOKEN` | *（空）* | Cloudflare Named Tunnel Token（经环境变量传入，完整支持 SSE）；留空走 Quick Tunnel 时前端自动降级为自适应轮询 |
+| `CLOUDFLARE_GOMEMLIMIT` | `48MiB` | 可选：注入托管 `cloudflared` 进程的 Go 内存软上限，抑制长期转发流量时的堆膨胀 |
+| `CLOUDFLARE_GOGC` | `50` | 可选：注入托管 `cloudflared` 进程的 Go GC 触发比例 |
 | `WEB_PUSH_SUBJECT` | `mailto:antigravity-web@...` | 可选：Web Push VAPID 联系标识（需合法 `mailto:` 或 `https:` URI） |
 | `WEB_LOG_LEVEL` | `INFO` | 日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR`） |
 
