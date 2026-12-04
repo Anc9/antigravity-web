@@ -44,6 +44,8 @@
     pendingRenderPayload: null,
     pendingRenderOpts: null,
     renderRafId: 0,
+    pinBottomUntil: 0,
+    pinBottomTimer: null,
     convListEtag: "",
     convListEtagUrl: "",
     lastConvListHtml: "",
@@ -646,11 +648,14 @@
       if (!inner) return m;
       return stashInline(inner);
     });
-    // 行内文件链接（官方风格无框纯内联链接 + 按语言自动配彩色微标）
+    // 行内文件链接（官方风格无框纯内联链接 + 按语言自动配彩色微标；用 inline span 保证长文件名在中文括弧内自然随文折行不居中）
     s = s.replace(/\[([^\]]+)\]\((file:\/\/\/[^\s)]+)\)/g, (_, label, uri) => {
       const cleanPath = safeDecodeFileUri(uri);
-      const lineMatch = cleanPath.match(/#(L\d+(?:-L\d+)?)$/);
-      const display = lineMatch ? `${label} (${lineMatch[1]})` : label;
+      const lineMatch = cleanPath.match(/#(L\d+(?:-L\d+)?)$/i);
+      const hasLineInLabel = lineMatch
+        ? new RegExp(`(?:#|:|\\()${lineMatch[1]}(?:\\)|$)`, "i").test(label)
+        : false;
+      const display = (lineMatch && !hasLineInLabel) ? `${label} (${lineMatch[1]})` : label;
       const baseOnly = cleanPath.replace(/#.*$/, "");
       const lower = baseOnly.toLowerCase();
       let icoHtml = '<span class="f-ico doc">▤</span>';
@@ -662,12 +667,12 @@
       else if (/\.(json|jsonc|jsonl|yaml|yml)$/.test(lower)) icoHtml = '<span class="f-ico json">{}</span>';
       else if (/\.(c|h|cpp|hpp|go|rs|java|sh|ps1)$/.test(lower)) icoHtml = '<span class="f-ico code">&lt;/&gt;</span>';
       else if (!/\.[a-z0-9]{1,8}$/i.test(baseOnly)) icoHtml = '<span class="f-ico dir"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></span>';
-      return `<button type="button" class="file-chip" data-file-path="${escHtml(cleanPath)}" title="${escHtml(cleanPath)}">${icoHtml}<span>${display}</span></button>`;
+      return `<span role="button" tabindex="0" class="file-chip" data-file-path="${escHtml(cleanPath)}" title="${escHtml(cleanPath)}">${icoHtml}${display}</span>`;
     });
     // 行内会话引用链接 conversation://<uuid>
     s = s.replace(/\[([^\]]+)\]\((conversation:\/\/[^\s)]+)\)/g, (_, label, uri) => {
       const cid = uri.replace(/^conversation:\/\//, "").trim();
-      return `<button type="button" class="file-chip conv-ref-chip" data-conv-id="${escHtml(cid)}" title="切换到会话：${escHtml(cid)}"><span class="f-ico conv">↗</span><span>${label}</span></button>`;
+      return `<span role="button" tabindex="0" class="file-chip conv-ref-chip" data-conv-id="${escHtml(cid)}" title="切换到会话：${escHtml(cid)}"><span class="f-ico conv">↗</span>${label}</span>`;
     });
     // 网页链接（仅放行 http/https）
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
@@ -941,6 +946,8 @@
     state.lastPayload = null;
     state.pendingRenderPayload = null;
     if (state.renderRafId) { cancelAnimationFrame(state.renderRafId); state.renderRafId = 0; }
+    state.pinBottomUntil = 0;
+    if (state.pinBottomTimer) { clearTimeout(state.pinBottomTimer); state.pinBottomTimer = null; }
     state.convListEtag = "";
     state.convListEtagUrl = "";
     state.lastConvListHtml = "";
@@ -1358,7 +1365,17 @@
     const dist = msgContainer.scrollHeight - msgContainer.scrollTop - msgContainer.clientHeight;
     scrollBtn.classList.toggle("hidden", dist < 180);
   }
+  function cancelPinBottom() {
+    state.pinBottomUntil = 0;
+    if (state.pinBottomTimer) {
+      clearTimeout(state.pinBottomTimer);
+      state.pinBottomTimer = null;
+    }
+  }
   msgContainer.addEventListener("scroll", updateScrollBtn, { passive: true });
+  msgContainer.addEventListener("touchstart", cancelPinBottom, { passive: true });
+  msgContainer.addEventListener("wheel", cancelPinBottom, { passive: true });
+  msgContainer.addEventListener("pointerdown", cancelPinBottom, { passive: true });
   scrollBtn.addEventListener("click", () => {
     msgContainer.scrollTo({ top: msgContainer.scrollHeight, behavior: "smooth" });
   });
@@ -2060,7 +2077,13 @@
 
       wrap.querySelectorAll(".user-img-card img").forEach((img) => {
         if (img.complete && img.naturalWidth > 0) img.classList.add("loaded");
-        img.addEventListener("load", () => img.classList.add("loaded"));
+        img.addEventListener("load", () => {
+          img.classList.add("loaded");
+          if (Date.now() < state.pinBottomUntil) {
+            msgContainer.scrollTop = msgContainer.scrollHeight;
+            updateScrollBtn();
+          }
+        });
         img.addEventListener("error", () => {
           const card = img.closest(".user-img-card");
           img.remove();
@@ -2310,6 +2333,28 @@
     msgContainer.insertBefore(wrap, msgContainer.firstElementChild);
   }
 
+  function scrollToBottomNow(repin = false) {
+    msgContainer.scrollTop = msgContainer.scrollHeight;
+    updateScrollBtn();
+    if (repin) {
+      state.pinBottomUntil = Date.now() + 2000;
+      if (state.pinBottomTimer) clearTimeout(state.pinBottomTimer);
+      requestAnimationFrame(() => {
+        if (Date.now() < state.pinBottomUntil) {
+          msgContainer.scrollTop = msgContainer.scrollHeight;
+          updateScrollBtn();
+        }
+      });
+      state.pinBottomTimer = setTimeout(() => {
+        state.pinBottomTimer = null;
+        if (Date.now() < state.pinBottomUntil) {
+          msgContainer.scrollTop = msgContainer.scrollHeight;
+          updateScrollBtn();
+        }
+      }, 150);
+    }
+  }
+
   // --- 增量渲染对话流（对标官方 Web 端交替流 + 零闪屏局部 Diff + 按需首屏分片） ---
   function renderMessages(payload, opts = {}) {
     if (state.renderRafId) {
@@ -2506,10 +2551,12 @@
     if (preserveScroll) {
       const deltaH = msgContainer.scrollHeight - prevScrollH;
       if (deltaH > 0) msgContainer.scrollTop = prevScrollTop + deltaH;
+      updateScrollBtn();
     } else if (nearBottom || switchingConv) {
-      msgContainer.scrollTop = msgContainer.scrollHeight;
+      scrollToBottomNow(switchingConv);
+    } else {
+      updateScrollBtn();
     }
-    updateScrollBtn();
   }
 
   function closeConversationStream() {
@@ -2663,8 +2710,7 @@
       renderMessages(data, { preserveScroll: Boolean(opts && opts.preserveScroll) });
       state.activeVersion = data.version || "";
       if (force && !(opts && opts.preserveScroll)) {
-        msgContainer.scrollTop = msgContainer.scrollHeight;
-        updateScrollBtn();
+        scrollToBottomNow(true);
       }
     } catch (err) {
       if (err && err.name === "AbortError") return;
@@ -2850,8 +2896,7 @@
     if (cachedPayload) {
       state.activeVersion = cachedPayload.version || "";
       renderMessages(cachedPayload);
-      msgContainer.scrollTop = msgContainer.scrollHeight;
-      updateScrollBtn();
+      scrollToBottomNow(true);
       loadActiveConversation(false).then(() => {
         if (state.activeId === convId && state.convReqSeq === reqSeq) {
           connectConversationStream(convId);

@@ -974,11 +974,9 @@ html, body {
   display: flex;
   flex-direction: column;
 }
-/* 离屏历史消息自动跳过布局与绘制，240 条长对话依然 60/120fps 顺滑滚动且不干扰末尾流式输出 */
+/* 仅做样式重算隔离，不使用 content-visibility: auto 以避免移动端切会话时估算 scrollHeight 偏小导致无法自动置底 */
 .msg:not(:last-child) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-  contain: layout style;
+  contain: style;
 }
 .msg.user { align-items: flex-end; }
 .msg.assistant, .msg.error { align-items: stretch; }
@@ -2177,11 +2175,9 @@ html, body {
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
-/* 官方同款无底色、无边框内联文件链接 + 彩色语言微标 */
+/* 官方同款无底色、无边框纯内联文件链接 + 彩色语言微标（真正随正文折行，不换行居中成块） */
 .file-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
+  display: inline;
   padding: 0 2px;
   margin: 0 1px;
   border: none;
@@ -2191,22 +2187,26 @@ html, body {
   font-family: inherit;
   font-size: inherit;
   font-weight: 450;
-  line-height: 1.45;
+  line-height: inherit;
+  text-align: left;
   cursor: pointer;
-  vertical-align: baseline;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
   transition: opacity 0.12s ease;
 }
 .file-chip:hover { text-decoration: underline; opacity: 0.85; }
 .file-chip .f-ico {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: inline-block;
+  margin-right: 3px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
-  flex-shrink: 0;
+  vertical-align: baseline;
 }
+.file-chip .f-ico.dir { vertical-align: -2px; }
 .file-chip .f-ico.py { color: #3776ab; }
 .file-chip .f-ico.js { color: #b58900; }
 .file-chip .f-ico.ts { color: #2b7489; }
