@@ -922,7 +922,7 @@
     state.sending = false;
     closeConversationStream();
     if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
-    if (state.listTimer) { clearInterval(state.listTimer); state.listTimer = null; }
+    if (state.listTimer) { clearTimeout(state.listTimer); state.listTimer = null; }
     if (state.elapsedTimer) { clearInterval(state.elapsedTimer); state.elapsedTimer = null; }
     state.localPreviewMap.forEach((u) => revokeBlobUrl(u));
     state.localPreviewMap.clear();
@@ -1219,11 +1219,12 @@
     });
   }
 
-  async function loadConversations(quiet = false) {
+  async function loadConversations(quiet = false, opts = {}) {
     try {
       const q = $("search-input").value.trim();
       const arch = state.includeArchived ? "&include_archived=1" : "";
-      const data = await api(`/api/conversations?limit=100&q=${encodeURIComponent(q)}${arch}`);
+      const forceParam = opts && opts.force ? "&force=1" : "";
+      const data = await api(`/api/conversations?limit=100&q=${encodeURIComponent(q)}${arch}${forceParam}`);
       const incoming = Array.isArray(data.conversations) ? data.conversations : [];
       const lsSynced = data.ls_synced !== false;
       const lsFromCache = !!data.ls_from_cache;
@@ -1360,6 +1361,7 @@
   }
 
   function refreshLiveElapsedLabels() {
+    if (document.hidden) return;
     const nodes = msgContainer.querySelectorAll(".live-elapsed[data-started-at]");
     if (!nodes.length) return;
     nodes.forEach((el) => {
@@ -5383,7 +5385,14 @@
       renderUsageWindowSection();
     });
   });
-  $("search-input").addEventListener("input", () => loadConversations(true));
+  let searchDebounceTimer = null;
+  $("search-input").addEventListener("input", () => {
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      loadConversations(true);
+    }, 180);
+  });
   if ($("toggle-archived-btn")) {
     $("toggle-archived-btn").addEventListener("click", () => {
       state.includeArchived = !state.includeArchived;
@@ -5392,7 +5401,7 @@
       loadConversations(false);
     });
   }
-  $("refresh-list-btn").addEventListener("click", () => { loadConversations(false); showToast("会话列表已刷新"); });
+  $("refresh-list-btn").addEventListener("click", () => { loadConversations(false, { force: true }); showToast("会话列表已刷新"); });
   $("refresh-chat-btn").addEventListener("click", () => {
     closePopovers();
     loadActiveConversation(true).then(() => {
@@ -5410,26 +5419,45 @@
         if (!document.hidden && state.authenticated && state.activeId) connectConversationStream(state.activeId);
       });
       loadConversations(true);
+      scheduleNextPoll();
+      scheduleNextListPoll();
     }
   });
 
-  // --- 自适应兜底轮询调度（SSE 在线时低频对账；离线/Quick Tunnel 时运行态 420ms 极速轮询） ---
+  // --- 自适应兜底轮询调度（SSE 在线时低频对账；离线/Quick Tunnel 时运行态 450ms 极速轮询） ---
   function scheduleNextPoll() {
     if (state.pollTimer) clearTimeout(state.pollTimer);
     if (!state.authenticated) return;
-    let delay = 1800;
+    const activeHot = state.activeRunState === "RUN_STATE_RUNNING" || (Date.now() - state.lastSentAt < 20000);
+    let delay = 3000;
     if (document.hidden) {
-      delay = 4000;
+      delay = 30000;
     } else if (state.sseConnected) {
-      delay = 5000;
-    } else if (state.activeRunState === "RUN_STATE_RUNNING" || (Date.now() - state.lastSentAt < 15000)) {
-      delay = 420;
+      delay = activeHot ? 10000 : 25000;
+    } else if (activeHot) {
+      delay = 450;
     }
     state.pollTimer = setTimeout(async () => {
       if (state.authenticated && !document.hidden && state.activeId) {
         await loadActiveConversation(false);
       }
       if (state.authenticated) scheduleNextPoll();
+    }, delay);
+  }
+
+  // --- 自适应侧边栏列表轮询（运行态 8s 刷新状态徽标；纯空闲降至 20s 减轻电脑端负载） ---
+  function scheduleNextListPoll() {
+    if (state.listTimer) clearTimeout(state.listTimer);
+    if (!state.authenticated) return;
+    const anyRunning = state.activeRunState === "RUN_STATE_RUNNING"
+      || (Date.now() - state.lastSentAt < 20000)
+      || state.conversations.some((c) => c.run_state === "RUN_STATE_RUNNING");
+    const delay = document.hidden ? 30000 : (anyRunning ? 8000 : 20000);
+    state.listTimer = setTimeout(async () => {
+      if (state.authenticated && !document.hidden) {
+        await loadConversations(true);
+      }
+      if (state.authenticated) scheduleNextListPoll();
     }, delay);
   }
 
@@ -5524,11 +5552,7 @@
     if (!state.elapsedTimer) {
       state.elapsedTimer = setInterval(refreshLiveElapsedLabels, 1000);
     }
-    if (!state.listTimer) {
-      state.listTimer = setInterval(() => {
-        if (state.authenticated && !document.hidden) loadConversations(true);
-      }, 6000);
-    }
+    scheduleNextListPoll();
     syncPushStatusQuiet();
     loadQuestionBridgeState();
     const activeConv0 = state.conversations.find((c) => c.id === state.activeId);

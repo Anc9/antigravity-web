@@ -20,10 +20,12 @@ import difflib
 import gzip
 import hashlib
 import hmac
+import http.client
 import http.cookies
 import io
 import json
 import logging
+import logging.handlers
 import mimetypes
 import os
 import re
@@ -105,11 +107,29 @@ _LS_DISK_SAVED_TS: float = 0.0
 _LS_DISK_SAVED_SIG: str = ""
 _LS_LIST_DEGRADED: bool = False
 _LS_LIST_LAST_FAIL_TS: float = 0.0
+_LS_FULL_SYNC_TS: float = 0.0
+_LS_FULL_SYNC_ARCH_TS: float = 0.0
+_LS_HEAD_SYNC_TS: float = 0.0
+_LS_FULL_SYNC_INFLIGHT: bool = False
+_LS_FULL_SYNC_TTL: float = 45.0
+_LS_HEAD_PROBE_SIZE: int = 12
+_LS_HEAD_PROBE_MIN_INTERVAL: float = 2.0
+_LS_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-# Transcript 磁盘解析结果 LRU 缓存（conv_id -> (mtime_ns, size, parsed_raw)）
+# 本地 LS HTTP/1.1 Keep-Alive 连接池，消除高频 RPC 造成的 TCP 握手与 TIME_WAIT 抖动
+_LS_CONN_POOL_LOCK = threading.Lock()
+_LS_CONN_POOL: dict[str, list[tuple[float, http.client.HTTPConnection]]] = {}
+_LS_CONN_MAX_IDLE_PER_HOST = 4
+_LS_CONN_IDLE_TTL = 25.0
+
+# 项目配置短缓存（按目录 mtime/文件签名校验，避免每次列表刷新重复读盘）
+_PROJECTS_CACHE_LOCK = threading.Lock()
+_PROJECTS_CACHE: tuple[float, tuple[int, int, int], list[dict[str, Any]]] = (0.0, (0, 0, 0), [])
+
+# Transcript 磁盘解析结果增量 LRU 缓存（conv_id -> _TranscriptParseState）
 _TRANSCRIPT_CACHE_LOCK = threading.Lock()
-_TRANSCRIPT_CACHE: OrderedDict[str, tuple[int, int, dict[str, Any]]] = OrderedDict()
-MAX_TRANSCRIPT_CACHE = 28
+_TRANSCRIPT_CACHE: OrderedDict[str, Any] = OrderedDict()
+MAX_TRANSCRIPT_CACHE = 12
 
 # 活跃 SSE 连接计数保护
 _SSE_LOCK = threading.Lock()
@@ -1857,7 +1877,12 @@ def setup_logger(level: str = "INFO") -> logging.Logger:
         return logger
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
-    fh = logging.FileHandler(DATA_DIR / "web.log", encoding="utf-8")
+    fh = logging.handlers.RotatingFileHandler(
+        DATA_DIR / "web.log",
+        maxBytes=2 * 1024 * 1024,
+        backupCount=2,
+        encoding="utf-8",
+    )
     fh.setFormatter(fmt)
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
@@ -1876,42 +1901,152 @@ def get_agentapi_cmd() -> Optional[list[str]]:
     return None
 
 
+def _candidate_ls_addresses(addr: str) -> list[str]:
+    """Windows 上 `localhost` 往往优先尝试 IPv6 `[::1]` 并在拒连前白耗 ~2 秒，优先直连 `127.0.0.1` 并在必要时回退原地址。"""
+    clean = (addr or "").strip()
+    if not clean:
+        return []
+    low = clean.lower()
+    if low == "localhost":
+        return ["127.0.0.1", clean]
+    if low.startswith("localhost:"):
+        return ["127.0.0.1:" + clean.split(":", 1)[1], clean]
+    return [clean]
+
+
+def _parse_host_port(host_addr: str) -> tuple[str, int]:
+    """解析 `host:port` 或 `[ipv6]:port` 为 `(host, port)`。"""
+    s = (host_addr or "").strip()
+    if s.startswith("["):
+        end_b = s.find("]")
+        if end_b > 0:
+            host = s[1:end_b]
+            rest = s[end_b + 1 :]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return host, int(rest[1:])
+            return host, 80
+    if ":" in s:
+        h, p = s.rsplit(":", 1)
+        if p.isdigit():
+            return h, int(p)
+    return s, 80
+
+
+def _borrow_ls_conn(host_addr: str, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    """从 Keep-Alive 池借出连接；返回 `(conn, from_pool)`。"""
+    now = time.monotonic()
+    with _LS_CONN_POOL_LOCK:
+        bucket = _LS_CONN_POOL.get(host_addr)
+        while bucket:
+            ts, conn = bucket.pop()
+            if (now - ts) <= _LS_CONN_IDLE_TTL and conn.sock is not None:
+                try:
+                    conn.timeout = timeout
+                    conn.sock.settimeout(timeout)
+                    return conn, True
+                except OSError:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    host, port = _parse_host_port(host_addr)
+    return http.client.HTTPConnection(host, port, timeout=timeout), False
+
+
+def _return_ls_conn(host_addr: str, conn: http.client.HTTPConnection) -> None:
+    if conn.sock is None:
+        return
+    now = time.monotonic()
+    with _LS_CONN_POOL_LOCK:
+        bucket = _LS_CONN_POOL.setdefault(host_addr, [])
+        if len(bucket) < _LS_CONN_MAX_IDLE_PER_HOST:
+            bucket.append((now, conn))
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+_LS_IDEMPOTENT_READ_METHODS = frozenset({"ListConversations", "GetConversation"})
+
+
 def call_ls_service_detailed(
     method: str, body: dict[str, Any], timeout: float = 3
 ) -> tuple[Optional[dict[str, Any]], int, str]:
-    """若当前运行环境具备官方 Language Server 凭证，调用 ConversationService 并返回 `(data, status, err_msg)`。"""
+    """若当前运行环境具备官方 Language Server 凭证，通过 Keep-Alive 池调用 ConversationService 并返回 `(data, status, err_msg)`。"""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not addr or not csrf:
         return None, 0, ""
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace")), int(resp.status), ""
-    except urllib.error.HTTPError as exc:
-        err_msg = ""
-        try:
-            raw_err = exc.read().decode("utf-8", errors="replace")
-            parsed_err = json.loads(raw_err)
-            if isinstance(parsed_err, dict):
-                err_msg = str(parsed_err.get("message") or parsed_err.get("error") or raw_err)
+    payload_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    path = f"/product.v1.ConversationService/{method}"
+    use_pool = method in _LS_IDEMPOTENT_READ_METHODS
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+        "Connection": "keep-alive" if use_pool else "close",
+    }
+    candidates = _candidate_ls_addresses(addr)
+    last_err = ""
+    for idx, host_addr in enumerate(candidates):
+        # 读接口复用池化连接时若遇服务端静默关闭的陈旧连接，透明重连一次
+        max_tries = 2 if use_pool else 1
+        for attempt in range(max_tries):
+            if use_pool:
+                conn, from_pool = _borrow_ls_conn(host_addr, timeout)
             else:
-                err_msg = raw_err
-        except Exception:
-            err_msg = str(exc)
-        return None, int(exc.code or 0), err_msg.strip()
-    except Exception as exc:
-        return None, 0, str(exc)
+                host, port = _parse_host_port(host_addr)
+                conn, from_pool = http.client.HTTPConnection(host, port, timeout=timeout), False
+            keep = False
+            try:
+                conn.request("POST", path, body=payload_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                status = int(resp.status)
+                conn_hdr = str(resp.getheader("Connection") or "").lower()
+                keep = use_pool and (not resp.will_close) and (conn_hdr != "close")
+                text = raw_bytes.decode("utf-8", errors="replace")
+                if 200 <= status < 300:
+                    return json.loads(text), status, ""
+                err_msg = ""
+                try:
+                    parsed_err = json.loads(text)
+                    if isinstance(parsed_err, dict):
+                        err_msg = str(parsed_err.get("message") or parsed_err.get("error") or text)
+                    else:
+                        err_msg = text
+                except Exception:
+                    err_msg = text or f"HTTP {status}"
+                return None, status, err_msg.strip()
+            except (http.client.RemoteDisconnected, http.client.CannotSendRequest, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as exc:
+                last_err = str(exc)
+                if from_pool and attempt == 0:
+                    continue
+                return None, 0, last_err
+            except ConnectionRefusedError as exc:
+                last_err = str(exc)
+                # 仅在首个 IPv4 归一化地址连接被拒时回退原始地址（兼容仅监听 IPv6 场景）
+                if idx == 0 and len(candidates) > 1:
+                    break
+                return None, 0, last_err
+            except Exception as exc:
+                return None, 0, str(exc)
+            finally:
+                if keep:
+                    _return_ls_conn(host_addr, conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+    return None, 0, last_err
 
 
 def call_ls_service(method: str, body: dict[str, Any], timeout: float = 3) -> Optional[dict[str, Any]]:
@@ -2223,12 +2358,45 @@ def _get_project_base_roots(extra_shortcuts: str = "") -> list[tuple[str, Path, 
     return bases
 
 
+def _invalidate_projects_cache() -> None:
+    global _PROJECTS_CACHE
+    with _PROJECTS_CACHE_LOCK:
+        _PROJECTS_CACHE = (0.0, (0, 0, 0), [])
+
+
 def load_projects() -> list[dict[str, Any]]:
-    """读取桌面端 `~/.gemini/config/projects/*.json` 中的用户项目（自动过滤内部 Sidecar 项目）。"""
-    items: list[dict[str, Any]] = []
+    """读取桌面端 `~/.gemini/config/projects/*.json` 中的用户项目（按目录与文件签名短缓存，自动过滤内部 Sidecar 项目）。"""
+    global _PROJECTS_CACHE
     if not PROJECTS_DIR.is_dir():
-        return items
-    for p in sorted(PROJECTS_DIR.glob("*.json")):
+        return []
+    now = time.monotonic()
+    with _PROJECTS_CACHE_LOCK:
+        ts_c, sig_c, cached_items = _PROJECTS_CACHE
+        if cached_items and (now - ts_c) < 3.0:
+            return [dict(x) for x in cached_items]
+    try:
+        dir_mtime = int(PROJECTS_DIR.stat().st_mtime_ns)
+        p_files = sorted(PROJECTS_DIR.glob("*.json"))
+        max_fmtime = 0
+        for p in p_files:
+            try:
+                mt = int(p.stat().st_mtime_ns)
+                if mt > max_fmtime:
+                    max_fmtime = mt
+            except OSError:
+                pass
+        cur_sig = (dir_mtime, len(p_files), max_fmtime)
+    except OSError:
+        return []
+
+    with _PROJECTS_CACHE_LOCK:
+        _, sig_c, cached_items = _PROJECTS_CACHE
+        if cached_items and cur_sig == sig_c:
+            _PROJECTS_CACHE = (now, cur_sig, cached_items)
+            return [dict(x) for x in cached_items]
+
+    items: list[dict[str, Any]] = []
+    for p in p_files:
         try:
             obj = json.loads(p.read_text(encoding="utf-8-sig"))
         except Exception:
@@ -2252,7 +2420,9 @@ def load_projects() -> list[dict[str, Any]]:
         )
     # 常规项目按名称排序，CLI Project 固定置于项目列表末尾（对齐桌面端侧边栏）
     items.sort(key=lambda x: (1 if x["is_cli"] else 0, x["name"].lower()))
-    return items
+    with _PROJECTS_CACHE_LOCK:
+        _PROJECTS_CACHE = (now, cur_sig, items)
+    return [dict(x) for x in items]
 
 
 def list_project_folder_candidates(extra_shortcuts: str = "") -> dict[str, Any]:
@@ -2485,6 +2655,7 @@ def create_project(
 
     if logger:
         logger.info("已创建项目 id=%s name=%s folder=%s git=%s", proj_id[:8], clean_name, str(bound_dir) if bound_dir else "<none>", is_git)
+    _invalidate_projects_cache()
 
     return {
         "id": proj_id,
@@ -2642,7 +2813,7 @@ def _fetch_ls_conversations_all(
 ) -> tuple[bool, list[dict[str, Any]]]:
     """
     从官方 ConversationService/ListConversations 拉取主会话列表：
-    - 放宽单页超时并在健康态偶发抖动时自动短退避重试 1 次
+    - 放宽单页超时（适配 Windows 大历史库冷扫描）并在健康态偶发抖动时自动短退避重试 1 次
     - 自动跟随 nextPageToken 翻页（最多 3 页 / 300 条），避免项目会话被 100 条截断
     返回 `(ls_live_ok, items)`。
     """
@@ -2667,7 +2838,7 @@ def _fetch_ls_conversations_all(
         resp: Optional[dict[str, Any]] = None
         status = 0
         for attempt in range(max_attempts):
-            req_timeout = 5.0 if (attempt == 0 and retry_once) else 3.5
+            req_timeout = 10.0 if (attempt == 0 and retry_once) else 7.0
             resp, status, _ = call_ls_service_detailed("ListConversations", body, timeout=req_timeout)
             if status == 200 and isinstance(resp, dict):
                 # 首次返回空列表但此前已有健康缓存时复核一次，防范 LS 重启刚就绪尚未加载完索引
@@ -2705,16 +2876,51 @@ def _fetch_ls_conversations_all(
     return True, collected
 
 
+def _fetch_ls_conversations_head(
+    page_size: int = _LS_HEAD_PROBE_SIZE, timeout: float = 4.0
+) -> tuple[bool, list[dict[str, Any]], bool]:
+    """
+    快速头部增量探测（小 pageSize 触发 LS 早停，避免每次轮询全扫所有已归档/子代理 DB）。
+    返回 `(ok, items, has_more)`；若 `has_more` 为 False 说明本次结果已是完整活跃主会话集。
+    """
+    if not (os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip() and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()):
+        return False, [], False
+    body: dict[str, Any] = {
+        "pageSize": max(1, int(page_size)),
+        "parentConversationId": "",
+        "includeArchived": False,
+    }
+    resp, status, _ = call_ls_service_detailed("ListConversations", body, timeout=timeout)
+    if status != 200 or not isinstance(resp, dict):
+        return False, [], False
+    convs = resp.get("conversations")
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if isinstance(convs, list):
+        for it in convs:
+            if not isinstance(it, dict):
+                continue
+            cid = str(it.get("id") or "").strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                items.append(it)
+    has_more = bool(str(resp.get("nextPageToken") or "").strip())
+    return True, items, has_more
+
+
 def list_conversations_with_meta(
-    limit: int = 100, search: str = "", include_archived: bool = False
+    limit: int = 100, search: str = "", include_archived: bool = False, force: bool = False
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
-    优先同步官方 ConversationService 主会话及项目归属；
-    LS 短暂超时/高负载时优先复用最近一次健康快照（含磁盘持久化缓存），绝不清空项目分组或把历史 brain/ 目录倾倒进独立列表；
-    仅当实时 LS 与历史缓存均为空（首次离线启动）时才降级扫描 brain/ 目录。
+    优先同步官方 ConversationService 主会话及项目归属：
+    - 常规轮询优先采用小 pageSize 头部增量探测 + 45 秒周期全量同步，避免频繁触发 LS 全库尾扫；
+    - 显式手动刷新（`force=True`）直接触发一次权威全量同步；
+    - LS 短暂超时/高负载时优先复用最近一次健康快照（含磁盘持久化缓存），绝不清空项目分组或把历史 brain/ 目录倾倒进独立列表；
+    - 仅当实时 LS 与历史缓存均为空（首次离线启动）时才降级扫描 brain/ 目录。
     返回 `(conversations, sync_meta)`。
     """
     global _LS_LAST_GOOD_TS, _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS
+    global _LS_FULL_SYNC_TS, _LS_FULL_SYNC_ARCH_TS, _LS_HEAD_SYNC_TS, _LS_FULL_SYNC_INFLIGHT
     _ensure_ls_meta_disk_loaded()
 
     projects = load_projects()
@@ -2725,22 +2931,70 @@ def list_conversations_with_meta(
         os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
         and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     )
-    skip_probe = False
+    sync_mode = "offline"
     was_degraded = False
     with _LS_ITEM_LOCK:
         was_degraded = _LS_LIST_DEGRADED
-        if _LS_LIST_DEGRADED and _LS_LAST_GOOD_MAP and (now - _LS_LIST_LAST_FAIL_TS) < 4.0:
-            skip_probe = True
+        has_good = bool(_LS_LAST_GOOD_MAP)
+        if not ls_configured:
+            sync_mode = "offline"
+        elif force:
+            if _LS_FULL_SYNC_INFLIGHT and has_good:
+                sync_mode = "reuse_inflight"
+            else:
+                sync_mode = "full"
+                _LS_FULL_SYNC_INFLIGHT = True
+        elif _LS_LIST_DEGRADED and has_good and (now - _LS_LIST_LAST_FAIL_TS) < 4.0:
+            sync_mode = "skip_degraded"
+        elif not include_archived:
+            recent_ts = max(_LS_FULL_SYNC_TS, _LS_HEAD_SYNC_TS)
+            if has_good and not _LS_LIST_DEGRADED and recent_ts > 0 and (now - recent_ts) < _LS_HEAD_PROBE_MIN_INTERVAL:
+                sync_mode = "reuse_fresh"
+            elif has_good and not _LS_LIST_DEGRADED and _LS_FULL_SYNC_TS > 0 and (now - _LS_FULL_SYNC_TS) < _LS_FULL_SYNC_TTL:
+                sync_mode = "head"
+            elif _LS_FULL_SYNC_INFLIGHT and has_good:
+                sync_mode = "reuse_inflight"
+            else:
+                sync_mode = "full"
+                _LS_FULL_SYNC_INFLIGHT = True
+        else:
+            if has_good and not _LS_LIST_DEGRADED and _LS_FULL_SYNC_ARCH_TS > 0 and (now - _LS_FULL_SYNC_ARCH_TS) < 15.0:
+                sync_mode = "reuse_fresh"
+            elif _LS_FULL_SYNC_INFLIGHT and has_good:
+                sync_mode = "reuse_inflight"
+            else:
+                sync_mode = "full"
+                _LS_FULL_SYNC_INFLIGHT = True
 
     ls_live_ok = False
+    is_authoritative_full = False
     ls_items: list[dict[str, Any]] = []
-    if ls_configured and not skip_probe:
-        ls_live_ok, ls_items = _fetch_ls_conversations_all(
-            include_archived=include_archived,
-            retry_once=not was_degraded,
+    if sync_mode == "full":
+        try:
+            ls_live_ok, ls_items = _fetch_ls_conversations_all(
+                include_archived=include_archived,
+                retry_once=not was_degraded,
+            )
+            is_authoritative_full = ls_live_ok
+        finally:
+            with _LS_ITEM_LOCK:
+                _LS_FULL_SYNC_INFLIGHT = False
+                if ls_live_ok:
+                    _LS_LIST_DEGRADED = False
+                    _LS_LIST_LAST_FAIL_TS = 0.0
+                else:
+                    _LS_LIST_DEGRADED = True
+                    _LS_LIST_LAST_FAIL_TS = time.time()
+    elif sync_mode == "head":
+        head_ok, head_items, head_has_more = _fetch_ls_conversations_head(
+            page_size=_LS_HEAD_PROBE_SIZE,
+            timeout=4.0,
         )
+        ls_live_ok = head_ok
+        ls_items = head_items
+        is_authoritative_full = bool(head_ok and not head_has_more)
         with _LS_ITEM_LOCK:
-            if ls_live_ok:
+            if head_ok:
                 _LS_LIST_DEGRADED = False
                 _LS_LIST_LAST_FAIL_TS = 0.0
             else:
@@ -2751,31 +3005,68 @@ def list_conversations_with_meta(
     used_cached_ls = False
     cache_snapshot_ts = 0.0
 
-    if ls_live_ok:
-        now_ls = time.time()
-        for item in ls_items:
-            cid = str(item.get("id") or "").strip()
-            if cid:
-                ls_map[cid] = item
+    if sync_mode == "reuse_fresh":
+        now_reuse = time.time()
         with _LS_ITEM_LOCK:
-            for cid, item in ls_map.items():
-                _LS_ITEM_CACHE[cid] = (now_ls, item)
-                ann_i = item.get("annotations") or {}
-                st_i = item.get("state") or {}
-                t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
-                if t_i:
-                    _CONV_TITLE_CACHE[cid] = t_i
-            new_good: dict[str, dict[str, Any]] = {}
-            if not include_archived:
-                for old_cid, old_item in _LS_LAST_GOOD_MAP.items():
-                    if old_cid not in ls_map and (old_item.get("annotations") or {}).get("archived"):
-                        new_good[old_cid] = old_item
-            for cid, item in ls_map.items():
-                new_good[cid] = _compact_ls_item(item, include_run_state=False)
-            _LS_LAST_GOOD_MAP.clear()
-            _LS_LAST_GOOD_MAP.update(new_good)
-            _LS_LAST_GOOD_TS = now_ls
-        _save_ls_meta_disk_cache(force=False)
+            for cid, item in _LS_LAST_GOOD_MAP.items():
+                cached_entry = _LS_ITEM_CACHE.get(cid)
+                if cached_entry and (now_reuse - cached_entry[0]) < 15.0 and isinstance(cached_entry[1], dict) and cached_entry[1].get("id"):
+                    ls_map[cid] = cached_entry[1]
+                else:
+                    ls_map[cid] = item
+        ls_live_ok = True
+    elif ls_live_ok:
+        now_ls = time.time()
+        if is_authoritative_full:
+            for item in ls_items:
+                cid = str(item.get("id") or "").strip()
+                if cid:
+                    ls_map[cid] = item
+            with _LS_ITEM_LOCK:
+                for cid, item in ls_map.items():
+                    _LS_ITEM_CACHE[cid] = (now_ls, item)
+                    ann_i = item.get("annotations") or {}
+                    st_i = item.get("state") or {}
+                    t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+                    if t_i:
+                        _CONV_TITLE_CACHE[cid] = t_i
+                new_good: dict[str, dict[str, Any]] = {}
+                if not include_archived:
+                    for old_cid, old_item in _LS_LAST_GOOD_MAP.items():
+                        if old_cid not in ls_map and (old_item.get("annotations") or {}).get("archived"):
+                            new_good[old_cid] = old_item
+                for cid, item in ls_map.items():
+                    new_good[cid] = _compact_ls_item(item, include_run_state=False)
+                _LS_LAST_GOOD_MAP.clear()
+                _LS_LAST_GOOD_MAP.update(new_good)
+                _LS_LAST_GOOD_TS = now_ls
+                _LS_FULL_SYNC_TS = now_ls
+                _LS_HEAD_SYNC_TS = now_ls
+                if include_archived:
+                    _LS_FULL_SYNC_ARCH_TS = now_ls
+            _save_ls_meta_disk_cache(force=False)
+        else:
+            # 头部增量合入：保留完整项目分组，并用最新头部实时状态刷新前 N 条活跃会话
+            head_map: dict[str, dict[str, Any]] = {}
+            for item in ls_items:
+                cid = str(item.get("id") or "").strip()
+                if cid:
+                    head_map[cid] = item
+            with _LS_ITEM_LOCK:
+                for cid, item in _LS_LAST_GOOD_MAP.items():
+                    ls_map[cid] = item
+                for cid, item in head_map.items():
+                    ls_map[cid] = item
+                    _LS_ITEM_CACHE[cid] = (now_ls, item)
+                    _LS_LAST_GOOD_MAP[cid] = _compact_ls_item(item, include_run_state=False)
+                    ann_i = item.get("annotations") or {}
+                    st_i = item.get("state") or {}
+                    t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+                    if t_i:
+                        _CONV_TITLE_CACHE[cid] = t_i
+                _LS_LAST_GOOD_TS = now_ls
+                _LS_HEAD_SYNC_TS = now_ls
+            _save_ls_meta_disk_cache(force=False)
     else:
         with _LS_ITEM_LOCK:
             if _LS_LAST_GOOD_MAP:
@@ -3500,81 +3791,114 @@ def _parse_question_answers(generic_content: str) -> dict[int, str]:
     return answers
 
 
-def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
-    """
-    解析磁盘上的 transcript JSONL 并按 (mtime_ns, size) 做线程安全 LRU 缓存。
-    历史未变更会话可 0.1ms 内存直接命中，彻底避免重复读盘、json.loads 与 diff 运算。
-    """
-    try:
-        st_file = tpath.stat()
-        f_mtime_ns = int(st_file.st_mtime_ns)
-        f_size = int(st_file.st_size)
-        f_mtime = float(st_file.st_mtime)
-    except OSError:
-        f_mtime_ns = 0
-        f_size = 0
-        f_mtime = 0.0
+_FAST_GENERIC_TYPE_RE = re.compile(rb'"type"\s*:\s*"GENERIC"')
+_FAST_CREATED_AT_RE = re.compile(rb'"created_at"\s*:\s*"([^"]{8,40})"')
 
-    with _TRANSCRIPT_CACHE_LOCK:
-        hit = _TRANSCRIPT_CACHE.get(conv_id)
-        if hit and hit[0] == f_mtime_ns and hit[1] == f_size:
-            _TRANSCRIPT_CACHE.move_to_end(conv_id)
-            return hit[2]
 
-    messages: list[dict[str, Any]] = []
-    cur_trace: list[dict[str, Any]] = []
-    cur_trace_start_ts = ""
-    cur_focus = ""
-    cur_steps: list[dict[str, str]] = []
-    turn_changes: dict[str, dict[str, Any]] = {}
-    turn_start_idx = 0
-    active_subagents = 0
-    active_bg_tasks = 0
-    pending_tool_count = 0
-    received_tool_results = 0
-    usage_total_in = 0
-    usage_total_cache = 0
-    usage_total_out = 0
-    usage_calls = 0
-    usage_last_in = 0
-    usage_last_cache = 0
-    usage_last_out = 0
-    pending_question_idx: Optional[int] = None
-    bridged_question_idx: Optional[int] = None
-    last_planner_ts = ""
-    last_event_ts = ""
-    prev_event_ts = ""
-    last_user_ts = ""
-    last_model = ""
-    fallback_title = ""
+class _TranscriptParseState:
+    """单个会话的增量 JSONL 解析状态，支持追加写时 O(delta) 仅解析新增行。"""
 
-    def flush_orphan_trace(tag_step: int, end_ts: str = "") -> None:
-        nonlocal cur_trace, cur_trace_start_ts, cur_focus
-        if cur_trace:
-            eff_end = end_ts or str(cur_trace[-1].get("created_at") or "")
-            dur = _calc_duration_sec(cur_trace_start_ts or str(cur_trace[0].get("created_at") or ""), eff_end)
-            messages.append(
+    __slots__ = (
+        "lock",
+        "tpath_str",
+        "prefix_sig",
+        "offset",
+        "mtime_ns",
+        "size",
+        "file_mtime",
+        "messages",
+        "cur_trace",
+        "cur_trace_start_ts",
+        "cur_focus",
+        "cur_steps",
+        "turn_changes",
+        "turn_start_idx",
+        "active_subagents",
+        "active_bg_tasks",
+        "pending_tool_count",
+        "received_tool_results",
+        "usage_total_in",
+        "usage_total_cache",
+        "usage_total_out",
+        "usage_calls",
+        "usage_last_in",
+        "usage_last_cache",
+        "usage_last_out",
+        "pending_question_idx",
+        "bridged_question_idx",
+        "last_planner_ts",
+        "last_event_ts",
+        "prev_event_ts",
+        "last_user_ts",
+        "last_model",
+        "fallback_title",
+        "snapshot",
+    )
+
+    def __init__(self, tpath_str: str) -> None:
+        self.lock = threading.Lock()
+        self.reset(tpath_str)
+
+    def reset(self, tpath_str: str) -> None:
+        self.tpath_str = tpath_str
+        self.prefix_sig = b""
+        self.offset = 0
+        self.mtime_ns = -1
+        self.size = -1
+        self.file_mtime = 0.0
+        self.messages: list[dict[str, Any]] = []
+        self.cur_trace: list[dict[str, Any]] = []
+        self.cur_trace_start_ts = ""
+        self.cur_focus = ""
+        self.cur_steps: list[dict[str, str]] = []
+        self.turn_changes: dict[str, dict[str, Any]] = {}
+        self.turn_start_idx = 0
+        self.active_subagents = 0
+        self.active_bg_tasks = 0
+        self.pending_tool_count = 0
+        self.received_tool_results = 0
+        self.usage_total_in = 0
+        self.usage_total_cache = 0
+        self.usage_total_out = 0
+        self.usage_calls = 0
+        self.usage_last_in = 0
+        self.usage_last_cache = 0
+        self.usage_last_out = 0
+        self.pending_question_idx: Optional[int] = None
+        self.bridged_question_idx: Optional[int] = None
+        self.last_planner_ts = ""
+        self.last_event_ts = ""
+        self.prev_event_ts = ""
+        self.last_user_ts = ""
+        self.last_model = ""
+        self.fallback_title = ""
+        self.snapshot: Optional[dict[str, Any]] = None
+
+    def flush_orphan_trace(self, tag_step: int, end_ts: str = "") -> None:
+        if self.cur_trace:
+            eff_end = end_ts or str(self.cur_trace[-1].get("created_at") or "")
+            dur = _calc_duration_sec(self.cur_trace_start_ts or str(self.cur_trace[0].get("created_at") or ""), eff_end)
+            self.messages.append(
                 {
                     "id": f"tr-{tag_step}",
                     "role": "assistant",
                     "content": "",
                     "intermediate": True,
-                    "trace": cur_trace,
+                    "trace": self.cur_trace,
                     "trace_duration_sec": dur,
-                    "trace_title": _summarize_trace(cur_trace, cur_focus, is_live=False, duration_sec=dur),
-                    "created_at": str(cur_trace[-1].get("created_at") or ""),
+                    "trace_title": _summarize_trace(self.cur_trace, self.cur_focus, is_live=False, duration_sec=dur),
+                    "created_at": str(self.cur_trace[-1].get("created_at") or ""),
                     "step_index": tag_step,
                 }
             )
-            cur_trace = []
-            cur_trace_start_ts = ""
-            cur_focus = ""
+            self.cur_trace = []
+            self.cur_trace_start_ts = ""
+            self.cur_focus = ""
 
-    def close_pending_question(ans_map: Optional[dict[int, str]] = None) -> None:
-        nonlocal pending_question_idx
-        if pending_question_idx is None:
+    def close_pending_question(self, ans_map: Optional[dict[int, str]] = None) -> None:
+        if self.pending_question_idx is None:
             return
-        q_msg = messages[pending_question_idx]
+        q_msg = self.messages[self.pending_question_idx]
         q_card = q_msg.get("question_card")
         if isinstance(q_card, dict):
             q_card["answered"] = True
@@ -3582,13 +3906,12 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                 for q_idx, q_obj in enumerate(q_card.get("questions") or []):
                     if isinstance(q_obj, dict) and (q_idx + 1) in ans_map:
                         q_obj["answer"] = ans_map[q_idx + 1]
-        pending_question_idx = None
+        self.pending_question_idx = None
 
-    def close_bridged_question(user_reply: str = "") -> None:
-        nonlocal bridged_question_idx
-        if bridged_question_idx is None:
+    def close_bridged_question(self, user_reply: str = "") -> None:
+        if self.bridged_question_idx is None:
             return
-        q_msg = messages[bridged_question_idx]
+        q_msg = self.messages[self.bridged_question_idx]
         q_card = q_msg.get("question_card")
         if isinstance(q_card, dict):
             q_card["answered"] = True
@@ -3601,268 +3924,202 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                 for q_idx, q_obj in enumerate(qs_list):
                     if isinstance(q_obj, dict) and (q_idx + 1) in ans_map:
                         q_obj["answer"] = ans_map[q_idx + 1]
-        bridged_question_idx = None
+        self.bridged_question_idx = None
 
-    def start_new_turn(user_reply: str = "") -> None:
-        nonlocal cur_steps, turn_changes, turn_start_idx, active_subagents, active_bg_tasks
-        nonlocal pending_tool_count, received_tool_results
-        close_pending_question()
-        close_bridged_question(user_reply)
-        _attach_turn_changes(messages, turn_start_idx, turn_changes)
-        turn_changes = {}
-        cur_steps = []
-        active_subagents = 0
-        active_bg_tasks = 0
-        pending_tool_count = 0
-        received_tool_results = 0
+    def start_new_turn(self, user_reply: str = "") -> None:
+        self.close_pending_question()
+        self.close_bridged_question(user_reply)
+        _attach_turn_changes(self.messages, self.turn_start_idx, self.turn_changes)
+        self.turn_changes = {}
+        self.cur_steps = []
+        self.active_subagents = 0
+        self.active_bg_tasks = 0
+        self.pending_tool_count = 0
+        self.received_tool_results = 0
 
-    try:
-        with open(tpath, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
+    def feed_record(self, rec: dict[str, Any]) -> None:
+        rtype = rec.get("type", "")
+        step_idx = rec.get("step_index", 0)
+        created = str(rec.get("created_at") or "")
+        if created:
+            self.last_event_ts = created
 
-                rtype = rec.get("type", "")
-                step_idx = rec.get("step_index", 0)
-                created = str(rec.get("created_at") or "")
+        if rtype == "USER_INPUT":
+            txt = clean_user_text(str(rec.get("content") or ""))
+            if not txt:
+                return
+            if not self.fallback_title:
+                self.fallback_title = txt.replace("\n", " ")[:48]
+            self.flush_orphan_trace(step_idx, end_ts=self.prev_event_ts)
+            self.start_new_turn(txt)
+            self.last_user_ts = created
+            if created:
+                self.prev_event_ts = created
+            self.messages.append(
+                {
+                    "id": f"u-{step_idx}",
+                    "role": "user",
+                    "source": "desktop",
+                    "content": txt,
+                    "created_at": created,
+                    "step_index": step_idx,
+                }
+            )
+            self.turn_start_idx = len(self.messages)
+        elif rtype == "SYSTEM_MESSAGE":
+            raw_sys = str(rec.get("content") or "")
+            ext_txt = extract_external_system_user_msg(raw_sys)
+            if ext_txt:
+                if not self.fallback_title:
+                    self.fallback_title = ext_txt.replace("\n", " ")[:48]
+                self.flush_orphan_trace(step_idx, end_ts=self.prev_event_ts)
+                self.start_new_turn(ext_txt)
+                self.last_user_ts = created
                 if created:
-                    last_event_ts = created
+                    self.prev_event_ts = created
+                self.messages.append(
+                    {
+                        "id": f"ext-{step_idx}",
+                        "role": "user",
+                        "source": "remote",
+                        "content": ext_txt,
+                        "created_at": created,
+                        "step_index": step_idx,
+                    }
+                )
+                self.turn_start_idx = len(self.messages)
+            else:
+                low_sys = raw_sys.lower()
+                if self.active_subagents > 0 and (
+                    "subagent" in low_sys
+                    or "message from" in low_sys
+                    or "browser_host_facts" in low_sys
+                ):
+                    self.active_subagents = max(0, self.active_subagents - 1)
+                if self.active_bg_tasks > 0 and (
+                    "workflow" in low_sys or "timer" in low_sys or "background task" in low_sys or "schedule" in low_sys
+                ):
+                    self.active_bg_tasks = max(0, self.active_bg_tasks - 1)
+                if created:
+                    self.prev_event_ts = created
+        elif rtype == "GENERIC":
+            self.received_tool_results += 1
+            if self.pending_question_idx is not None:
+                gen_content = str(rec.get("content") or "")
+                gen_err = str(rec.get("error") or "")
+                if QUESTION_BRIDGE_MARKER in gen_err or QUESTION_BRIDGE_MARKER in gen_content:
+                    q_card = self.messages[self.pending_question_idx].get("question_card")
+                    if isinstance(q_card, dict):
+                        q_card["web_bridged"] = True
+                    self.bridged_question_idx = self.pending_question_idx
+                    self.pending_question_idx = None
+                else:
+                    ans_map = _parse_question_answers(gen_content)
+                    if ans_map or self.received_tool_results >= self.pending_tool_count:
+                        self.close_pending_question(ans_map)
+            if created:
+                self.prev_event_ts = created
+        elif rtype == "PLANNER_RESPONSE":
+            content = str(rec.get("content") or "").strip()
+            thinking = str(rec.get("thinking") or "").strip()
+            tool_calls = rec.get("tool_calls") or rec.get("toolCalls") or []
+            err_text = str(rec.get("error") or "").strip()
+            rec_model = str(rec.get("model") or "").strip()
+            if rec_model:
+                self.last_model = rec_model
+            in_tok = int(rec.get("input_tokens") or 0)
+            cache_tok = int(rec.get("cache_read_tokens") or 0)
+            out_tok = int(rec.get("output_tokens") or 0)
+            if in_tok > 0 or cache_tok > 0 or out_tok > 0:
+                self.usage_total_in += max(0, in_tok)
+                self.usage_total_cache += max(0, cache_tok)
+                self.usage_total_out += max(0, out_tok)
+                self.usage_calls += 1
+                self.usage_last_in = max(0, in_tok)
+                self.usage_last_cache = max(0, cache_tok)
+                self.usage_last_out = max(0, out_tok)
 
-                if rtype == "USER_INPUT":
-                    txt = clean_user_text(str(rec.get("content") or ""))
-                    if not txt:
-                        continue
-                    if not fallback_title:
-                        fallback_title = txt.replace("\n", " ")[:48]
-                    flush_orphan_trace(step_idx, end_ts=prev_event_ts)
-                    start_new_turn(txt)
-                    last_user_ts = created
-                    if created:
-                        prev_event_ts = created
-                    messages.append(
+            step_focus = ""
+            real_tools: list[dict[str, Any]] = []
+            ask_questions_list: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                tc_name = str(tc.get("name") or tc.get("tool") or "").strip()
+                tc_args = _parse_tc_args(tc)
+                if tc_name == "ask_question":
+                    qs_extracted = _extract_ask_questions(tc_args)
+                    if qs_extracted:
+                        ask_questions_list.extend(qs_extracted)
+                    continue
+                if tc_name:
+                    _record_file_changes(self.turn_changes, tc_name, tc_args)
+                    if tc_name == "invoke_subagent":
+                        self.active_subagents += 1
+                    elif tc_name in ("run_workflow", "schedule"):
+                        self.active_bg_tasks += 1
+                    elif tc_name == "manage_subagents" and str(tc_args.get("Action") or "") in ("kill", "kill_all"):
+                        self.active_subagents = 0
+
+                parsed_tc = _format_tool_call(tc, created)
+                if not parsed_tc:
+                    continue
+                if parsed_tc.get("kind") == "focus":
+                    step_focus = str(parsed_tc.get("focus") or "")
+                elif parsed_tc.get("kind") == "steps":
+                    self.cur_steps = parsed_tc.get("steps") or []
+                else:
+                    real_tools.append(parsed_tc)
+
+            if self.pending_question_idx is not None and (content or real_tools or ask_questions_list):
+                self.close_pending_question()
+
+            if content:
+                if thinking:
+                    if not self.cur_trace_start_ts:
+                        self.cur_trace_start_ts = self.prev_event_ts or self.last_user_ts or created
+                    self.cur_trace.append(
                         {
-                            "id": f"u-{step_idx}",
-                            "role": "user",
-                            "source": "desktop",
-                            "content": txt,
+                            "kind": "think",
+                            "label": "思考过程",
+                            "detail": thinking[:800],
                             "created_at": created,
-                            "step_index": step_idx,
                         }
                     )
-                    turn_start_idx = len(messages)
-                elif rtype == "SYSTEM_MESSAGE":
-                    raw_sys = str(rec.get("content") or "")
-                    ext_txt = extract_external_system_user_msg(raw_sys)
-                    if ext_txt:
-                        if not fallback_title:
-                            fallback_title = ext_txt.replace("\n", " ")[:48]
-                        flush_orphan_trace(step_idx, end_ts=prev_event_ts)
-                        start_new_turn(ext_txt)
-                        last_user_ts = created
-                        if created:
-                            prev_event_ts = created
-                        messages.append(
-                            {
-                                "id": f"ext-{step_idx}",
-                                "role": "user",
-                                "source": "remote",
-                                "content": ext_txt,
-                                "created_at": created,
-                                "step_index": step_idx,
-                            }
-                        )
-                        turn_start_idx = len(messages)
-                    else:
-                        low_sys = raw_sys.lower()
-                        if active_subagents > 0 and (
-                            "subagent" in low_sys
-                            or "message from" in low_sys
-                            or "browser_host_facts" in low_sys
-                        ):
-                            active_subagents = max(0, active_subagents - 1)
-                        if active_bg_tasks > 0 and (
-                            "workflow" in low_sys or "timer" in low_sys or "background task" in low_sys or "schedule" in low_sys
-                        ):
-                            active_bg_tasks = max(0, active_bg_tasks - 1)
-                        if created:
-                            prev_event_ts = created
-                elif rtype == "GENERIC":
-                    received_tool_results += 1
-                    if pending_question_idx is not None:
-                        gen_content = str(rec.get("content") or "")
-                        gen_err = str(rec.get("error") or "")
-                        if QUESTION_BRIDGE_MARKER in gen_err or QUESTION_BRIDGE_MARKER in gen_content:
-                            q_card = messages[pending_question_idx].get("question_card")
-                            if isinstance(q_card, dict):
-                                q_card["web_bridged"] = True
-                            bridged_question_idx = pending_question_idx
-                            pending_question_idx = None
-                        else:
-                            ans_map = _parse_question_answers(gen_content)
-                            if ans_map or received_tool_results >= pending_tool_count:
-                                close_pending_question(ans_map)
-                    if created:
-                        prev_event_ts = created
-                elif rtype == "PLANNER_RESPONSE":
-                    content = str(rec.get("content") or "").strip()
-                    thinking = str(rec.get("thinking") or "").strip()
-                    tool_calls = rec.get("tool_calls") or rec.get("toolCalls") or []
-                    err_text = str(rec.get("error") or "").strip()
-                    rec_model = str(rec.get("model") or "").strip()
-                    if rec_model:
-                        last_model = rec_model
-                    in_tok = int(rec.get("input_tokens") or 0)
-                    cache_tok = int(rec.get("cache_read_tokens") or 0)
-                    out_tok = int(rec.get("output_tokens") or 0)
-                    if in_tok > 0 or cache_tok > 0 or out_tok > 0:
-                        usage_total_in += max(0, in_tok)
-                        usage_total_cache += max(0, cache_tok)
-                        usage_total_out += max(0, out_tok)
-                        usage_calls += 1
-                        usage_last_in = max(0, in_tok)
-                        usage_last_cache = max(0, cache_tok)
-                        usage_last_out = max(0, out_tok)
-
-                    step_focus = ""
-                    real_tools: list[dict[str, Any]] = []
-                    ask_questions_list: list[dict[str, Any]] = []
-                    for tc in tool_calls:
-                        if not isinstance(tc, dict):
-                            continue
-                        tc_name = str(tc.get("name") or tc.get("tool") or "").strip()
-                        tc_args = _parse_tc_args(tc)
-                        if tc_name == "ask_question":
-                            qs_extracted = _extract_ask_questions(tc_args)
-                            if qs_extracted:
-                                ask_questions_list.extend(qs_extracted)
-                            continue
-                        if tc_name:
-                            _record_file_changes(turn_changes, tc_name, tc_args)
-                            if tc_name == "invoke_subagent":
-                                active_subagents += 1
-                            elif tc_name in ("run_workflow", "schedule"):
-                                active_bg_tasks += 1
-                            elif tc_name == "manage_subagents" and str(tc_args.get("Action") or "") in ("kill", "kill_all"):
-                                active_subagents = 0
-
-                        parsed_tc = _format_tool_call(tc, created)
-                        if not parsed_tc:
-                            continue
-                        if parsed_tc.get("kind") == "focus":
-                            step_focus = str(parsed_tc.get("focus") or "")
-                        elif parsed_tc.get("kind") == "steps":
-                            cur_steps = parsed_tc.get("steps") or []
-                        else:
-                            real_tools.append(parsed_tc)
-
-                    # 若前面还有未收到 GENERIC 的旧提问卡但对话已继续向下推进，自动收口旧卡
-                    if pending_question_idx is not None and (content or real_tools or ask_questions_list):
-                        close_pending_question()
-
-                    if content:
-                        if thinking:
-                            if not cur_trace_start_ts:
-                                cur_trace_start_ts = prev_event_ts or last_user_ts or created
-                            cur_trace.append(
-                                {
-                                    "kind": "think",
-                                    "label": "思考过程",
-                                    "detail": thinking[:800],
-                                    "created_at": created,
-                                }
-                            )
-                        if err_text:
-                            if not cur_trace_start_ts:
-                                cur_trace_start_ts = prev_event_ts or last_user_ts or created
-                            cur_trace.append(
-                                {
-                                    "kind": "retry",
-                                    "label": "执行重试",
-                                    "detail": err_text[:240],
-                                    "created_at": created,
-                                }
-                            )
-
-                        item: dict[str, Any] = {
-                            "id": f"a-{step_idx}",
-                            "role": "assistant",
-                            "content": content,
-                            "intermediate": bool(tool_calls),
+                if err_text:
+                    if not self.cur_trace_start_ts:
+                        self.cur_trace_start_ts = self.prev_event_ts or self.last_user_ts or created
+                    self.cur_trace.append(
+                        {
+                            "kind": "retry",
+                            "label": "执行重试",
+                            "detail": err_text[:240],
                             "created_at": created,
-                            "step_index": step_idx,
-                            "model": rec_model,
                         }
-                        if cur_trace:
-                            dur = _calc_duration_sec(cur_trace_start_ts or prev_event_ts or last_user_ts, created)
-                            item["trace"] = cur_trace
-                            item["trace_duration_sec"] = dur
-                            item["trace_title"] = _summarize_trace(cur_trace, cur_focus, is_live=False, duration_sec=dur)
-                            cur_trace = []
-                            cur_trace_start_ts = ""
-                        messages.append(item)
+                    )
 
-                        if ask_questions_list:
-                            close_bridged_question()
-                            messages.append(
-                                {
-                                    "id": f"q-{step_idx}",
-                                    "role": "assistant",
-                                    "content": "",
-                                    "intermediate": False,
-                                    "question_card": {
-                                        "questions": ask_questions_list,
-                                        "answered": False,
-                                        "web_bridged": False,
-                                    },
-                                    "created_at": created,
-                                    "step_index": step_idx,
-                                    "model": rec_model,
-                                }
-                            )
-                            pending_question_idx = len(messages) - 1
-                        elif bridged_question_idx is not None and not real_tools:
-                            # 将同一轮被官方 Hook 桥接的提问卡无缝合并到最终正文下方，避免双气泡
-                            prev_q_msg = messages[bridged_question_idx]
-                            prev_q_card = prev_q_msg.pop("question_card", None)
-                            if isinstance(prev_q_card, dict):
-                                item["question_card"] = prev_q_card
-                                if prev_q_msg.get("trace") and not item.get("trace"):
-                                    item["trace"] = prev_q_msg["trace"]
-                                    item["trace_duration_sec"] = prev_q_msg.get("trace_duration_sec", 0)
-                                    item["trace_title"] = prev_q_msg.get("trace_title", "")
-                                if not str(prev_q_msg.get("content") or "").strip():
-                                    del messages[bridged_question_idx]
-                                bridged_question_idx = len(messages) - 1
+                item: dict[str, Any] = {
+                    "id": f"a-{step_idx}",
+                    "role": "assistant",
+                    "content": content,
+                    "intermediate": bool(tool_calls),
+                    "created_at": created,
+                    "step_index": step_idx,
+                    "model": rec_model,
+                }
+                if self.cur_trace:
+                    dur = _calc_duration_sec(self.cur_trace_start_ts or self.prev_event_ts or self.last_user_ts, created)
+                    item["trace"] = self.cur_trace
+                    item["trace_duration_sec"] = dur
+                    item["trace_title"] = _summarize_trace(self.cur_trace, self.cur_focus, is_live=False, duration_sec=dur)
+                    self.cur_trace = []
+                    self.cur_trace_start_ts = ""
+                self.messages.append(item)
 
-                        cur_focus = step_focus
-                        if real_tools:
-                            cur_trace_start_ts = created or prev_event_ts
-                            cur_trace.extend(real_tools)
-                        pending_tool_count = len(tool_calls)
-                        received_tool_results = 0
-                        last_planner_ts = created
-                    elif ask_questions_list:
-                        close_bridged_question()
-                        # 纯 ask_question 步骤：收口前序轨迹并把交互式提问卡片直接渲染在主消息流中
-                        if thinking:
-                            if not cur_trace_start_ts:
-                                cur_trace_start_ts = prev_event_ts or last_user_ts or created
-                            cur_trace.append(
-                                {
-                                    "kind": "think",
-                                    "label": "思考过程",
-                                    "detail": thinking[:600],
-                                    "created_at": created,
-                                }
-                            )
-                        q_item: dict[str, Any] = {
+                if ask_questions_list:
+                    self.close_bridged_question()
+                    self.messages.append(
+                        {
                             "id": f"q-{step_idx}",
                             "role": "assistant",
                             "content": "",
@@ -3876,106 +4133,270 @@ def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
                             "step_index": step_idx,
                             "model": rec_model,
                         }
-                        if cur_trace:
-                            dur = _calc_duration_sec(cur_trace_start_ts or prev_event_ts or last_user_ts, created)
-                            q_item["trace"] = cur_trace
-                            q_item["trace_duration_sec"] = dur
-                            q_item["trace_title"] = _summarize_trace(cur_trace, cur_focus, is_live=False, duration_sec=dur)
-                            cur_trace = []
-                            cur_trace_start_ts = ""
-                        messages.append(q_item)
-                        pending_question_idx = len(messages) - 1
-                        cur_focus = step_focus
-                        if real_tools:
-                            cur_trace_start_ts = created or prev_event_ts
-                            cur_trace.extend(real_tools)
-                        pending_tool_count = len(tool_calls)
-                        received_tool_results = 0
-                        last_planner_ts = created
-                    else:
-                        if step_focus:
-                            cur_focus = step_focus
-                        if not cur_trace_start_ts and (thinking or real_tools or err_text):
-                            cur_trace_start_ts = prev_event_ts or last_user_ts or created
-                        if thinking:
-                            cur_trace.append(
-                                {
-                                    "kind": "think",
-                                    "label": "思考过程",
-                                    "detail": thinking[:600],
-                                    "created_at": created,
-                                }
-                            )
-                        if real_tools:
-                            cur_trace.extend(real_tools)
-                        if err_text:
-                            cur_trace.append(
-                                {
-                                    "kind": "retry",
-                                    "label": "执行重试",
-                                    "detail": err_text[:240],
-                                    "created_at": created,
-                                }
-                            )
-                        if tool_calls:
-                            pending_tool_count = len(tool_calls)
-                            received_tool_results = 0
-                            last_planner_ts = created
-                    if created:
-                        prev_event_ts = created
-                elif rtype == "ERROR_MESSAGE":
-                    err_txt = str(rec.get("error") or "").strip()
-                    if err_txt:
-                        if not cur_trace_start_ts:
-                            cur_trace_start_ts = prev_event_ts or last_user_ts or created
-                        cur_trace.append(
-                            {
-                                "kind": "retry",
-                                "label": "网络重试记录",
-                                "detail": err_txt[:300],
-                                "created_at": created,
-                            }
-                        )
-                    if created:
-                        prev_event_ts = created
-    except OSError:
-        pass
+                    )
+                    self.pending_question_idx = len(self.messages) - 1
+                elif self.bridged_question_idx is not None and not real_tools:
+                    prev_q_msg = self.messages[self.bridged_question_idx]
+                    prev_q_card = prev_q_msg.pop("question_card", None)
+                    if isinstance(prev_q_card, dict):
+                        item["question_card"] = prev_q_card
+                        if prev_q_msg.get("trace") and not item.get("trace"):
+                            item["trace"] = prev_q_msg["trace"]
+                            item["trace_duration_sec"] = prev_q_msg.get("trace_duration_sec", 0)
+                            item["trace_title"] = prev_q_msg.get("trace_title", "")
+                        if not str(prev_q_msg.get("content") or "").strip():
+                            del self.messages[self.bridged_question_idx]
+                        self.bridged_question_idx = len(self.messages) - 1
 
-    parsed_raw = {
-        "messages": messages,
-        "cur_trace": cur_trace,
-        "cur_trace_start_ts": cur_trace_start_ts,
-        "cur_focus": cur_focus,
-        "cur_steps": cur_steps,
-        "turn_changes": turn_changes,
-        "turn_start_idx": turn_start_idx,
-        "active_subagents": active_subagents,
-        "active_bg_tasks": active_bg_tasks,
-        "pending_tool_count": pending_tool_count,
-        "received_tool_results": received_tool_results,
-        "waiting_question": pending_question_idx is not None or bridged_question_idx is not None,
-        "last_planner_ts": last_planner_ts,
-        "last_event_ts": last_event_ts,
-        "last_user_ts": last_user_ts,
-        "last_model": last_model,
-        "fallback_title": fallback_title,
-        "file_mtime": f_mtime,
-        "usage": {
-            "total_input": usage_total_in,
-            "total_cache_read": usage_total_cache,
-            "total_output": usage_total_out,
-            "total_calls": usage_calls,
-            "last_input": usage_last_in,
-            "last_cache_read": usage_last_cache,
-            "last_output": usage_last_out,
-        },
-    }
+                self.cur_focus = step_focus
+                if real_tools:
+                    self.cur_trace_start_ts = created or self.prev_event_ts
+                    self.cur_trace.extend(real_tools)
+                self.pending_tool_count = len(tool_calls)
+                self.received_tool_results = 0
+                self.last_planner_ts = created
+            elif ask_questions_list:
+                self.close_bridged_question()
+                if thinking:
+                    if not self.cur_trace_start_ts:
+                        self.cur_trace_start_ts = self.prev_event_ts or self.last_user_ts or created
+                    self.cur_trace.append(
+                        {
+                            "kind": "think",
+                            "label": "思考过程",
+                            "detail": thinking[:600],
+                            "created_at": created,
+                        }
+                    )
+                q_item: dict[str, Any] = {
+                    "id": f"q-{step_idx}",
+                    "role": "assistant",
+                    "content": "",
+                    "intermediate": False,
+                    "question_card": {
+                        "questions": ask_questions_list,
+                        "answered": False,
+                        "web_bridged": False,
+                    },
+                    "created_at": created,
+                    "step_index": step_idx,
+                    "model": rec_model,
+                }
+                if self.cur_trace:
+                    dur = _calc_duration_sec(self.cur_trace_start_ts or self.prev_event_ts or self.last_user_ts, created)
+                    q_item["trace"] = self.cur_trace
+                    q_item["trace_duration_sec"] = dur
+                    q_item["trace_title"] = _summarize_trace(self.cur_trace, self.cur_focus, is_live=False, duration_sec=dur)
+                    self.cur_trace = []
+                    self.cur_trace_start_ts = ""
+                self.messages.append(q_item)
+                self.pending_question_idx = len(self.messages) - 1
+                self.cur_focus = step_focus
+                if real_tools:
+                    self.cur_trace_start_ts = created or self.prev_event_ts
+                    self.cur_trace.extend(real_tools)
+                self.pending_tool_count = len(tool_calls)
+                self.received_tool_results = 0
+                self.last_planner_ts = created
+            else:
+                if step_focus:
+                    self.cur_focus = step_focus
+                if not self.cur_trace_start_ts and (thinking or real_tools or err_text):
+                    self.cur_trace_start_ts = self.prev_event_ts or self.last_user_ts or created
+                if thinking:
+                    self.cur_trace.append(
+                        {
+                            "kind": "think",
+                            "label": "思考过程",
+                            "detail": thinking[:600],
+                            "created_at": created,
+                        }
+                    )
+                if real_tools:
+                    self.cur_trace.extend(real_tools)
+                if err_text:
+                    self.cur_trace.append(
+                        {
+                            "kind": "retry",
+                            "label": "执行重试",
+                            "detail": err_text[:240],
+                            "created_at": created,
+                        }
+                    )
+                if tool_calls:
+                    self.pending_tool_count = len(tool_calls)
+                    self.received_tool_results = 0
+                    self.last_planner_ts = created
+            if created:
+                self.prev_event_ts = created
+        elif rtype == "ERROR_MESSAGE":
+            err_txt = str(rec.get("error") or "").strip()
+            if err_txt:
+                if not self.cur_trace_start_ts:
+                    self.cur_trace_start_ts = self.prev_event_ts or self.last_user_ts or created
+                self.cur_trace.append(
+                    {
+                        "kind": "retry",
+                        "label": "网络重试记录",
+                        "detail": err_txt[:300],
+                        "created_at": created,
+                    }
+                )
+            if created:
+                self.prev_event_ts = created
+
+    def build_snapshot(self) -> dict[str, Any]:
+        msgs_copy = list(self.messages)
+        for q_idx in (self.pending_question_idx, self.bridged_question_idx):
+            if q_idx is not None and 0 <= q_idx < len(msgs_copy):
+                qm = dict(msgs_copy[q_idx])
+                qc = qm.get("question_card")
+                if isinstance(qc, dict):
+                    qc_copy = dict(qc)
+                    if isinstance(qc.get("questions"), list):
+                        qc_copy["questions"] = [dict(x) if isinstance(x, dict) else x for x in qc["questions"]]
+                    qm["question_card"] = qc_copy
+                msgs_copy[q_idx] = qm
+        return {
+            "messages": msgs_copy,
+            "cur_trace": list(self.cur_trace),
+            "cur_trace_start_ts": self.cur_trace_start_ts,
+            "cur_focus": self.cur_focus,
+            "cur_steps": list(self.cur_steps),
+            "turn_changes": {k: dict(v) for k, v in self.turn_changes.items()},
+            "turn_start_idx": self.turn_start_idx,
+            "active_subagents": self.active_subagents,
+            "active_bg_tasks": self.active_bg_tasks,
+            "pending_tool_count": self.pending_tool_count,
+            "received_tool_results": self.received_tool_results,
+            "waiting_question": self.pending_question_idx is not None or self.bridged_question_idx is not None,
+            "last_planner_ts": self.last_planner_ts,
+            "last_event_ts": self.last_event_ts,
+            "last_user_ts": self.last_user_ts,
+            "last_model": self.last_model,
+            "fallback_title": self.fallback_title,
+            "file_mtime": self.file_mtime,
+            "usage": {
+                "total_input": self.usage_total_in,
+                "total_cache_read": self.usage_total_cache,
+                "total_output": self.usage_total_out,
+                "total_calls": self.usage_calls,
+                "last_input": self.usage_last_in,
+                "last_cache_read": self.usage_last_cache,
+                "last_output": self.usage_last_out,
+            },
+        }
+
+
+def _parse_transcript_raw(conv_id: str, tpath: Path) -> dict[str, Any]:
+    """
+    增量解析磁盘上的 transcript JSONL 并按 (mtime_ns, size) 做线程安全 LRU 缓存：
+    - 未变更会话：0.01ms 直接命中只读快照；
+    - 运行中追加写会话：seek 到上次偏移量，仅 O(delta) 解析新增字节；
+    - 冷加载超大日志：对无需解析正文的大体积 GENERIC 工具返回行快速跳过 json.loads，CPU 与内存大幅下降。
+    """
+    tpath_str = str(tpath)
+    try:
+        st_file = tpath.stat()
+        f_mtime_ns = int(st_file.st_mtime_ns)
+        f_size = int(st_file.st_size)
+        f_mtime = float(st_file.st_mtime)
+    except OSError:
+        f_mtime_ns = 0
+        f_size = 0
+        f_mtime = 0.0
+
     with _TRANSCRIPT_CACHE_LOCK:
-        _TRANSCRIPT_CACHE[conv_id] = (f_mtime_ns, f_size, parsed_raw)
-        _TRANSCRIPT_CACHE.move_to_end(conv_id)
-        while len(_TRANSCRIPT_CACHE) > MAX_TRANSCRIPT_CACHE:
-            _TRANSCRIPT_CACHE.popitem(last=False)
-    return parsed_raw
+        state: Optional[_TranscriptParseState] = _TRANSCRIPT_CACHE.get(conv_id)
+        if state is not None:
+            _TRANSCRIPT_CACHE.move_to_end(conv_id)
+            if (
+                state.snapshot is not None
+                and state.tpath_str == tpath_str
+                and state.mtime_ns == f_mtime_ns
+                and state.size == f_size
+            ):
+                return state.snapshot
+        else:
+            state = _TranscriptParseState(tpath_str)
+            _TRANSCRIPT_CACHE[conv_id] = state
+            while len(_TRANSCRIPT_CACHE) > MAX_TRANSCRIPT_CACHE:
+                _TRANSCRIPT_CACHE.popitem(last=False)
+
+    with state.lock:
+        if (
+            state.snapshot is not None
+            and state.tpath_str == tpath_str
+            and state.mtime_ns == f_mtime_ns
+            and state.size == f_size
+        ):
+            return state.snapshot
+
+        try:
+            with open(tpath, "rb") as fb:
+                prefix = fb.read(256)
+                can_append = (
+                    state.tpath_str == tpath_str
+                    and state.offset > 0
+                    and f_size >= state.offset
+                    and bool(state.prefix_sig)
+                    and prefix == state.prefix_sig
+                )
+                if can_append:
+                    fb.seek(state.offset - 1)
+                    if fb.read(1) != b"\n":
+                        can_append = False
+                if not can_append:
+                    state.reset(tpath_str)
+                    state.prefix_sig = prefix
+                    fb.seek(0)
+                else:
+                    fb.seek(state.offset)
+
+                while True:
+                    raw_line = fb.readline()
+                    if not raw_line:
+                        break
+                    # 若遇到写到一半尚未落盘换行的尾部残行，保留偏移等待下一次轮询补齐
+                    if not raw_line.endswith(b"\n"):
+                        break
+                    state.offset = fb.tell()
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+
+                    # 快速跳过大体积 GENERIC 工具返回（占全量日志 ~80% 字节，非等待提问态时无需 json.loads 正文）
+                    if state.pending_question_idx is None and len(stripped) > 512:
+                        head = stripped[:240]
+                        c_pos = head.find(b'"content"')
+                        t_pos = head.find(b'"thinking"')
+                        tc_pos = head.find(b'"tool_calls"')
+                        cut_positions = [p for p in (c_pos, t_pos, tc_pos) if p >= 0]
+                        head_scope = head[: min(cut_positions)] if cut_positions else head
+                        if _FAST_GENERIC_TYPE_RE.search(head_scope):
+                            m_ts = _FAST_CREATED_AT_RE.search(head_scope) or _FAST_CREATED_AT_RE.search(stripped[-240:])
+                            created = m_ts.group(1).decode("ascii", errors="ignore") if m_ts else ""
+                            state.received_tool_results += 1
+                            if created:
+                                state.last_event_ts = created
+                                state.prev_event_ts = created
+                            continue
+
+                    try:
+                        rec = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(rec, dict):
+                        state.feed_record(rec)
+        except OSError:
+            if state.snapshot is None:
+                state.reset(tpath_str)
+
+        state.mtime_ns = f_mtime_ns
+        state.size = f_size
+        state.file_mtime = f_mtime
+        state.snapshot = state.build_snapshot()
+        return state.snapshot
 
 
 def _estimate_context_window(model_id: str, current_tokens: int = 0) -> int:
@@ -4031,7 +4452,8 @@ def _build_context_usage(raw_usage: dict[str, int] | None, model_id: str) -> dic
 
 
 _USAGE_FILE_CACHE_LOCK = threading.Lock()
-_USAGE_FILE_CACHE: dict[str, tuple[int, int, list[tuple[float, str, int, int, int]]]] = {}
+# path -> (mtime_ns, size, parsed_offset, events_list)
+_USAGE_FILE_CACHE: OrderedDict[str, tuple[int, int, int, list[tuple[float, str, int, int, int]]]] = OrderedDict()
 _USAGE_SUMMARY_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
 
 
@@ -4045,26 +4467,48 @@ def _parse_iso_ts_fast(s: str) -> float:
 
 
 def _read_usage_events_cached(tpath: Path) -> list[tuple[float, str, int, int, int]]:
-    """按 (mtime_ns, size) 缓存单个日志文件的精简 Token 消耗事件列表。"""
+    """按 (mtime_ns, size) + 追加偏移量增量缓存单个日志文件的 Token 消耗事件列表。"""
     key = str(tpath)
     try:
         st = tpath.stat()
-        sig = (int(st.st_mtime_ns), int(st.st_size))
+        f_mtime_ns = int(st.st_mtime_ns)
+        f_size = int(st.st_size)
+        f_mtime = float(st.st_mtime)
     except OSError:
         return []
+    prev_offset = 0
+    prev_events: list[tuple[float, str, int, int, int]] = []
     with _USAGE_FILE_CACHE_LOCK:
         hit = _USAGE_FILE_CACHE.get(key)
-        if hit and hit[0] == sig[0] and hit[1] == sig[1]:
-            return hit[2]
+        if hit:
+            if hit[0] == f_mtime_ns and hit[1] == f_size:
+                _USAGE_FILE_CACHE.move_to_end(key)
+                return hit[3]
+            if f_size >= hit[2] and hit[2] > 0:
+                prev_offset = hit[2]
+                prev_events = list(hit[3])
 
-    events: list[tuple[float, str, int, int, int]] = []
+    events: list[tuple[float, str, int, int, int]] = prev_events if prev_offset > 0 else []
+    new_offset = prev_offset
     try:
-        with open(tpath, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if '"PLANNER_RESPONSE"' not in line or '"input_tokens"' not in line:
+        with open(tpath, "rb") as fb:
+            if prev_offset > 0:
+                fb.seek(prev_offset - 1)
+                if fb.read(1) != b"\n":
+                    fb.seek(0)
+                    events = []
+                    new_offset = 0
+            while True:
+                raw_line = fb.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n"):
+                    break
+                new_offset = fb.tell()
+                if b'"PLANNER_RESPONSE"' not in raw_line or b'"input_tokens"' not in raw_line:
                     continue
                 try:
-                    rec = json.loads(line)
+                    rec = json.loads(raw_line.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
                 if not isinstance(rec, dict) or rec.get("type") != "PLANNER_RESPONSE":
@@ -4076,16 +4520,17 @@ def _read_usage_events_cached(tpath: Path) -> list[tuple[float, str, int, int, i
                     continue
                 ts = _parse_iso_ts_fast(str(rec.get("created_at") or ""))
                 if ts <= 0:
-                    ts = float(st.st_mtime)
+                    ts = f_mtime
                 model = str(rec.get("model") or "").strip() or "unknown"
                 events.append((ts, model, in_t, ca_t, ou_t))
     except OSError:
         return []
 
     with _USAGE_FILE_CACHE_LOCK:
-        if len(_USAGE_FILE_CACHE) > 400:
-            _USAGE_FILE_CACHE.clear()
-        _USAGE_FILE_CACHE[key] = (sig[0], sig[1], events)
+        _USAGE_FILE_CACHE[key] = (f_mtime_ns, f_size, new_offset, events)
+        _USAGE_FILE_CACHE.move_to_end(key)
+        while len(_USAGE_FILE_CACHE) > 256:
+            _USAGE_FILE_CACHE.popitem(last=False)
     return events
 
 
@@ -4217,12 +4662,12 @@ def load_local_quota_pools() -> dict[str, Any]:
 
 
 def get_local_usage_summary() -> dict[str, Any]:
-    """离线聚合近 5 小时 / 今日 / 近 7 天本机会话 Token 消耗（0 外部请求，20s 缓存）。"""
+    """离线聚合近 5 小时 / 今日 / 近 7 天本机会话 Token 消耗（0 外部请求，45s 缓存）。"""
     global _USAGE_SUMMARY_CACHE
     now = time.time()
     with _USAGE_FILE_CACHE_LOCK:
         ts_c, cached = _USAGE_SUMMARY_CACHE
-        if cached and (now - ts_c) < 20.0:
+        if cached and (now - ts_c) < 45.0:
             return cached
 
     local_now = datetime.now()
@@ -4977,11 +5422,39 @@ class PushManager:
             return
         self._stop_event.clear()
 
+        def _fetch_watch_convs() -> list[dict[str, Any]]:
+            """仅做轻量头部探测（pageSize=12 早停，绝不触发 283 DB 全扫与项目目录读盘），顺带预热进程缓存。"""
+            head_ok, head_items, _ = _fetch_ls_conversations_head(page_size=12, timeout=4.0)
+            if head_ok:
+                now_ts = time.time()
+                out: list[dict[str, Any]] = []
+                with _LS_ITEM_LOCK:
+                    for it in head_items:
+                        cid = str(it.get("id") or "").strip()
+                        if not cid:
+                            continue
+                        ann = it.get("annotations") or {}
+                        st = it.get("state") or {}
+                        if ann.get("archived"):
+                            continue
+                        title = (ann.get("title") or "").strip() or (st.get("summary") or "").strip() or _CONV_TITLE_CACHE.get(cid, "") or cid[:8]
+                        rs = str(st.get("runState") or "RUN_STATE_IDLE")
+                        _LS_ITEM_CACHE[cid] = (now_ts, it)
+                        if title and title != cid[:8]:
+                            _CONV_TITLE_CACHE[cid] = title
+                        out.append({"id": cid, "title": title, "run_state": rs})
+                with _RUN_STATE_LOCK:
+                    for item in out:
+                        _RUN_STATE_CACHE[item["id"]] = (now_ts, item["run_state"])
+                return out
+            return list_conversations(limit=12, include_archived=False)
+
         def _watch_loop() -> None:
             known_state: dict[str, str] = {}
             known_qids: dict[str, str] = {}
             known_sig: dict[str, tuple[int, int]] = {}
             initialized = False
+            last_activity_mono = time.monotonic()
 
             while not self._stop_event.is_set():
                 if self.count() == 0:
@@ -4993,14 +5466,19 @@ class PushManager:
                     self._wake_event.clear()
                     continue
 
+                any_running = False
+                had_change = False
                 try:
-                    convs = list_conversations(limit=12, include_archived=False)
+                    convs = _fetch_watch_convs()
                     if not initialized:
                         for c in convs:
                             cid = str(c.get("id") or "")
                             if not cid:
                                 continue
-                            known_state[cid] = str(c.get("run_state") or "RUN_STATE_IDLE")
+                            rs0 = str(c.get("run_state") or "RUN_STATE_IDLE")
+                            known_state[cid] = rs0
+                            if rs0 == "RUN_STATE_RUNNING":
+                                any_running = True
                             tpath = resolve_transcript(cid)
                             if tpath:
                                 try:
@@ -5021,17 +5499,22 @@ class PushManager:
                             cur_rs = str(c.get("run_state") or "RUN_STATE_IDLE")
                             prev_rs = known_state.get(cid, "")
                             known_state[cid] = cur_rs
+                            if cur_rs == "RUN_STATE_RUNNING":
+                                any_running = True
+                            if prev_rs and prev_rs != cur_rs:
+                                had_change = True
 
                             # 检查 transcript 文件是否发生变化（仅对前 6 个最活跃或刚状态跳变的会话解析）
                             tpath = resolve_transcript(cid)
                             sig_changed = False
-                            if tpath and (idx < 6 or prev_rs == "RUN_STATE_RUNNING"):
+                            if tpath and (idx < 6 or prev_rs == "RUN_STATE_RUNNING" or cur_rs == "RUN_STATE_RUNNING"):
                                 try:
                                     st = tpath.stat()
                                     cur_sig = (st.st_mtime_ns, st.st_size)
                                     if known_sig.get(cid) != cur_sig:
                                         known_sig[cid] = cur_sig
                                         sig_changed = True
+                                        had_change = True
                                 except OSError:
                                     pass
 
@@ -5079,10 +5562,27 @@ class PushManager:
                 except Exception as exc:
                     self._logger.debug("后台推送监听周期异常: %s", exc)
 
-                self._stop_event.wait(self.POLL_INTERVAL)
+                now_mono = time.monotonic()
+                if any_running or had_change:
+                    last_activity_mono = now_mono
+                    wait_sec = 3.0
+                elif (now_mono - last_activity_mono) < 180.0:
+                    wait_sec = 8.0
+                else:
+                    wait_sec = 15.0
+
+                # 可被 Web 端发消息/新建会话瞬间唤醒，立刻切回 3s 灵敏监听
+                if self._wake_event.wait(timeout=wait_sec):
+                    self._wake_event.clear()
+                    last_activity_mono = time.monotonic()
 
         self._thread = threading.Thread(target=_watch_loop, name="push-watcher", daemon=True)
         self._thread.start()
+
+    def notify_activity(self) -> None:
+        """外部（Web 发消息/新建会话）有新任务活动时立刻唤醒后台监听并恢复高频态。"""
+        if self.count() > 0:
+            self._wake_event.set()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -5502,8 +6002,9 @@ def make_handler(
                 q = (qs.get("q") or [""])[0]
                 limit = self._parse_int_qs(qs, "limit", 100)
                 inc_arch = (qs.get("include_archived") or ["0"])[0] in ("1", "true", "yes")
+                force_sync = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 items, sync_meta = list_conversations_with_meta(
-                    limit=max(1, min(limit, 200)), search=q, include_archived=inc_arch
+                    limit=max(1, min(limit, 200)), search=q, include_archived=inc_arch, force=force_sync
                 )
                 self._send_json(
                     200,
@@ -5559,16 +6060,26 @@ def make_handler(
                     started = time.monotonic()
                     last_ping = started
                     last_state_check = 0.0
+                    last_activity_mono = started
                     cached_run_state = ""
+                    cached_tpath = resolve_transcript(cid)
                     with _LS_ITEM_LOCK:
                         cached_title = _CONV_TITLE_CACHE.get(cid, "")
 
                     # 最长保活 4 分钟后主动结束连接定界，由前端带最新 version 自动重连
                     while (time.monotonic() - started) < 240.0:
                         now_mono = time.monotonic()
-                        tpath = resolve_transcript(cid)
-                        if not cached_run_state or (now_mono - last_state_check) >= 1.2:
-                            cached_run_state = _get_conv_run_state(cid, tpath, ttl=0.8)
+                        if cached_tpath is None or not cached_tpath.is_file():
+                            cached_tpath = resolve_transcript(cid)
+                        tpath = cached_tpath
+                        is_active_stream = (cached_run_state == "RUN_STATE_RUNNING") or ((now_mono - last_activity_mono) < 12.0)
+                        state_interval = 1.5 if is_active_stream else 5.0
+                        state_ttl = 1.2 if is_active_stream else 4.0
+                        if not cached_run_state or (now_mono - last_state_check) >= state_interval:
+                            new_rs = _get_conv_run_state(cid, tpath, ttl=state_ttl)
+                            if new_rs != cached_run_state:
+                                last_activity_mono = now_mono
+                            cached_run_state = new_rs
                             last_state_check = now_mono
 
                         cur_ver = compute_conv_version(cid, tpath, cached_run_state, cached_title)
@@ -5585,6 +6096,7 @@ def make_handler(
                             cached_run_state = str(data.get("run_state") or cached_run_state)
                             cached_title = str(data.get("title") or cached_title)
                             last_state_check = now_mono
+                            last_activity_mono = now_mono
                             body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             self.wfile.write(b"event: update\ndata: " + body + b"\n\n")
                             self.wfile.flush()
@@ -5594,7 +6106,9 @@ def make_handler(
                             self.wfile.flush()
                             last_ping = now_mono
 
-                        time.sleep(0.22 if cached_run_state == "RUN_STATE_RUNNING" else 0.45)
+                        # 运行中或刚有变化维持 0.25s 极速流式响应；纯空闲自动降至 1.0s 省电脑 CPU
+                        still_active = (cached_run_state == "RUN_STATE_RUNNING") or ((now_mono - last_activity_mono) < 12.0)
+                        time.sleep(0.25 if still_active else 1.0)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout, OSError):
                     pass
                 finally:
@@ -6128,6 +6642,8 @@ def make_handler(
                     cid = create_new_conv(expanded_prompt, model, title, logger, project_id=project_id)
                     if cid:
                         mark_web_active_conv(cid, created=True)
+                    if push_mgr:
+                        push_mgr.notify_activity()
                     self._send_json(200, {"ok": True, "conversation_id": cid})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -6205,6 +6721,8 @@ def make_handler(
                     expanded_prompt = expand_slash_command(prompt, project_id=conv_proj)
                     mark_web_active_conv(cid)
                     send_message_to_conv(cid, expanded_prompt, logger)
+                    if push_mgr:
+                        push_mgr.notify_activity()
                     self._send_json(200, {"ok": True})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -6408,6 +6926,91 @@ class CloudflaredManager:
         self._thread.start()
 
 
+class EventsRetentionCleaner:
+    """低优先级后台清理 Sidecar 遗留事件文件（`sidecar_data/antigravity-web/events/`），防止目录膨胀到数万文件拖慢磁盘与备份。"""
+
+    MAX_AGE_SEC = 24 * 3600
+    KEEP_MIN_FILES = 200
+    CLEAN_INTERVAL_SEC = 6 * 3600
+
+    def __init__(self, events_dir: Path, logger: logging.Logger) -> None:
+        self._dir = events_dir
+        self._logger = logger
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def _prune_once(self) -> tuple[int, int]:
+        if not self._dir.is_dir():
+            return 0, 0
+        cutoff = time.time() - self.MAX_AGE_SEC
+        entries: list[tuple[float, int, str]] = []
+        try:
+            with os.scandir(self._dir) as it:
+                for ent in it:
+                    if self._stop_event.is_set():
+                        return 0, 0
+                    try:
+                        if not ent.is_file(follow_symlinks=False):
+                            continue
+                        st = ent.stat(follow_symlinks=False)
+                        entries.append((float(st.st_mtime), int(st.st_size), ent.path))
+                    except OSError:
+                        continue
+        except OSError:
+            return 0, 0
+
+        if len(entries) <= self.KEEP_MIN_FILES:
+            return 0, 0
+        # 最新文件排前，始终保留最新 KEEP_MIN_FILES 份；其余超过 24 小时的分批删除
+        entries.sort(key=lambda x: x[0], reverse=True)
+        removed = 0
+        reclaimed = 0
+        for mtime, sz, fpath in entries[self.KEEP_MIN_FILES :]:
+            if self._stop_event.is_set():
+                break
+            if mtime >= cutoff:
+                continue
+            try:
+                os.unlink(fpath)
+                removed += 1
+                reclaimed += sz
+            except OSError:
+                continue
+            # 每删 250 个小让出一次 CPU/磁盘时间片，避免 I/O 毛刺
+            if removed % 250 == 0 and self._stop_event.wait(0.05):
+                break
+        return removed, reclaimed
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            # 启动后稍作避让，不抢冷启动 I/O
+            if self._stop_event.wait(10.0):
+                return
+            while not self._stop_event.is_set():
+                try:
+                    removed, reclaimed = self._prune_once()
+                    if removed > 0:
+                        self._logger.info(
+                            "Sidecar 事件缓存清理完成: 删除 %d 个过期文件，释放 %.1f MB",
+                            removed,
+                            reclaimed / (1024 * 1024),
+                        )
+                except Exception as exc:
+                    self._logger.debug("事件缓存清理异常: %s", exc)
+                if self._stop_event.wait(self.CLEAN_INTERVAL_SEC):
+                    break
+
+        self._thread = threading.Thread(target=_loop, name="events-cleaner", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+
 def main() -> None:
     cfg = load_config()
     logger = setup_logger(cfg.get("WEB_LOG_LEVEL", "INFO"))
@@ -6429,10 +7032,13 @@ def main() -> None:
     server.daemon_threads = True
 
     cf_mgr = CloudflaredManager(cfg, port, logger)
+    events_cleaner = EventsRetentionCleaner(EVENTS_DIR, logger)
     atexit.register(cf_mgr.stop)
     atexit.register(push_mgr.stop)
+    atexit.register(events_cleaner.stop)
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        events_cleaner.stop()
         push_mgr.stop()
         cf_mgr.stop()
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -6444,8 +7050,9 @@ def main() -> None:
             except (ValueError, OSError):
                 pass
 
-    # 启动后台静默预热模型清单与 Web Push 监听线程（零订阅时自动休眠）
+    # 启动后台静默预热模型清单、事件缓存保洁与 Web Push 监听线程（零订阅时自动休眠）
     trigger_models_refresh_async()
+    events_cleaner.start()
     push_mgr.start()
     cf_mgr.start()
     logger.info(
@@ -6461,6 +7068,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        events_cleaner.stop()
         push_mgr.stop()
         cf_mgr.stop()
         server.server_close()
