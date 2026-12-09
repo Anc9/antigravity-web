@@ -104,13 +104,19 @@ _LS_DISK_SAVED_TS: float = 0.0
 _LS_DISK_SAVED_SIG: str = ""
 _LS_LIST_DEGRADED: bool = False
 _LS_LIST_LAST_FAIL_TS: float = 0.0
+_LS_FULL_LAST_FAIL_TS: float = 0.0
 _LS_FULL_SYNC_TS: float = 0.0
 _LS_FULL_SYNC_ARCH_TS: float = 0.0
 _LS_HEAD_SYNC_TS: float = 0.0
 _LS_FULL_SYNC_INFLIGHT: bool = False
-_LS_FULL_SYNC_TTL: float = 45.0
+_LS_FULL_SYNC_TTL: float = 300.0
+_LS_FULL_SYNC_TIMEOUT: float = 18.0
+_LS_FULL_FAIL_BACKOFF: float = 30.0
 _LS_HEAD_PROBE_SIZE: int = 12
+_LS_HEAD_PROBE_TIMEOUT: float = 6.0
 _LS_HEAD_PROBE_MIN_INTERVAL: float = 2.0
+_LS_WARN_LAST_TS: float = 0.0
+_LS_WARN_MIN_INTERVAL: float = 30.0
 _LS_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # 本地 LS HTTP/1.1 Keep-Alive 连接池，消除高频 RPC 造成的 TCP 握手与 TIME_WAIT 抖动
@@ -1966,12 +1972,104 @@ def _upsert_ls_cached_item(item: dict[str, Any], persist: bool = False) -> None:
         _save_ls_meta_disk_cache(force=True)
 
 
+def _log_ls_list_failure(kind: str, status: int, err_msg: str, elapsed_ms: float) -> None:
+    """限频记录 ConversationService/ListConversations 失败告警，避免刷屏同时便于定位同步退化。"""
+    global _LS_WARN_LAST_TS
+    now = time.monotonic()
+    with _LS_ITEM_LOCK:
+        if _LS_WARN_LAST_TS > 0.0 and (now - _LS_WARN_LAST_TS) < _LS_WARN_MIN_INTERVAL:
+            return
+        _LS_WARN_LAST_TS = now
+    logging.getLogger("antigravity-web").warning(
+        "ListConversations(%s) 同步失败 (status=%s, elapsed=%.0fms): %s",
+        kind,
+        status,
+        elapsed_ms,
+        (err_msg or "timeout or invalid response")[:200],
+    )
+
+
+def _apply_ls_full_snapshot(ls_items: list[dict[str, Any]], include_archived: bool) -> dict[str, dict[str, Any]]:
+    """原子写入一次权威全量主会话快照并刷新内存缓存时间戳。"""
+    global _LS_LAST_GOOD_TS, _LS_FULL_SYNC_TS, _LS_FULL_SYNC_ARCH_TS, _LS_HEAD_SYNC_TS
+    global _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS, _LS_FULL_LAST_FAIL_TS
+    now_ls = time.time()
+    ls_map: dict[str, dict[str, Any]] = {}
+    for item in ls_items:
+        cid = str(item.get("id") or "").strip()
+        if cid:
+            ls_map[cid] = item
+    with _LS_ITEM_LOCK:
+        for cid, item in ls_map.items():
+            _LS_ITEM_CACHE[cid] = (now_ls, item)
+            ann_i = item.get("annotations") or {}
+            st_i = item.get("state") or {}
+            t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
+            if t_i:
+                _CONV_TITLE_CACHE[cid] = t_i
+        new_good: dict[str, dict[str, Any]] = {}
+        if not include_archived:
+            for old_cid, old_item in _LS_LAST_GOOD_MAP.items():
+                if old_cid not in ls_map and (old_item.get("annotations") or {}).get("archived"):
+                    new_good[old_cid] = old_item
+        for cid, item in ls_map.items():
+            new_good[cid] = _compact_ls_item(item, include_run_state=False)
+        _LS_LAST_GOOD_MAP.clear()
+        _LS_LAST_GOOD_MAP.update(new_good)
+        _LS_LAST_GOOD_TS = now_ls
+        _LS_FULL_SYNC_TS = now_ls
+        _LS_HEAD_SYNC_TS = now_ls
+        _LS_LIST_DEGRADED = False
+        _LS_LIST_LAST_FAIL_TS = 0.0
+        _LS_FULL_LAST_FAIL_TS = 0.0
+        if include_archived:
+            _LS_FULL_SYNC_ARCH_TS = now_ls
+    _save_ls_meta_disk_cache(force=False)
+    return ls_map
+
+
+def _trigger_ls_full_sync_async(include_archived: bool = False) -> bool:
+    """单飞后台全量校准（Stale-While-Revalidate），避免大历史库全扫阻塞前台 `/api/conversations`。"""
+    global _LS_FULL_SYNC_INFLIGHT, _LS_FULL_LAST_FAIL_TS, _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS
+    now = time.time()
+    with _LS_ITEM_LOCK:
+        if _LS_FULL_SYNC_INFLIGHT:
+            return False
+        if _LS_FULL_LAST_FAIL_TS > 0.0 and (now - _LS_FULL_LAST_FAIL_TS) < _LS_FULL_FAIL_BACKOFF:
+            return False
+        _LS_FULL_SYNC_INFLIGHT = True
+
+    def _worker() -> None:
+        global _LS_FULL_SYNC_INFLIGHT, _LS_FULL_LAST_FAIL_TS, _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS
+        ok = False
+        items: list[dict[str, Any]] = []
+        try:
+            ok, items = _fetch_ls_conversations_all(include_archived=include_archived, retry_once=False)
+            if ok:
+                _apply_ls_full_snapshot(items, include_archived=include_archived)
+        except Exception as exc:
+            _log_ls_list_failure("full-bg", 0, str(exc), 0.0)
+        finally:
+            with _LS_ITEM_LOCK:
+                _LS_FULL_SYNC_INFLIGHT = False
+                if not ok:
+                    fail_now = time.time()
+                    _LS_FULL_LAST_FAIL_TS = fail_now
+                    # 若近期 head 探针刚成功，说明 LS 在线且活跃会话持续更新，不误打全局降级标记
+                    if _LS_HEAD_SYNC_TS <= 0.0 or (fail_now - _LS_HEAD_SYNC_TS) >= _LS_FULL_SYNC_TTL:
+                        _LS_LIST_DEGRADED = True
+                        _LS_LIST_LAST_FAIL_TS = fail_now
+
+    threading.Thread(target=_worker, name="ls-full-sync", daemon=True).start()
+    return True
+
+
 def _fetch_ls_conversations_all(
     include_archived: bool = False, retry_once: bool = True
 ) -> tuple[bool, list[dict[str, Any]]]:
     """
     从官方 ConversationService/ListConversations 拉取主会话列表：
-    - 放宽单页超时（适配 Windows 大历史库冷扫描）并在健康态偶发抖动时自动短退避重试 1 次
+    - 统一使用宽松单页超时（不因进入降级态而缩短超时造成超时死锁），仅对快速瞬态失败或冷启动空页重试 1 次
     - 自动跟随 nextPageToken 翻页（最多 3 页 / 300 条），避免项目会话被 100 条截断
     返回 `(ls_live_ok, items)`。
     """
@@ -1995,9 +2093,13 @@ def _fetch_ls_conversations_all(
 
         resp: Optional[dict[str, Any]] = None
         status = 0
+        err_msg = ""
+        elapsed_ms = 0.0
         for attempt in range(max_attempts):
-            req_timeout = 10.0 if (attempt == 0 and retry_once) else 7.0
-            resp, status, _ = call_ls_service_detailed("ListConversations", body, timeout=req_timeout)
+            req_timeout = _LS_FULL_SYNC_TIMEOUT
+            t0 = time.monotonic()
+            resp, status, err_msg = call_ls_service_detailed("ListConversations", body, timeout=req_timeout)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
             if status == 200 and isinstance(resp, dict):
                 # 首次返回空列表但此前已有健康缓存时复核一次，防范 LS 重启刚就绪尚未加载完索引
                 convs_raw = resp.get("conversations")
@@ -2008,12 +2110,16 @@ def _fetch_ls_conversations_all(
                         time.sleep(0.35)
                         continue
                 break
-            if attempt + 1 < max_attempts:
+            # 慢超时（>=5s）不再立刻叠发第二次全库扫描，避免雪崩拖慢 LS
+            if attempt + 1 < max_attempts and elapsed_ms < 5000.0:
                 time.sleep(0.35)
+                continue
+            break
 
         if status != 200 or not isinstance(resp, dict):
             if page_idx > 0 and collected:
                 break
+            _log_ls_list_failure("full", status, err_msg, elapsed_ms)
             return False, []
 
         convs = resp.get("conversations")
@@ -2035,7 +2141,7 @@ def _fetch_ls_conversations_all(
 
 
 def _fetch_ls_conversations_head(
-    page_size: int = _LS_HEAD_PROBE_SIZE, timeout: float = 4.0
+    page_size: int = _LS_HEAD_PROBE_SIZE, timeout: float = _LS_HEAD_PROBE_TIMEOUT
 ) -> tuple[bool, list[dict[str, Any]], bool]:
     """
     快速头部增量探测（小 pageSize 触发 LS 早停，避免每次轮询全扫所有已归档/子代理 DB）。
@@ -2048,8 +2154,10 @@ def _fetch_ls_conversations_head(
         "parentConversationId": "",
         "includeArchived": False,
     }
-    resp, status, _ = call_ls_service_detailed("ListConversations", body, timeout=timeout)
+    t0 = time.monotonic()
+    resp, status, err_msg = call_ls_service_detailed("ListConversations", body, timeout=timeout)
     if status != 200 or not isinstance(resp, dict):
+        _log_ls_list_failure("head", status, err_msg, (time.monotonic() - t0) * 1000.0)
         return False, [], False
     convs = resp.get("conversations")
     items: list[dict[str, Any]] = []
@@ -2071,13 +2179,13 @@ def list_conversations_with_meta(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     优先同步官方 ConversationService 主会话及项目归属：
-    - 常规轮询优先采用小 pageSize 头部增量探测 + 45 秒周期全量同步，避免频繁触发 LS 全库尾扫；
-    - 显式手动刷新（`force=True`）直接触发一次权威全量同步；
+    - 已有健康快照时，常规轮询及降级恢复统一优先走轻量头部增量探测（触发 LS 早停），过期全量校准交由单飞后台线程异步执行（SWR）；
+    - 显式手动刷新（`force=True`）、查看归档或首次冷启动无缓存时执行前台权威全量同步；
     - LS 短暂超时/高负载时优先复用最近一次健康快照（含磁盘持久化缓存），绝不清空项目分组或把历史 brain/ 目录倾倒进独立列表；
     - 仅当实时 LS 与历史缓存均为空（首次离线启动）时才降级扫描 brain/ 目录。
     返回 `(conversations, sync_meta)`。
     """
-    global _LS_LAST_GOOD_TS, _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS
+    global _LS_LAST_GOOD_TS, _LS_LIST_DEGRADED, _LS_LIST_LAST_FAIL_TS, _LS_FULL_LAST_FAIL_TS
     global _LS_FULL_SYNC_TS, _LS_FULL_SYNC_ARCH_TS, _LS_HEAD_SYNC_TS, _LS_FULL_SYNC_INFLIGHT
     _ensure_ls_meta_disk_loaded()
 
@@ -2091,6 +2199,7 @@ def list_conversations_with_meta(
     )
     sync_mode = "offline"
     was_degraded = False
+    schedule_bg_full = False
     with _LS_ITEM_LOCK:
         was_degraded = _LS_LIST_DEGRADED
         has_good = bool(_LS_LAST_GOOD_MAP)
@@ -2108,9 +2217,13 @@ def list_conversations_with_meta(
             recent_ts = max(_LS_FULL_SYNC_TS, _LS_HEAD_SYNC_TS)
             if has_good and not _LS_LIST_DEGRADED and recent_ts > 0 and (now - recent_ts) < _LS_HEAD_PROBE_MIN_INTERVAL:
                 sync_mode = "reuse_fresh"
-            elif has_good and not _LS_LIST_DEGRADED and _LS_FULL_SYNC_TS > 0 and (now - _LS_FULL_SYNC_TS) < _LS_FULL_SYNC_TTL:
+            elif has_good:
+                # 健康轮询与降级恢复均优先走轻量 head 探针，全量校准滞后时在 head 成功后异步触发
                 sync_mode = "head"
-            elif _LS_FULL_SYNC_INFLIGHT and has_good:
+                full_stale = _LS_FULL_SYNC_TS <= 0 or (now - _LS_FULL_SYNC_TS) >= _LS_FULL_SYNC_TTL
+                backoff_clear = _LS_FULL_LAST_FAIL_TS <= 0 or (now - _LS_FULL_LAST_FAIL_TS) >= _LS_FULL_FAIL_BACKOFF
+                schedule_bg_full = bool(full_stale and backoff_clear and not _LS_FULL_SYNC_INFLIGHT)
+            elif _LS_FULL_SYNC_INFLIGHT:
                 sync_mode = "reuse_inflight"
             else:
                 sync_mode = "full"
@@ -2140,13 +2253,16 @@ def list_conversations_with_meta(
                 if ls_live_ok:
                     _LS_LIST_DEGRADED = False
                     _LS_LIST_LAST_FAIL_TS = 0.0
+                    _LS_FULL_LAST_FAIL_TS = 0.0
                 else:
+                    fail_now = time.time()
                     _LS_LIST_DEGRADED = True
-                    _LS_LIST_LAST_FAIL_TS = time.time()
+                    _LS_LIST_LAST_FAIL_TS = fail_now
+                    _LS_FULL_LAST_FAIL_TS = fail_now
     elif sync_mode == "head":
         head_ok, head_items, head_has_more = _fetch_ls_conversations_head(
             page_size=_LS_HEAD_PROBE_SIZE,
-            timeout=4.0,
+            timeout=_LS_HEAD_PROBE_TIMEOUT,
         )
         ls_live_ok = head_ok
         ls_items = head_items
@@ -2163,7 +2279,7 @@ def list_conversations_with_meta(
     used_cached_ls = False
     cache_snapshot_ts = 0.0
 
-    if sync_mode == "reuse_fresh":
+    if sync_mode == "reuse_fresh" or (sync_mode == "reuse_inflight" and has_good and not was_degraded):
         now_reuse = time.time()
         with _LS_ITEM_LOCK:
             for cid, item in _LS_LAST_GOOD_MAP.items():
@@ -2174,37 +2290,11 @@ def list_conversations_with_meta(
                     ls_map[cid] = item
         ls_live_ok = True
     elif ls_live_ok:
-        now_ls = time.time()
         if is_authoritative_full:
-            for item in ls_items:
-                cid = str(item.get("id") or "").strip()
-                if cid:
-                    ls_map[cid] = item
-            with _LS_ITEM_LOCK:
-                for cid, item in ls_map.items():
-                    _LS_ITEM_CACHE[cid] = (now_ls, item)
-                    ann_i = item.get("annotations") or {}
-                    st_i = item.get("state") or {}
-                    t_i = (ann_i.get("title") or "").strip() or (st_i.get("summary") or "").strip()
-                    if t_i:
-                        _CONV_TITLE_CACHE[cid] = t_i
-                new_good: dict[str, dict[str, Any]] = {}
-                if not include_archived:
-                    for old_cid, old_item in _LS_LAST_GOOD_MAP.items():
-                        if old_cid not in ls_map and (old_item.get("annotations") or {}).get("archived"):
-                            new_good[old_cid] = old_item
-                for cid, item in ls_map.items():
-                    new_good[cid] = _compact_ls_item(item, include_run_state=False)
-                _LS_LAST_GOOD_MAP.clear()
-                _LS_LAST_GOOD_MAP.update(new_good)
-                _LS_LAST_GOOD_TS = now_ls
-                _LS_FULL_SYNC_TS = now_ls
-                _LS_HEAD_SYNC_TS = now_ls
-                if include_archived:
-                    _LS_FULL_SYNC_ARCH_TS = now_ls
-            _save_ls_meta_disk_cache(force=False)
+            ls_map = _apply_ls_full_snapshot(ls_items, include_archived=include_archived)
         else:
             # 头部增量合入：保留完整项目分组，并用最新头部实时状态刷新前 N 条活跃会话
+            now_ls = time.time()
             head_map: dict[str, dict[str, Any]] = {}
             for item in ls_items:
                 cid = str(item.get("id") or "").strip()
@@ -2225,6 +2315,8 @@ def list_conversations_with_meta(
                 _LS_LAST_GOOD_TS = now_ls
                 _LS_HEAD_SYNC_TS = now_ls
             _save_ls_meta_disk_cache(force=False)
+            if schedule_bg_full:
+                _trigger_ls_full_sync_async(include_archived=False)
     else:
         with _LS_ITEM_LOCK:
             if _LS_LAST_GOOD_MAP:
