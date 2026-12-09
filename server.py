@@ -2579,11 +2579,118 @@ def get_official_usage_quota(refresh: bool = False) -> dict[str, Any]:
     }
 
 
+_SIDECAR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_SIDECAR_CTRL_LOCK = threading.Lock()
+_SELF_SIDECAR_IDS = {"antigravity-web", Path(__file__).resolve().parent.name}
+
+
+def _resolve_registered_sidecar(sidecar_id: str) -> tuple[str, Path, dict[str, Any]]:
+    """严格白名单解析 ~/.gemini/config/sidecars/<id>/sidecar.json，拒绝路径穿越与符号链接。"""
+    sid = str(sidecar_id or "").strip()
+    if not sid or not _SIDECAR_ID_RE.fullmatch(sid) or ".." in sid:
+        raise ValueError("无效的 Sidecar ID")
+    sc_root = (GEMINI_HOME / "config" / "sidecars").resolve()
+    target_dir = sc_root / sid
+    if not target_dir.exists() or target_dir.is_symlink() or not target_dir.is_dir():
+        raise FileNotFoundError(f"未找到已注册 Sidecar：{sid}")
+    resolved_dir = target_dir.resolve()
+    if resolved_dir.parent != sc_root:
+        raise PermissionError("拒绝访问 Sidecar 目录之外的路径")
+    sj = resolved_dir / "sidecar.json"
+    if not sj.is_file() or sj.is_symlink():
+        raise FileNotFoundError(f"Sidecar 缺少 sidecar.json：{sid}")
+    obj = json.loads(sj.read_text(encoding="utf-8", errors="replace"))
+    if not isinstance(obj, dict):
+        raise ValueError("sidecar.json 格式无效")
+    return sid, resolved_dir, obj
+
+
+def _read_sidecar_log_tail(sid: str, max_lines: int = 60, query: str = "") -> dict[str, Any]:
+    """读取并脱敏指定 Sidecar 的最近日志尾部，可选不区分大小写关键字过滤。"""
+    limit = max(1, min(int(max_lines or 60), 200))
+    kw = str(query or "").strip()[:80].lower()
+    log_path = GEMINI_HOME / "antigravity" / "sidecar_data" / sid / "logs" / "sidecar.log"
+    if not log_path.is_file() or log_path.is_symlink():
+        return {"lines": [], "total": 0, "matched": 0, "mtime": 0.0, "size": 0}
+    try:
+        st = log_path.stat()
+        sz = int(st.st_size)
+        read_cap = 32768
+        with open(log_path, "rb") as f:
+            if sz > read_cap:
+                f.seek(sz - read_cap)
+            chunk = f.read().decode("utf-8", errors="replace")
+        raw_lines = chunk.splitlines()
+        if sz > read_cap and raw_lines:
+            raw_lines = raw_lines[1:]
+        redacted = [_LOG_SECRET_RE.sub(r"\1[REDACTED]", ln)[:280] for ln in raw_lines[-200:]]
+        total = len(redacted)
+        if kw:
+            filtered = [ln for ln in redacted if kw in ln.lower()]
+        else:
+            filtered = redacted
+        return {
+            "lines": filtered[-limit:],
+            "total": total,
+            "matched": len(filtered),
+            "mtime": float(st.st_mtime),
+            "size": sz,
+        }
+    except OSError:
+        return {"lines": [], "total": 0, "matched": 0, "mtime": 0.0, "size": 0}
+
+
+def _read_sidecar_pid_status(sid: str, obj: dict[str, Any]) -> tuple[Optional[bool], Optional[int], bool]:
+    """检查 Sidecar 的 data/server.pid 存活状态与进程身份（exe + ctime），防止误伤复用 PID。"""
+    pid_file = GEMINI_HOME / "antigravity" / "sidecar_data" / sid / "data" / "server.pid"
+    if not pid_file.is_file() or pid_file.is_symlink():
+        return None, None, False
+    try:
+        prec = json.loads(pid_file.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(prec, dict):
+            return None, None, False
+        p_val = int(prec.get("pid") or 0)
+        if p_val <= 4:
+            return False, None, False
+        alive = _is_pid_alive(p_val)
+        if alive is not True:
+            return alive, None, False
+        if p_val in (os.getpid(), os.getppid()):
+            return True, p_val, False
+        exe_name, proc_ctime = _get_process_identity(p_val)
+        expected_exe = Path(str(obj.get("command") or "")).name.lower()
+        exe_ok = (not expected_exe) or (bool(exe_name) and exe_name == expected_exe)
+        rec_ctime = prec.get("ctime")
+        ctime_ok = False
+        if rec_ctime is not None and proc_ctime is not None:
+            try:
+                ctime_ok = abs(float(proc_ctime) - float(rec_ctime)) <= 3.0
+            except (TypeError, ValueError):
+                ctime_ok = False
+        return True, p_val, bool(exe_ok and ctime_ok)
+    except Exception:
+        return None, None, False
+
+
+def _read_config_sidecars_map() -> dict[str, dict[str, Any]]:
+    cfg_p = GEMINI_HOME / "config" / "config.json"
+    if not cfg_p.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+        sc_map = raw.get("sidecars") if isinstance(raw, dict) else None
+        if isinstance(sc_map, dict):
+            return {str(k): v for k, v in sc_map.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
 def list_system_sidecars_and_hooks() -> dict[str, Any]:
-    """只读读取本机 sidecars 与 hooks 配置及脱敏运行日志尾（绝不暴露环境变量值或 token）。"""
+    """读取本机 sidecars（含 config.json 启用态与可控能力）与 hooks 配置及脱敏运行日志尾。"""
     sidecars: list[dict[str, Any]] = []
     sc_root = GEMINI_HOME / "config" / "sidecars"
-    sc_data_root = GEMINI_HOME / "antigravity" / "sidecar_data"
+    sc_cfg_map = _read_config_sidecars_map()
     if sc_root.is_dir():
         try:
             dirs = sorted(sc_root.iterdir(), key=lambda x: x.name.lower())
@@ -2592,8 +2699,11 @@ def list_system_sidecars_and_hooks() -> dict[str, Any]:
         for d in dirs:
             if not d.is_dir() or d.is_symlink():
                 continue
+            sid = d.name
+            if not _SIDECAR_ID_RE.fullmatch(sid):
+                continue
             sj = d / "sidecar.json"
-            if not sj.is_file():
+            if not sj.is_file() or sj.is_symlink():
                 continue
             try:
                 obj = json.loads(sj.read_text(encoding="utf-8", errors="replace"))
@@ -2601,36 +2711,15 @@ def list_system_sidecars_and_hooks() -> dict[str, Any]:
                     continue
             except Exception:
                 continue
-            sid = d.name
             cmd_str = str(obj.get("builtin") or Path(str(obj.get("command") or "")).name or "")
             args_list = obj.get("args") if isinstance(obj.get("args"), list) else []
             env_keys = sorted(str(k) for k in obj["env"].keys())[:20] if isinstance(obj.get("env"), dict) else []
-            log_path = sc_data_root / sid / "logs" / "sidecar.log"
-            log_tail: list[str] = []
-            log_mtime = 0.0
-            if log_path.is_file() and not log_path.is_symlink():
-                try:
-                    st = log_path.stat()
-                    log_mtime = float(st.st_mtime)
-                    sz = st.st_size
-                    with open(log_path, "rb") as f:
-                        if sz > 12288:
-                            f.seek(sz - 12288)
-                        chunk = f.read().decode("utf-8", errors="replace")
-                    lines = chunk.splitlines()[-24:]
-                    log_tail = [_LOG_SECRET_RE.sub(r"\1[REDACTED]", ln)[:240] for ln in lines]
-                except OSError:
-                    pass
-            pid_alive: Optional[bool] = None
-            pid_file = sc_data_root / sid / "data" / "server.pid"
-            if pid_file.is_file():
-                try:
-                    prec = json.loads(pid_file.read_text(encoding="utf-8"))
-                    p_val = int(prec.get("pid") or 0)
-                    if p_val > 0:
-                        pid_alive = _is_pid_alive(p_val)
-                except Exception:
-                    pass
+            log_info = _read_sidecar_log_tail(sid, max_lines=60)
+            pid_alive, pid_val, pid_verified = _read_sidecar_pid_status(sid, obj)
+            cfg_entry = sc_cfg_map.get(sid) or {}
+            enabled = bool(cfg_entry.get("enabled", pid_alive is True))
+            restart_policy = str(obj.get("restart_policy") or "never")[:24]
+            is_self = sid in _SELF_SIDECAR_IDS
             sidecars.append({
                 "id": sid,
                 "display_name": str(obj.get("display_name") or obj.get("displayName") or sid)[:80],
@@ -2638,11 +2727,17 @@ def list_system_sidecars_and_hooks() -> dict[str, Any]:
                 "kind": "schedule" if obj.get("builtin") == "schedule" else ("builtin" if obj.get("builtin") else "command"),
                 "command": cmd_str[:80],
                 "schedule": str(args_list[0])[:64] if obj.get("builtin") == "schedule" and args_list else "",
-                "restart_policy": str(obj.get("restart_policy") or "never")[:24],
+                "restart_policy": restart_policy,
                 "env_keys": env_keys,
+                "enabled": enabled,
+                "is_self": is_self,
+                "can_toggle": not is_self,
+                "can_restart": bool(not is_self and enabled and pid_alive is True and pid_verified and restart_policy != "never"),
+                "pid": pid_val if (pid_alive is True) else None,
                 "alive": pid_alive,
-                "log_mtime": log_mtime,
-                "log_tail": log_tail,
+                "log_mtime": log_info["mtime"],
+                "log_total": log_info["total"],
+                "log_tail": log_info["lines"],
             })
 
     hooks: list[dict[str, Any]] = []
@@ -2673,6 +2768,88 @@ def list_system_sidecars_and_hooks() -> dict[str, Any]:
         except Exception:
             pass
     return {"sidecars": sidecars, "hooks": hooks}
+
+
+def read_sidecar_logs(sidecar_id: str, max_lines: int = 100, query: str = "") -> dict[str, Any]:
+    """按白名单 Sidecar ID 读取脱敏运行日志尾部（支持关键字筛选）。"""
+    sid, _, _ = _resolve_registered_sidecar(sidecar_id)
+    info = _read_sidecar_log_tail(sid, max_lines=max_lines, query=query)
+    info["id"] = sid
+    return info
+
+
+def control_system_sidecar(sidecar_id: str, action: str) -> dict[str, Any]:
+    """受控切换已注册 Sidecar 的启用态或触发常驻进程重启（严格禁止操作当前 Web 控制台自身，绝不改写 sidecar.json）。"""
+    act = str(action or "").strip().lower()
+    if act not in ("enable", "disable", "restart"):
+        raise ValueError("仅支持 enable / disable / restart 操作")
+    sid, _, obj = _resolve_registered_sidecar(sidecar_id)
+    if sid in _SELF_SIDECAR_IDS:
+        raise PermissionError("为防止断开当前 Web 控制台连接，禁止在 Web 端停用或重启自身 Sidecar")
+
+    cfg_p = GEMINI_HOME / "config" / "config.json"
+    with _SIDECAR_CTRL_LOCK:
+        cfg: dict[str, Any] = {}
+        if cfg_p.is_file():
+            raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                cfg = raw
+        sc_map = cfg.get("sidecars")
+        if not isinstance(sc_map, dict):
+            sc_map = {}
+            cfg["sidecars"] = sc_map
+        entry = sc_map.get(sid)
+        if not isinstance(entry, dict):
+            entry = {"schemaVersion": 1}
+            sc_map[sid] = entry
+
+        pid_alive, pid_val, pid_verified = _read_sidecar_pid_status(sid, obj)
+        restart_policy = str(obj.get("restart_policy") or "never")
+        signaled = False
+
+        if act in ("enable", "disable"):
+            want_enabled = act == "enable"
+            entry["enabled"] = want_enabled
+            _atomic_write_json(cfg_p, cfg)
+            if not want_enabled and pid_alive is True and pid_verified and pid_val:
+                try:
+                    os.kill(pid_val, signal.SIGTERM)
+                    signaled = True
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    raise RuntimeError(f"已写入禁用状态，但结束进程失败：{exc}")
+            msg = (
+                "已启用（写入 config.json；若桌面端未自动拉起，可在 sidecar://dashboard 启动）"
+                if want_enabled
+                else (
+                    "已禁用并停止运行中进程"
+                    if signaled
+                    else "已禁用（写入 config.json；若桌面端未即时同步，可在 sidecar://dashboard 刷新）"
+                )
+            )
+            return {"ok": True, "id": sid, "action": act, "enabled": want_enabled, "signaled": signaled, "message": msg}
+
+        if not bool(entry.get("enabled", False)):
+            raise ValueError("该 Sidecar 当前已禁用，请先启用后再重启")
+        if restart_policy == "never":
+            raise ValueError("该 Sidecar 的 restart_policy 为 never，无法由桌面端自动拉起重启")
+        if not (pid_alive is True and pid_verified and pid_val):
+            raise ValueError("未检测到可验证的运行中 PID（定时任务类 Sidecar 无需手动重启）")
+        try:
+            os.kill(pid_val, signal.SIGTERM)
+        except ProcessLookupError:
+            raise ValueError("目标进程已退出，请刷新状态")
+        except OSError as exc:
+            raise RuntimeError(f"重启信号发送失败：{exc}")
+        return {
+            "ok": True,
+            "id": sid,
+            "action": "restart",
+            "enabled": True,
+            "signaled": True,
+            "message": "已向旧进程发送退出信号，桌面端将按 restart_policy 自动拉起",
+        }
 
 
 _PERM_PRESET_MAP = {
@@ -6939,13 +7116,25 @@ class PushManager:
     MAX_SUBS = 16
     POLL_INTERVAL = 3.5
     DEDUP_WINDOW = 25.0
+    DEFAULT_PREFS: dict[str, Any] = {
+        "on_done": True,
+        "on_question": True,
+        "on_error": True,
+        "dnd_enabled": False,
+        "dnd_start": "23:00",
+        "dnd_end": "08:00",
+        "dnd_allow_question": False,
+    }
+    _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
     def __init__(self, data_dir: Path, subject: str, logger: logging.Logger) -> None:
         self._logger = logger
         self._subs_path = data_dir / "push_subscriptions.json"
+        self._prefs_path = data_dir / "push_prefs.json"
         self._vapid_path = data_dir / "vapid_keys.json"
         self._lock = threading.Lock()
         self._subs: dict[str, dict[str, Any]] = {}
+        self._prefs: dict[str, Any] = dict(self.DEFAULT_PREFS)
         self._vapid: Optional[dict[str, Any]] = None
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -6958,6 +7147,7 @@ class PushManager:
             except Exception as exc:
                 self._logger.warning("初始化 VAPID 密钥失败: %s", exc)
         self._load_subs()
+        self._load_prefs()
 
     @property
     def supported(self) -> bool:
@@ -6996,6 +7186,96 @@ class PushManager:
             _write_restricted_text(self._subs_path, json.dumps(items, ensure_ascii=False, indent=2) + "\n")
         except OSError as exc:
             self._logger.warning("写入推送订阅失败: %s", exc)
+
+    def _load_prefs(self) -> None:
+        if not self._prefs_path.exists():
+            return
+        try:
+            raw = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                merged = dict(self.DEFAULT_PREFS)
+                for bk in ("on_done", "on_question", "on_error", "dnd_enabled", "dnd_allow_question"):
+                    if bk in raw and isinstance(raw[bk], bool):
+                        merged[bk] = raw[bk]
+                for tk in ("dnd_start", "dnd_end"):
+                    val = str(raw.get(tk) or "").strip()
+                    if self._HHMM_RE.fullmatch(val):
+                        merged[tk] = val
+                self._prefs = merged
+        except Exception as exc:
+            self._logger.warning("读取推送偏好失败: %s", exc)
+
+    def _save_prefs_locked(self) -> None:
+        try:
+            _write_restricted_text(self._prefs_path, json.dumps(self._prefs, ensure_ascii=False, indent=2) + "\n")
+        except OSError as exc:
+            self._logger.warning("写入推送偏好失败: %s", exc)
+
+    @classmethod
+    def _parse_hhmm(cls, val: str) -> int:
+        m = cls._HHMM_RE.fullmatch(str(val or "").strip())
+        if not m:
+            raise ValueError("时间格式须为 HH:MM（00:00–23:59）")
+        return int(m.group(1)) * 60 + int(m.group(2))
+
+    @classmethod
+    def _is_in_dnd(cls, prefs: dict[str, Any], now_dt: Optional[datetime] = None) -> bool:
+        if not prefs.get("dnd_enabled"):
+            return False
+        cur = now_dt or datetime.now()
+        cur_m = cur.hour * 60 + cur.minute
+        try:
+            start_m = cls._parse_hhmm(str(prefs.get("dnd_start") or "23:00"))
+            end_m = cls._parse_hhmm(str(prefs.get("dnd_end") or "08:00"))
+        except ValueError:
+            return False
+        if start_m == end_m:
+            return True
+        if start_m < end_m:
+            return start_m <= cur_m < end_m
+        return cur_m >= start_m or cur_m < end_m
+
+    def prefs_status(self) -> dict[str, Any]:
+        with self._lock:
+            snap = dict(self._prefs)
+        now_dt = datetime.now()
+        return {
+            "prefs": snap,
+            "dnd_active": self._is_in_dnd(snap, now_dt),
+            "server_time": now_dt.strftime("%H:%M"),
+        }
+
+    def update_prefs(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            raise ValueError("无效的推送偏好载荷")
+        with self._lock:
+            nxt = dict(self._prefs)
+            for bk in ("on_done", "on_question", "on_error", "dnd_enabled", "dnd_allow_question"):
+                if bk in patch:
+                    if not isinstance(patch[bk], bool):
+                        raise ValueError(f"字段 {bk} 必须为布尔值")
+                    nxt[bk] = patch[bk]
+            for tk in ("dnd_start", "dnd_end"):
+                if tk in patch:
+                    val = str(patch[tk] or "").strip()
+                    self._parse_hhmm(val)
+                    nxt[tk] = val
+            self._prefs = nxt
+            self._save_prefs_locked()
+        return self.prefs_status()
+
+    def should_deliver(self, event_kind: str) -> tuple[bool, str]:
+        key_map = {"done": "on_done", "question": "on_question", "error": "on_error"}
+        pref_key = key_map.get(event_kind, "")
+        with self._lock:
+            snap = dict(self._prefs)
+        if pref_key and not snap.get(pref_key, True):
+            return False, f"disabled:{event_kind}"
+        if self._is_in_dnd(snap):
+            if event_kind == "question" and snap.get("dnd_allow_question"):
+                return True, ""
+            return False, "dnd"
+        return True, ""
 
     def count(self) -> int:
         with self._lock:
@@ -7110,17 +7390,21 @@ class PushManager:
         return True
 
     @staticmethod
-    def _extract_alert_state(cid: str) -> tuple[str, str, str]:
-        """返回 (pending_question_id, pending_question_text, latest_assistant_snippet)。"""
+    def _extract_alert_state(cid: str) -> tuple[str, str, str, str, str]:
+        """返回 (pending_question_id, pending_question_text, latest_assistant_snippet, tail_error_id, tail_error_text)。"""
         tpath = resolve_transcript(cid)
         if not tpath:
-            return "", "", ""
+            return "", "", "", "", ""
         raw = _parse_transcript_raw(cid, tpath)
         msgs = raw.get("messages") or []
         pending_qid = ""
         pending_qtxt = ""
         last_reply = ""
+        last_err_id = ""
+        last_err_txt = ""
         for m in reversed(msgs):
+            if m.get("role") == "user":
+                break
             q_card = m.get("question_card")
             if not pending_qid and isinstance(q_card, dict) and not q_card.get("answered"):
                 qs = q_card.get("questions") or []
@@ -7128,13 +7412,15 @@ class PushManager:
                     pending_qid = str(m.get("id") or "")
                     if isinstance(qs[0], dict):
                         pending_qtxt = str(qs[0].get("question") or "").strip()
+            if not last_err_id and m.get("role") == "error":
+                etxt = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
+                last_err_id = str(m.get("id") or "")
+                last_err_txt = etxt or "桌面端任务执行出错，请点击查看详情。"
             if not last_reply and m.get("role") == "assistant" and not m.get("intermediate"):
                 txt = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
                 if txt:
                     last_reply = txt
-            if pending_qid and last_reply:
-                break
-        return pending_qid, pending_qtxt, last_reply
+        return pending_qid, pending_qtxt, last_reply, last_err_id, last_err_txt
 
     def start(self) -> None:
         if not self.supported:
@@ -7173,6 +7459,7 @@ class PushManager:
         def _watch_loop() -> None:
             known_state: dict[str, str] = {}
             known_qids: dict[str, str] = {}
+            known_err_ids: dict[str, str] = {}
             known_sig: dict[str, tuple[int, int]] = {}
             initialized = False
             last_activity_mono = time.monotonic()
@@ -7182,6 +7469,7 @@ class PushManager:
                     initialized = False
                     known_state.clear()
                     known_qids.clear()
+                    known_err_ids.clear()
                     known_sig.clear()
                     self._wake_event.wait(timeout=15.0)
                     self._wake_event.clear()
@@ -7207,9 +7495,11 @@ class PushManager:
                                     known_sig[cid] = (st.st_mtime_ns, st.st_size)
                                 except OSError:
                                     pass
-                            qid, _, _ = self._extract_alert_state(cid)
+                            qid, _, _, eid0, _ = self._extract_alert_state(cid)
                             if qid:
                                 known_qids[cid] = qid
+                            if eid0:
+                                known_err_ids[cid] = eid0
                         initialized = True
                     else:
                         for idx, c in enumerate(convs):
@@ -7242,13 +7532,18 @@ class PushManager:
                             pending_qid = ""
                             pending_qtxt = ""
                             last_reply = ""
+                            tail_err_id = ""
+                            tail_err_txt = ""
                             if sig_changed or (prev_rs == "RUN_STATE_RUNNING" and cur_rs != "RUN_STATE_RUNNING"):
-                                pending_qid, pending_qtxt, last_reply = self._extract_alert_state(cid)
+                                pending_qid, pending_qtxt, last_reply, tail_err_id, tail_err_txt = self._extract_alert_state(cid)
 
                             # 事件 1：出现新的未回答 ask_question 交互提问
                             if pending_qid and known_qids.get(cid) != pending_qid:
                                 known_qids[cid] = pending_qid
-                                if self._should_fire(f"q:{cid}:{pending_qid}"):
+                                allow, reason = self.should_deliver("question")
+                                if not allow:
+                                    self._logger.debug("提问提醒已按偏好跳过 conv=%s reason=%s", cid[:8], reason)
+                                elif self._should_fire(f"q:{cid}:{pending_qid}"):
                                     snippet = (pending_qtxt or "有新的确认问题等待你选择").strip()[:110]
                                     res = self.send_notification(
                                         f"需要你的确认 · {title}",
@@ -7264,9 +7559,38 @@ class PushManager:
                                     )
                                 continue
 
-                            # 事件 2：运行中任务执行完毕（RUNNING -> IDLE 且当前不在等待提问）
-                            if prev_rs == "RUN_STATE_RUNNING" and cur_rs != "RUN_STATE_RUNNING" and not pending_qid:
-                                if self._should_fire(f"done:{cid}"):
+                            # 事件 2：当前轮次出现异常报错或进入错误/失败运行态
+                            is_err_state = prev_rs == "RUN_STATE_RUNNING" and cur_rs in ("RUN_STATE_ERROR", "RUN_STATE_FAILED")
+                            is_new_err_msg = bool(tail_err_id and known_err_ids.get(cid) != tail_err_id)
+                            if is_new_err_msg:
+                                known_err_ids[cid] = tail_err_id
+                            if is_err_state or is_new_err_msg:
+                                allow, reason = self.should_deliver("error")
+                                dedup_key = f"err:{cid}:{tail_err_id or cur_rs}"
+                                if not allow:
+                                    self._logger.debug("异常提醒已按偏好跳过 conv=%s reason=%s", cid[:8], reason)
+                                elif self._should_fire(dedup_key):
+                                    snippet = (tail_err_txt or "桌面端任务执行异常中断，请点击查看详情。").strip()[:110]
+                                    res = self.send_notification(
+                                        f"执行异常 · {title}",
+                                        snippet,
+                                        conv_id=cid,
+                                        tag=f"agy-err-{cid}",
+                                    )
+                                    self._logger.info(
+                                        "已推送异常提醒 conv=%s sent=%s err=%s",
+                                        cid[:8],
+                                        res.get("sent"),
+                                        res.get("error") or "-",
+                                    )
+                                continue
+
+                            # 事件 3：运行中任务执行完毕（RUNNING -> IDLE 且当前不在等待提问/无报错）
+                            if prev_rs == "RUN_STATE_RUNNING" and cur_rs != "RUN_STATE_RUNNING" and not pending_qid and not tail_err_txt:
+                                allow, reason = self.should_deliver("done")
+                                if not allow:
+                                    self._logger.debug("完成提醒已按偏好跳过 conv=%s reason=%s", cid[:8], reason)
+                                elif self._should_fire(f"done:{cid}"):
                                     snippet = (last_reply or "桌面端任务已执行完毕，点击查看详情。").strip()[:110]
                                     res = self.send_notification(
                                         f"任务已完成 · {title}",
@@ -8194,6 +8518,20 @@ def make_handler(
                 self._send_json(200, list_system_sidecars_and_hooks())
                 return
 
+            if path == "/api/system/sidecars/logs":
+                req_sid = (qs.get("id") or [""])[0].strip()
+                req_lines = self._parse_int_qs(qs, "lines", 100)
+                req_q = (qs.get("q") or [""])[0]
+                try:
+                    self._send_json(200, read_sidecar_logs(req_sid, max_lines=req_lines, query=req_q))
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/git/status":
                 req_proj = (qs.get("project_id") or [""])[0].strip()
                 hint_p = (qs.get("path") or [""])[0].strip()
@@ -8233,8 +8571,22 @@ def make_handler(
                 return
 
             if path == "/api/push/config":
+                pstatus = push_mgr.prefs_status() if push_mgr else {
+                    "prefs": dict(PushManager.DEFAULT_PREFS),
+                    "dnd_active": False,
+                    "server_time": datetime.now().strftime("%H:%M"),
+                }
                 if not push_mgr or not push_mgr.supported:
-                    self._send_json(200, {"supported": False, "vapid_public_key": "", "subscribed_count": 0, "engine": "unavailable"})
+                    self._send_json(
+                        200,
+                        {
+                            "supported": False,
+                            "vapid_public_key": "",
+                            "subscribed_count": 0,
+                            "engine": "unavailable",
+                            **pstatus,
+                        },
+                    )
                 else:
                     self._send_json(
                         200,
@@ -8243,8 +8595,18 @@ def make_handler(
                             "vapid_public_key": push_mgr.vapid_public_key,
                             "subscribed_count": push_mgr.count(),
                             "engine": push_mgr.engine_name,
+                            **pstatus,
                         },
                     )
+                return
+
+            if path == "/api/push/prefs":
+                pstatus = push_mgr.prefs_status() if push_mgr else {
+                    "prefs": dict(PushManager.DEFAULT_PREFS),
+                    "dnd_active": False,
+                    "server_time": datetime.now().strftime("%H:%M"),
+                }
+                self._send_json(200, pstatus)
                 return
 
             if path == "/api/fs/list":
@@ -8445,6 +8807,37 @@ def make_handler(
                     target_endpoint=target_ep,
                 )
                 self._send_json(200 if res.get("ok") else 502, res)
+                return
+
+            if path == "/api/push/prefs":
+                if not push_mgr:
+                    self._send_json(503, {"error": "当前服务端未初始化推送管理器"})
+                    return
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024)
+                    updated = push_mgr.update_prefs(body)
+                    self._send_json(200, {"ok": True, **updated})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/system/sidecars/control":
+                try:
+                    body = self._read_json_body(max_bytes=8 * 1024)
+                    req_sid = str(body.get("id") or "").strip()
+                    req_act = str(body.get("action") or "").strip().lower()
+                    res = control_system_sidecar(req_sid, req_act)
+                    self._send_json(200, res)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             # 大文件分片上传：单块写入（512KB/片，支持单片重试、突破 Cloudflare 100s 单请求超时）

@@ -223,6 +223,12 @@
                 </span>
                 <span id="subagents-menu-badge" class="tmi-pill hidden">0</span>
               </button>
+              <button type="button" id="copy-latest-btn" class="top-menu-item hidden">
+                <span class="tmi-left">
+                  <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                  <span>复制最新回复 (MD)</span>
+                </span>
+              </button>
               <button type="button" id="copy-link-btn" class="top-menu-item hidden">
                 <span class="tmi-left">
                   <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
@@ -314,6 +320,17 @@
               <option value="">轮次目录…</option>
             </select>
             <button type="button" id="inconv-close" class="mini-icon-btn" title="关闭 (Esc)" aria-label="关闭">✕</button>
+            <div id="msg-filter-row" class="msg-filter-row" role="tablist" aria-label="按消息类型筛选">
+              <button type="button" class="mf-chip active" data-mfilter="all">全部</button>
+              <button type="button" class="mf-chip" data-mfilter="user">提问 <span class="mf-cnt" data-mfcnt="user">0</span></button>
+              <button type="button" class="mf-chip" data-mfilter="files">含改动 <span class="mf-cnt" data-mfcnt="files">0</span></button>
+              <button type="button" class="mf-chip" data-mfilter="error">报错 <span class="mf-cnt" data-mfcnt="error">0</span></button>
+            </div>
+          </div>
+          <!-- 筛选条收起但仍处于非“全部”筛选态时的轻提示横幅 -->
+          <div id="msg-filter-banner" class="msg-filter-banner hidden">
+            <span id="msg-filter-banner-text">当前筛选</span>
+            <button type="button" id="msg-filter-clear-btn" class="fv-tbtn">显示全部</button>
           </div>
 
           <div class="messages-stage">
@@ -744,11 +761,41 @@
         <div class="push-status-title" id="push-status-title">正在检测通知支持...</div>
         <div class="push-status-desc" id="push-status-desc"></div>
       </div>
-      <ul class="push-feature-list">
-        <li>桌面端会话执行完毕（运行态结束）自动发送摘要提醒</li>
-        <li>遇到交互式提问卡片（<code>ask_question</code>）等待审批时立即通知</li>
-        <li>点击通知直达对应会话；iOS 需在主屏幕独立 PWA（HTTPS）中开启</li>
-      </ul>
+      <div id="push-prefs-section" class="push-prefs-section">
+        <div class="push-prefs-head">
+          <span>通知类型与免打扰</span>
+          <span id="push-dnd-badge" class="push-dnd-badge hidden">免打扰中</span>
+        </div>
+        <div class="push-prefs-card">
+          <label class="push-pref-row">
+            <span class="ppr-text"><strong>任务执行完成</strong><small>运行态结束并产出回复时提醒</small></span>
+            <span class="ios-switch"><input type="checkbox" id="push-pref-done" checked /><span class="ios-switch-track"></span></span>
+          </label>
+          <label class="push-pref-row">
+            <span class="ppr-text"><strong>等待确认提问</strong><small>出现未回答的 <code>ask_question</code> 卡片时提醒</small></span>
+            <span class="ios-switch"><input type="checkbox" id="push-pref-question" checked /><span class="ios-switch-track"></span></span>
+          </label>
+          <label class="push-pref-row">
+            <span class="ppr-text"><strong>任务异常报错</strong><small>当前轮次出现错误或失败状态时提醒</small></span>
+            <span class="ios-switch"><input type="checkbox" id="push-pref-error" checked /><span class="ios-switch-track"></span></span>
+          </label>
+          <label class="push-pref-row">
+            <span class="ppr-text"><strong>免打扰时段</strong><small id="push-server-time-hint">按主机本地时间静音（测试推送不受限制）</small></span>
+            <span class="ios-switch"><input type="checkbox" id="push-pref-dnd" /><span class="ios-switch-track"></span></span>
+          </label>
+          <div id="push-dnd-range" class="push-dnd-range hidden">
+            <div class="pdr-times">
+              <input type="time" id="push-dnd-start" value="23:00" aria-label="免打扰开始时间" />
+              <span class="pdr-sep">至</span>
+              <input type="time" id="push-dnd-end" value="08:00" aria-label="免打扰结束时间" />
+            </div>
+            <label class="perm-sandbox-row pdr-allow-q">
+              <input type="checkbox" id="push-dnd-allow-q" />
+              <span>免打扰期间仍放行 <code>ask_question</code> 确认提醒</span>
+            </label>
+          </div>
+        </div>
+      </div>
       <div class="modal-footer push-footer">
         <button type="button" id="push-test-btn" class="btn-ghost hidden">发送测试推送</button>
         <button type="button" id="push-toggle-btn" class="btn-primary">开启本机推送</button>
@@ -1073,6 +1120,10 @@
         </div>
       </div>
       <div id="ext-panel-sidecars" class="ext-panel hidden">
+        <div class="sc-toolbar">
+          <input id="sc-log-filter" type="search" placeholder="筛选日志关键字（不区分大小写）..." autocomplete="off" />
+          <button type="button" id="sc-autorefresh-btn" class="fv-tbtn" aria-pressed="false" title="每 5 秒自动刷新 Sidecar 状态与日志">自动刷新</button>
+        </div>
         <div id="sidecars-list" class="plugins-list">
           <div class="empty-hint">正在读取 Sidecars 与 Hooks...</div>
         </div>
