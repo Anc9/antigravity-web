@@ -5215,7 +5215,7 @@ def make_handler(
                 except (OSError, PermissionError):
                     self._send_json(404, {"error": "附件不存在"})
                     return
-                if target.parent != up_resolved or not target.is_file() or _is_sensitive_file(target):
+                if target.parent != up_resolved or not target.is_file():
                     self._send_json(404, {"error": "附件不存在"})
                     return
                 dl = (qs.get("download") or ["0"])[0] in ("1", "true")

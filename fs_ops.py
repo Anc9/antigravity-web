@@ -129,6 +129,33 @@ def _get_allowed_fs_roots(extra_shortcuts: str = "") -> list[tuple[str, Path]]:
     return roots
 
 
+def _list_local_drives() -> list[dict[str, Any]]:
+    """快速枚举本机可用磁盘根入口（Windows 仅列本地磁盘/移动盘/内存盘，避免休眠网络盘卡顿）。"""
+    drives: list[dict[str, Any]] = []
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetLogicalDrives.restype = wintypes.DWORD
+        k32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+        k32.GetDriveTypeW.restype = wintypes.UINT
+        mask = int(k32.GetLogicalDrives())
+        for idx in range(26):
+            if not (mask & (1 << idx)):
+                continue
+            letter = chr(ord("A") + idx)
+            root_str = f"{letter}:\\"
+            dtype = int(k32.GetDriveTypeW(root_str))
+            if dtype not in (2, 3, 6):  # REMOVABLE, FIXED, RAMDISK
+                continue
+            label = f"本地磁盘 ({letter}:)" if dtype == 3 else f"磁盘 ({letter}:)"
+            drives.append({"name": label, "path": root_str, "is_dir": True, "size": 0, "mtime": 0.0, "kind": "drive"})
+        return drives
+    drives.append({"name": "根目录 (/)", "path": "/", "is_dir": True, "size": 0, "mtime": 0.0, "kind": "drive"})
+    return drives
+
+
 def _resolve_authorized_path(
     raw_path: str,
     extra_shortcuts: str = "",
@@ -136,7 +163,8 @@ def _resolve_authorized_path(
     must_be_file: bool = False,
     must_be_dir: bool = False,
 ) -> Path:
-    """将请求路径解析为真实规范路径，并严格验证其位于显式授权根目录内且非敏感文件。"""
+    """将已登录用户的本地文件请求解析为真实规范路径（放开本机目录与文件名限制，仅拦截 UNC/设备路径与非法特殊节点）。"""
+    del extra_shortcuts
     s = (raw_path or "").strip()
     if not s or _is_unc_or_device_path(s):
         raise PermissionError("拒绝访问非法路径或网络/设备路径")
@@ -148,36 +176,8 @@ def _resolve_authorized_path(
     except OSError as exc:
         raise ValueError(f"路径不可访问：{exc}")
 
-    roots = _get_allowed_fs_roots(extra_shortcuts)
-    in_root = False
-    for _, root in roots:
-        try:
-            if resolved.is_relative_to(root):
-                in_root = True
-                break
-        except ValueError:
-            continue
-    if not in_root:
-        # 仅放行草稿首轮上传目录内的非敏感普通文件（绝不放行 DATA_DIR 下 sessions/vapid/logs/pid 等文件）
-        try:
-            draft_dir = (_srv.DATA_DIR / "draft_uploads").resolve()
-            if draft_dir.is_dir() and not (_srv.DATA_DIR / "draft_uploads").is_symlink():
-                if resolved.parent == draft_dir and resolved.is_file():
-                    in_root = True
-        except OSError:
-            pass
-    if not in_root:
-        raise PermissionError("目标路径不在已授权的项目目录范围内（如需访问可在 .env 的 WEB_EXTRA_SHORTCUTS 中显式授权）")
-
-    # 限制 brain 内部系统日志不可经文件接口泄露
-    try:
-        brain_resolved = _srv.BRAIN_DIR.resolve()
-        if resolved.is_relative_to(brain_resolved):
-            rel_parts = [p.lower() for p in resolved.relative_to(brain_resolved).parts]
-            if ".system_generated" in rel_parts:
-                raise PermissionError("禁止通过文件接口直接访问内部系统日志目录")
-    except OSError:
-        pass
+    if _is_unc_or_device_path(str(resolved)):
+        raise PermissionError("拒绝访问网络或设备路径")
 
     if must_be_dir and not resolved.is_dir():
         raise ValueError(f"目标不是目录：{s}")
@@ -188,8 +188,6 @@ def _resolve_authorized_path(
             raise FileNotFoundError(f"文件不可访问：{exc}")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("目标不是普通文件")
-        if _is_sensitive_file(resolved):
-            raise PermissionError("出于安全保护，禁止远程读取 .env / 私钥 / 凭据等敏感文件")
 
     return resolved
 
@@ -300,40 +298,45 @@ def build_authorized_files_zip(
 
 
 def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "", sort_by: str = "mtime") -> dict[str, Any]:
-    """只读浏览已授权项目目录，支持按修改时间(mtime)或名称(name)排序，严禁越权遍历。"""
+    """只读浏览本机常用目录、磁盘与任意本地文件夹，支持按修改时间(mtime)或名称(name)排序。"""
     raw = (req_path or "").strip()
     sort_mode = "name" if (sort_by or "").strip().lower() == "name" else "mtime"
-    roots = _get_allowed_fs_roots(extra_shortcuts)
 
     if not raw:
+        roots = _get_allowed_fs_roots(extra_shortcuts)
         shortcuts: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
         brain_key = str(_srv.BRAIN_DIR.resolve()).lower() if _srv.BRAIN_DIR.is_dir() else ""
-        for name, root in roots:
-            rkey = str(root).lower() if os.name == "nt" else str(root)
-            if brain_key and rkey == brain_key:
-                # 会话产物目录仅用于点击会话内链接直达，不在顶层文件浏览器刷屏
-                continue
+
+        def _append_shortcut(label: str, path_obj: Path) -> None:
             try:
-                r_mtime = float(root.stat().st_mtime)
+                if not path_obj.is_dir():
+                    return
+                rp = path_obj.resolve(strict=True)
+            except OSError:
+                return
+            rkey = str(rp).lower() if os.name == "nt" else str(rp)
+            if rkey in seen_keys or (brain_key and rkey == brain_key):
+                return
+            seen_keys.add(rkey)
+            try:
+                r_mtime = float(rp.stat().st_mtime)
             except OSError:
                 r_mtime = 0.0
-            shortcuts.append({"name": name, "path": str(root), "is_dir": True, "size": 0, "mtime": r_mtime, "kind": "shortcut"})
+            shortcuts.append({"name": label, "path": str(rp), "is_dir": True, "size": 0, "mtime": r_mtime, "kind": "shortcut"})
+
+        for name, root in roots:
+            _append_shortcut(name, root)
+        home = Path.home()
+        for label, sub in (("桌面", home / "Desktop"), ("下载", home / "Downloads"), ("文档", home / "Documents"), ("用户主目录", home)):
+            _append_shortcut(label, sub)
+        shortcuts.extend(_list_local_drives())
         return {"path": "", "parent": "", "entries": shortcuts, "sort": sort_mode}
 
     target = _resolve_authorized_path(raw, extra_shortcuts, must_be_dir=True)
+    parent = str(target.parent) if target.parent != target else ""
 
-    # 仅当父目录也在授权根内时提供 parent，到达授权根顶部后返回 "" 回到快捷入口首页
-    parent = ""
-    if target.parent != target:
-        for _, root in roots:
-            try:
-                if target.parent.is_relative_to(root):
-                    parent = str(target.parent)
-                    break
-            except ValueError:
-                continue
-
-    skip_names = {".git", "__pycache__", "node_modules", "$recycle.bin", "system volume information", ".system_generated"}
+    skip_names = {"$recycle.bin", "system volume information"}
     entries: list[dict[str, Any]] = []
     try:
         for child in target.iterdir():
@@ -343,16 +346,13 @@ def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "", sort_by
                 child_resolved = child.resolve(strict=True)
             except OSError:
                 continue
-            # 拦截指向授权根之外的符号链接/联接点
-            if not any(child_resolved.is_relative_to(root) for _, root in roots):
+            if _is_unc_or_device_path(str(child_resolved)):
                 continue
             try:
                 st = child_resolved.stat()
             except OSError:
                 continue
             is_dir = stat.S_ISDIR(st.st_mode)
-            if not is_dir and _is_sensitive_file(child_resolved):
-                continue
             entries.append(
                 {
                     "name": child.name,
@@ -371,7 +371,7 @@ def list_local_filesystem(req_path: str = "", extra_shortcuts: str = "", sort_by
         entries.sort(key=lambda x: (-float(x["mtime"]), x["name"].lower()))
     else:
         entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
-    return {"path": str(target), "parent": parent, "entries": entries[:200], "total": len(entries), "sort": sort_mode}
+    return {"path": str(target), "parent": parent, "entries": entries[:500], "total": len(entries), "sort": sort_mode}
 
 
 _SENSITIVE_NAMES = {
@@ -942,8 +942,6 @@ def search_authorized_files(
                             continue
                     scanned += 1
                     full_p = Path(ent.path)
-                    if not is_dir and _is_sensitive_file(full_p):
-                        continue
                     try:
                         rel = full_p.relative_to(r_root).as_posix()
                     except ValueError:

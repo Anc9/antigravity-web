@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from fs_ops import _is_sensitive_file, _parse_path_and_lines, _resolve_authorized_path
+from fs_ops import _parse_path_and_lines, _resolve_authorized_path
 from proc_guard import _get_process_identity, _is_pid_alive
 
 _srv: Any = None
@@ -1134,8 +1134,6 @@ def get_project_git_status(project_id: str = "", hint_path: str = "", extra_shor
         if not rel or rel.startswith("/") or ".." in Path(rel).parts:
             continue
         abs_p = repo_root / rel
-        if _is_sensitive_file(abs_p):
-            continue
         untracked = xy == "??"
         staged = (xy[0] not in (" ", "?"))
         code = "?" if untracked else (xy[1] if xy[1] != " " else xy[0])
@@ -1223,8 +1221,6 @@ def _safe_repo_rel_file(repo_root: Path, raw_file: str) -> tuple[str, Path]:
         if not abs_resolved.is_relative_to(repo_root):
             raise PermissionError("文件越出 Git 仓库根目录")
         rel = abs_resolved.relative_to(repo_root).as_posix()
-    if _is_sensitive_file(abs_resolved):
-        raise PermissionError("出于安全保护，禁止查看或操作敏感文件")
     return rel, abs_resolved
 
 
