@@ -17,21 +17,33 @@ if ! "${PYTHON_BIN}" -c 'import sys; assert sys.version_info >= (3, 10)' 2>/dev/
   exit 1
 fi
 
+PY_FILES=(
+  "server.py"
+  "fs_ops.py"
+  "workbench.py"
+  "push_service.py"
+  "proc_guard.py"
+  "webpush.py"
+  "ask_question_hook.py"
+)
+
 # 暂存升级避免中途失败留下半安装状态
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 mkdir -p "${STAGE_DIR}/static"
-cp -f "${REPO_DIR}/server.py" "${STAGE_DIR}/server.py"
-cp -f "${REPO_DIR}/webpush.py" "${STAGE_DIR}/webpush.py"
-cp -f "${REPO_DIR}/ask_question_hook.py" "${STAGE_DIR}/ask_question_hook.py"
+STAGE_PY_FILES=()
+for f in "${PY_FILES[@]}"; do
+  cp -f "${REPO_DIR}/${f}" "${STAGE_DIR}/${f}"
+  STAGE_PY_FILES+=("${STAGE_DIR}/${f}")
+done
 cp -f "${REPO_DIR}/.env.example" "${STAGE_DIR}/.env.example"
 cp -Rf "${REPO_DIR}/static/." "${STAGE_DIR}/static/"
-"${PYTHON_BIN}" -m py_compile "${STAGE_DIR}/server.py" "${STAGE_DIR}/webpush.py" "${STAGE_DIR}/ask_question_hook.py"
+"${PYTHON_BIN}" -m py_compile "${STAGE_PY_FILES[@]}"
 
 mkdir -p "${TARGET_DIR}/static"
-cp -f "${STAGE_DIR}/server.py" "${TARGET_DIR}/server.py"
-cp -f "${STAGE_DIR}/webpush.py" "${TARGET_DIR}/webpush.py"
-cp -f "${STAGE_DIR}/ask_question_hook.py" "${TARGET_DIR}/ask_question_hook.py"
+for f in "${PY_FILES[@]}"; do
+  cp -f "${STAGE_DIR}/${f}" "${TARGET_DIR}/${f}"
+done
 cp -f "${STAGE_DIR}/.env.example" "${TARGET_DIR}/.env.example"
 cp -Rf "${STAGE_DIR}/static/." "${TARGET_DIR}/static/"
 

@@ -16,6 +16,9 @@
   <style>html,body{background:#ffffff;color-scheme:light}@media(prefers-color-scheme:dark){html:not([data-theme="light"]),html:not([data-theme="light"]) body{background:#13161e;color-scheme:dark}}html[data-theme="dark"],html[data-theme="dark"] body{background:#13161e;color-scheme:dark}html[data-theme="light"],html[data-theme="light"] body{background:#ffffff;color-scheme:light}</style>
   <script>(function(){try{var t=localStorage.getItem("agy_theme");var isManual=t==="light"||t==="dark";if(isManual){var c=t==="dark"?"#13161e":"#ffffff";document.documentElement.setAttribute("data-theme",t);var ms=document.querySelectorAll('meta[name="theme-color"]');for(var i=0;i<ms.length;i++){ms[i].removeAttribute("media");ms[i].setAttribute("content",c);}}else{document.documentElement.removeAttribute("data-theme");}}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style-native.css" />
+  <link rel="stylesheet" href="/static/style-workbench.css" />
+  <link rel="stylesheet" href="/static/style-mobile.css" />
 </head>
 <body>
   <!-- 顶部轻提示 Toast（毛砂胶囊 + 状态图标 + 丝滑淡入淡出） -->
@@ -1205,6 +1208,10 @@
   </div>
 
   <script src="/static/qr.js"></script>
+  <script src="/static/app-markdown.js"></script>
+  <script src="/static/app-viewer.js"></script>
+  <script src="/static/app-workbench.js"></script>
+  <script src="/static/app-push.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
