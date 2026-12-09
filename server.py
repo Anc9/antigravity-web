@@ -830,6 +830,15 @@ def _resolve_authorized_path(
         except ValueError:
             continue
     if not in_root:
+        # 仅放行草稿首轮上传目录内的非敏感普通文件（绝不放行 DATA_DIR 下 sessions/vapid/logs/pid 等文件）
+        try:
+            draft_dir = (DATA_DIR / "draft_uploads").resolve()
+            if draft_dir.is_dir() and not (DATA_DIR / "draft_uploads").is_symlink():
+                if resolved.parent == draft_dir and resolved.is_file():
+                    in_root = True
+        except OSError:
+            pass
+    if not in_root:
         raise PermissionError("目标路径不在已授权的项目目录范围内（如需访问可在 .env 的 WEB_EXTRA_SHORTCUTS 中显式授权）")
 
     # 限制 brain 内部系统日志不可经文件接口泄露
@@ -1516,16 +1525,169 @@ def _gunzip_limited(data: bytes, max_bytes: int) -> bytes:
     return bytes(out)
 
 
-def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[str, Any]:
-    """将原生字节流安全、独占且原子地写入真实会话的 `.user_uploaded/` 目录。"""
-    if not UUID_RE.match(conv_id):
-        raise ValueError("非法会话 ID")
+_SEARCH_SKIP_DIRS = {
+    ".git", ".svn", ".hg", "node_modules", "__pycache__", ".venv", "venv",
+    "dist", "build", ".next", ".nuxt", ".cache", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".idea", ".vs", "target", "out", ".system_generated", "coverage",
+}
+
+
+def search_authorized_files(
+    query: str = "",
+    *,
+    project_id: str = "",
+    extra_shortcuts: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    """为输入框 `@` 文件提及提供有界、零越界、低开销的本地文件与目录模糊搜索。"""
+    q_raw = (query or "").strip().replace("\\", "/")
+    q_low = q_raw.lower()
+    cap = max(1, min(int(limit or 20), 40))
+
+    roots: list[tuple[str, Path]] = []
+    scope_label = "已授权目录"
+    pid = (project_id or "").strip()
+    if pid and pid != "outside-of-project":
+        for proj in load_projects():
+            if proj.get("id") == pid and proj.get("folder"):
+                try:
+                    resolved = _resolve_authorized_path(str(proj["folder"]), extra_shortcuts, must_be_dir=True)
+                    roots = [(str(proj.get("name") or resolved.name), resolved)]
+                    scope_label = str(proj.get("name") or resolved.name)
+                except Exception:
+                    roots = []
+                break
+
+    single_project = bool(roots)
+    if not roots:
+        brain_resolved: Optional[Path] = None
+        try:
+            brain_resolved = BRAIN_DIR.resolve()
+        except OSError:
+            brain_resolved = None
+        for label, rpath in _get_allowed_fs_roots(extra_shortcuts):
+            if brain_resolved is not None and rpath == brain_resolved:
+                continue
+            roots.append((label, rpath))
+            if len(roots) >= 6:
+                break
+
+    if not roots:
+        return {"items": [], "scope": scope_label, "truncated": False}
+
+    max_depth = 4 if single_project else 2
+    max_scanned = 1800 if q_low else 260
+    deadline = time.monotonic() + 0.25
+    scanned = 0
+    truncated = False
+    candidates: list[tuple[tuple[int, int, float, str], dict[str, Any]]] = []
+    seen_paths: set[str] = set()
+
+    queue: list[tuple[str, Path, Path, int]] = [(lbl, rp, rp, 0) for lbl, rp in roots]
+    qi = 0
+    while qi < len(queue):
+        if time.monotonic() > deadline or scanned >= max_scanned:
+            truncated = True
+            break
+        r_label, r_root, cur_dir, depth = queue[qi]
+        qi += 1
+        try:
+            with os.scandir(cur_dir) as it:
+                for ent in it:
+                    if scanned >= max_scanned or time.monotonic() > deadline:
+                        truncated = True
+                        break
+                    name = ent.name
+                    if not name or name in (".", ".."):
+                        continue
+                    name_low = name.lower()
+                    try:
+                        if ent.is_symlink():
+                            continue
+                        is_dir = ent.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if name_low in _SEARCH_SKIP_DIRS:
+                            continue
+                        if name.startswith(".") and not q_low.startswith("."):
+                            continue
+                    scanned += 1
+                    full_p = Path(ent.path)
+                    if not is_dir and _is_sensitive_file(full_p):
+                        continue
+                    try:
+                        rel = full_p.relative_to(r_root).as_posix()
+                    except ValueError:
+                        rel = name
+                    rel_low = rel.lower()
+                    dedup_key = str(full_p).lower() if os.name == "nt" else str(full_p)
+                    if dedup_key in seen_paths:
+                        continue
+
+                    matched = False
+                    score = 50
+                    if not q_low:
+                        # 空查询仅展示顶层项，敲 `@` 秒出当前项目结构
+                        if depth == 0:
+                            matched = True
+                            score = 0 if is_dir else 1
+                    else:
+                        if name_low == q_low:
+                            matched, score = True, 0
+                        elif name_low.startswith(q_low):
+                            matched, score = True, 1
+                        elif q_low in name_low:
+                            matched, score = True, 2
+                        elif q_low in rel_low:
+                            matched, score = True, 3
+                        else:
+                            # 支持以 `/` 或空格分隔的多词子串匹配
+                            parts = [t for t in re.split(r"[\s/]+", q_low) if t]
+                            if len(parts) > 1 and all(t in rel_low for t in parts):
+                                matched, score = True, 4
+
+                    if matched:
+                        seen_paths.add(dedup_key)
+                        mtime = 0.0
+                        size = 0
+                        try:
+                            st = ent.stat(follow_symlinks=False)
+                            mtime = float(st.st_mtime)
+                            size = 0 if is_dir else int(st.st_size)
+                        except OSError:
+                            pass
+                        disp_rel = rel if single_project else f"{r_label}/{rel}"
+                        candidates.append((
+                            (score, depth, -mtime if not q_low else 0.0, disp_rel.lower()),
+                            {
+                                "name": name,
+                                "rel": disp_rel,
+                                "path": str(full_p).replace("\\", "/"),
+                                "is_dir": is_dir,
+                                "size": size,
+                            },
+                        ))
+
+                    if is_dir and q_low and depth + 1 < max_depth:
+                        queue.append((r_label, r_root, full_p, depth + 1))
+        except OSError:
+            continue
+
+    candidates.sort(key=lambda x: x[0])
+    return {
+        "items": [item for _, item in candidates[:cap]],
+        "scope": scope_label,
+        "truncated": truncated,
+    }
+
+
+def _write_uploaded_bytes_to_dir(up_resolved: Path, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+    """将原生字节流独占且原子地写入目标受限上传目录。"""
     if not raw_bytes:
         raise ValueError("文件内容为空")
     if len(raw_bytes) > MAX_UPLOAD_FILE_BYTES:
         raise ValueError(f"单个文件不能超过 {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB")
-
-    up_resolved = _resolve_conv_upload_dir(conv_id)
     _check_conv_upload_quota(up_resolved, len(raw_bytes))
     safe_name = _sanitize_upload_name(filename)
     ts_ms = int(time.time() * 1000)
@@ -1534,7 +1696,6 @@ def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[s
     dest = up_resolved / final_name
     tmp_path = up_resolved / f".tmp_{secrets.token_hex(8)}"
 
-    # 独占创建临时文件写入后原子替换
     fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -1556,6 +1717,48 @@ def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[s
         "size": len(raw_bytes),
         "is_image": is_img,
     }
+
+
+def _resolve_draft_upload_dir() -> Path:
+    """获取新建会话草稿态临时上传目录，并顺手清理超 7 天的旧草稿附件。"""
+    data_root = DATA_DIR.resolve()
+    up_dir = DATA_DIR / "draft_uploads"
+    if up_dir.exists() and up_dir.is_symlink():
+        raise PermissionError("草稿上传目录存在非法符号链接")
+    up_dir.mkdir(parents=True, exist_ok=True)
+    up_resolved = up_dir.resolve(strict=True)
+    if not up_resolved.is_relative_to(data_root):
+        raise PermissionError("草稿上传目录路径越界")
+    cutoff = time.time() - 7 * 24 * 3600
+    try:
+        checked = 0
+        with os.scandir(up_resolved) as it:
+            for ent in it:
+                checked += 1
+                if checked > 120:
+                    break
+                try:
+                    if ent.is_file(follow_symlinks=False) and ent.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.unlink(ent.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return up_resolved
+
+
+def save_draft_uploaded_bytes(filename: str, raw_bytes: bytes) -> dict[str, Any]:
+    """保存新建会话草稿态的首轮附件，供主画布直接创建会话时随首条消息引用。"""
+    up_resolved = _resolve_draft_upload_dir()
+    return _write_uploaded_bytes_to_dir(up_resolved, filename, raw_bytes)
+
+
+def save_uploaded_bytes(conv_id: str, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+    """将原生字节流安全、独占且原子地写入真实会话的 `.user_uploaded/` 目录。"""
+    if not UUID_RE.match(conv_id):
+        raise ValueError("非法会话 ID")
+    up_resolved = _resolve_conv_upload_dir(conv_id)
+    return _write_uploaded_bytes_to_dir(up_resolved, filename, raw_bytes)
 
 
 def save_uploaded_file(conv_id: str, filename: str, data_b64: str) -> dict[str, Any]:
@@ -1862,6 +2065,1193 @@ def _parse_skill_frontmatter(skill_md: Path) -> Optional[dict[str, Any]]:
         "description": desc or f"调用技能 /{name}",
         "skill_path": str(skill_md.resolve()).replace("\\", "/"),
     }
+
+
+_HOST_META_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+_PLUGINS_CACHE: tuple[float, list[dict[str, Any]]] = (0.0, [])
+
+
+def _read_host_ui_meta() -> dict[str, Any]:
+    """脱敏读取 config.json 中用于原生 UI 展示的只读状态（主机名、权限预设档位、终端沙盒开关）。"""
+    global _HOST_META_CACHE
+    now = time.time()
+    if _HOST_META_CACHE[1] and (now - _HOST_META_CACHE[0]) < 20.0:
+        return dict(_HOST_META_CACHE[1])
+
+    sys_host = socket.gethostname()
+    remote_host = ""
+    preset_key = "auto"
+    preset_label = "Auto"
+    sandbox_on = False
+    greeting_name = ""
+
+    cfg_p = GEMINI_HOME / "config" / "config.json"
+    try:
+        if cfg_p.is_file():
+            obj = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+            us = obj.get("userSettings") if isinstance(obj, dict) else None
+            if isinstance(us, dict):
+                rh = str(us.get("remoteControlHostname") or "").strip()
+                if rh and len(rh) <= 80:
+                    remote_host = rh
+                raw_preset = str(us.get("permissionPreset") or "").strip().upper()
+                if "TURBO" in raw_preset:
+                    preset_key, preset_label = "turbo", "Turbo"
+                elif "PLAN" in raw_preset:
+                    preset_key, preset_label = "plan", "Plan"
+                elif "ACCEPT_EDITS" in raw_preset or "EDIT" in raw_preset:
+                    preset_key, preset_label = "accept-edits", "Accept Edits"
+                elif "ASK" in raw_preset or "STRICT" in raw_preset or "MANUAL" in raw_preset:
+                    preset_key, preset_label = "ask", "Ask"
+                elif "AUTO" in raw_preset:
+                    preset_key, preset_label = "auto", "Auto"
+                elif raw_preset:
+                    short = raw_preset.replace("AGENT_PERMISSION_PRESET_", "").replace("_", " ").title()
+                    preset_key, preset_label = short.lower(), short[:24]
+                sandbox_on = bool(us.get("enableTerminalSandbox", False))
+    except Exception:
+        pass
+
+    env_user = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
+    if remote_host and "-" in remote_host:
+        lead = remote_host.split("-", 1)[0].strip()
+        if lead and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{1,23}", lead):
+            greeting_name = lead
+    if not greeting_name and env_user and not env_user.isdigit() and len(env_user) <= 24:
+        greeting_name = env_user
+
+    meta = {
+        "hostname": remote_host or sys_host,
+        "system_hostname": sys_host,
+        "remote_hostname": remote_host,
+        "permission_preset": preset_key,
+        "permission_label": preset_label,
+        "terminal_sandbox": sandbox_on,
+        "greeting_name": greeting_name,
+    }
+    _HOST_META_CACHE = (now, meta)
+    return dict(meta)
+
+
+def list_installed_plugins(force: bool = False) -> list[dict[str, Any]]:
+    """只读扫描 ~/.gemini/config/plugins 下的已安装插件元数据与技能列表（绝不读取 auth/凭据）。"""
+    global _PLUGINS_CACHE
+    now = time.time()
+    if not force and _PLUGINS_CACHE[1] and (now - _PLUGINS_CACHE[0]) < 30.0:
+        return list(_PLUGINS_CACHE[1])
+
+    cfg_map: dict[str, dict[str, Any]] = {}
+    cfg_p = GEMINI_HOME / "config" / "config.json"
+    try:
+        if cfg_p.is_file():
+            obj = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+            plugs = obj.get("plugins") if isinstance(obj, dict) else None
+            if isinstance(plugs, dict):
+                for k, v in plugs.items():
+                    if isinstance(v, dict):
+                        cfg_map[str(k).strip().lower()] = v
+    except Exception:
+        pass
+
+    plugs_root = GEMINI_HOME / "config" / "plugins"
+    out: list[dict[str, Any]] = []
+    if plugs_root.is_dir():
+        try:
+            dirs = sorted(plugs_root.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            dirs = []
+        for pdir in dirs:
+            if not pdir.is_dir() or pdir.is_symlink() or pdir.name.startswith("."):
+                continue
+            pid = pdir.name
+            pcfg = cfg_map.get(pid.lower()) or {}
+            enabled = pcfg.get("enabled") is not False
+            inst = pcfg.get("installedFrom") if isinstance(pcfg.get("installedFrom"), dict) else {}
+
+            meta_obj: dict[str, Any] = {}
+            pj = pdir / "plugin.json"
+            if pj.is_file():
+                try:
+                    raw = json.loads(pj.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw, dict):
+                        meta_obj = raw
+                except Exception:
+                    meta_obj = {}
+
+            display_name = str(
+                meta_obj.get("displayName") or meta_obj.get("display_name") or meta_obj.get("name") or pid
+            ).strip()
+            version = str(meta_obj.get("version") or inst.get("version") or "").strip()
+            desc = str(meta_obj.get("description") or "").strip()
+            marketplace = str(inst.get("marketplace") or "").strip()
+
+            skills: list[dict[str, str]] = []
+            sdir = pdir / "skills"
+            if sdir.is_dir():
+                try:
+                    for schild in sorted(sdir.iterdir(), key=lambda x: x.name.lower()):
+                        if not schild.is_dir():
+                            continue
+                        smd = schild / "SKILL.md"
+                        if not smd.is_file():
+                            continue
+                        parsed = _parse_skill_frontmatter(smd)
+                        if parsed:
+                            skills.append({
+                                "name": str(parsed.get("name") or schild.name),
+                                "description": str(parsed.get("description") or "")[:160],
+                            })
+                except OSError:
+                    pass
+
+            has_mcp = (pdir / "mcp.json").is_file() or (pdir / "mcp_config.json").is_file()
+            has_hooks = (pdir / "hooks.json").is_file()
+            has_sidecars = (pdir / "sidecars").is_dir()
+            has_rules = (pdir / "rules").is_dir()
+
+            out.append({
+                "id": pid,
+                "name": display_name,
+                "version": version[:32],
+                "description": desc[:260],
+                "marketplace": marketplace[:64],
+                "enabled": enabled,
+                "skills": skills,
+                "skill_count": len(skills),
+                "has_mcp": has_mcp,
+                "has_hooks": has_hooks,
+                "has_sidecars": has_sidecars,
+                "has_rules": has_rules,
+            })
+
+    out.sort(key=lambda x: (not x["enabled"], x["name"].lower()))
+    _PLUGINS_CACHE = (now, out)
+    return list(out)
+
+
+_OFFICIAL_USAGE_LOCK = threading.Lock()
+_OFFICIAL_USAGE_DISK = DATA_DIR / "official_usage_cache.json"
+_OFFICIAL_USAGE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None, "error": "", "loading": False}
+_DISK_USAGE_LOCK = threading.Lock()
+_DISK_USAGE_CACHE: tuple[float, Optional[dict[str, Any]]] = (0.0, None)
+_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_SAFE_SUBPROC_BLOCK_PREFIXES = ("ANTIGRAVITY_", "WEB_ACCESS_", "CLOUDFLARE_TUNNEL_")
+_LOG_SECRET_RE = re.compile(r"(--token\s+|Bearer\s+|eyJ[A-Za-z0-9_-]{16,})[^\s\"']*")
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    """原子写入 UTF-8 JSON 文件，保留目录并防止中途崩溃损坏配置文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    text = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _clean_subproc_env() -> dict[str, str]:
+    return {
+        k: v for k, v in os.environ.items()
+        if not any(k.startswith(p) for p in _SAFE_SUBPROC_BLOCK_PREFIXES)
+    }
+
+
+def _invalidate_slash_cache() -> None:
+    with _SLASH_CACHE_LOCK:
+        _SLASH_CACHE.clear()
+
+
+def toggle_installed_plugin(plugin_id: str, enabled: bool, logger: Optional[logging.Logger] = None) -> dict[str, Any]:
+    """启用或禁用已安装插件：优先调用官方 `agy plugin enable/disable`，缺失 CLI 时原子更新 config.json。"""
+    global _PLUGINS_CACHE
+    pid = (plugin_id or "").strip()
+    if not pid or not _PLUGIN_ID_RE.match(pid):
+        raise ValueError("非法插件名称")
+    plugs_root = (GEMINI_HOME / "config" / "plugins").resolve()
+    target_dir = GEMINI_HOME / "config" / "plugins" / pid
+    if not target_dir.is_dir() or target_dir.is_symlink():
+        raise FileNotFoundError(f"未找到插件：{pid}")
+    if not target_dir.resolve().is_relative_to(plugs_root):
+        raise PermissionError("非法插件路径")
+
+    via = "config"
+    agy_bin = _discover_agy_binary()
+    if agy_bin:
+        action = "enable" if enabled else "disable"
+        try:
+            proc = subprocess.run(
+                [agy_bin, "plugin", action, pid],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                env=_clean_subproc_env(),
+            )
+            if proc.returncode == 0:
+                via = "agy-cli"
+            else:
+                err_txt = (proc.stderr or proc.stdout or "").strip()
+                if logger:
+                    logger.warning("agy plugin %s %s 返回 %d: %s，回退 config.json", action, pid, proc.returncode, err_txt[:200])
+        except Exception as exc:
+            if logger:
+                logger.warning("调用 agy plugin 异常: %s，回退 config.json", exc)
+
+    if via == "config":
+        cfg_p = GEMINI_HOME / "config" / "config.json"
+        obj: dict[str, Any] = {}
+        if cfg_p.is_file():
+            raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                obj = raw
+        plugs = obj.get("plugins")
+        if not isinstance(plugs, dict):
+            plugs = {}
+            obj["plugins"] = plugs
+        entry = plugs.get(pid)
+        if not isinstance(entry, dict):
+            entry = {}
+            plugs[pid] = entry
+        entry["enabled"] = bool(enabled)
+        _atomic_write_json(cfg_p, obj)
+
+    _PLUGINS_CACHE = (0.0, [])
+    _invalidate_slash_cache()
+    if logger:
+        logger.info("插件状态已更新 id=%s enabled=%s via=%s", pid, enabled, via)
+    return {"id": pid, "enabled": bool(enabled), "via": via, "plugins": list_installed_plugins(force=True)}
+
+
+def _sanitize_mcp_server_entry(
+    name: str,
+    cfg: dict[str, Any],
+    *,
+    source: str,
+    plugin_id: str = "",
+    editable: bool = False,
+) -> dict[str, Any]:
+    cmd = str(cfg.get("command") or "").strip()
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    url = str(cfg.get("serverUrl") or cfg.get("url") or cfg.get("httpUrl") or "").strip()
+    transport = "http" if url else ("stdio" if cmd else str(cfg.get("type") or "unknown"))
+    disabled = bool(cfg.get("disabled", False) or cfg.get("enabled") is False)
+    env_keys = sorted(str(k) for k in cfg["env"].keys())[:20] if isinstance(cfg.get("env"), dict) else []
+    header_keys = sorted(str(k) for k in cfg["headers"].keys())[:20] if isinstance(cfg.get("headers"), dict) else []
+    safe_args = [str(a)[:100] for a in args[:8] if not _LOG_SECRET_RE.search(str(a))]
+    target_desc = url.split("?", 1)[0][:120] if url else (f"{Path(cmd).name} {' '.join(safe_args)}".strip()[:140] if cmd else "")
+    return {
+        "name": name[:80],
+        "transport": transport,
+        "target": target_desc,
+        "enabled": not disabled,
+        "source": source,
+        "plugin_id": plugin_id,
+        "editable": editable,
+        "env_keys": env_keys,
+        "header_keys": header_keys,
+    }
+
+
+def list_mcp_servers() -> list[dict[str, Any]]:
+    """合并读取全局 mcp_config.json（可开关）与已安装插件内 MCP 声明（只读，绝不泄露 env/headers 值）。"""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    global_p = GEMINI_HOME / "config" / "mcp_config.json"
+    if global_p.is_file():
+        try:
+            raw = json.loads(global_p.read_text(encoding="utf-8", errors="replace"))
+            servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+            if isinstance(servers, dict):
+                for sname, scfg in sorted(servers.items(), key=lambda kv: str(kv[0]).lower()):
+                    if isinstance(scfg, dict):
+                        out.append(_sanitize_mcp_server_entry(str(sname), scfg, source="user", editable=True))
+                        seen.add(("user", str(sname).lower()))
+        except Exception:
+            pass
+
+    disabled_plugs = _get_disabled_plugins()
+    plugs_root = GEMINI_HOME / "config" / "plugins"
+    if plugs_root.is_dir():
+        try:
+            pdirs = sorted(plugs_root.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            pdirs = []
+        for pdir in pdirs:
+            if not pdir.is_dir() or pdir.is_symlink():
+                continue
+            pid = pdir.name
+            p_enabled = pid.lower() not in disabled_plugs
+            for fname in ("mcp_config.json", "mcp.json"):
+                mp = pdir / fname
+                if not mp.is_file():
+                    continue
+                try:
+                    raw = json.loads(mp.read_text(encoding="utf-8", errors="replace"))
+                    servers = raw.get("mcpServers") if isinstance(raw, dict) else None
+                    if not isinstance(servers, dict) and isinstance(raw, dict) and any(
+                        isinstance(v, dict) and (v.get("command") or v.get("url") or v.get("serverUrl"))
+                        for v in raw.values()
+                    ):
+                        servers = raw
+                    if isinstance(servers, dict):
+                        for sname, scfg in sorted(servers.items(), key=lambda kv: str(kv[0]).lower()):
+                            if not isinstance(scfg, dict):
+                                continue
+                            key = (pid.lower(), str(sname).lower())
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            item = _sanitize_mcp_server_entry(
+                                str(sname), scfg, source="plugin", plugin_id=pid, editable=False
+                            )
+                            if not p_enabled:
+                                item["enabled"] = False
+                            out.append(item)
+                except Exception:
+                    continue
+    return out
+
+
+def toggle_mcp_server(name: str, enabled: bool, logger: Optional[logging.Logger] = None) -> dict[str, Any]:
+    """启用/禁用全局 mcp_config.json 中的 MCP 服务器（优先调用 `agy mcp enable/disable`）。"""
+    sname = (name or "").strip()
+    if not sname or len(sname) > 80 or any(ch in sname for ch in "\r\n\t\x00"):
+        raise ValueError("非法 MCP 服务器名称")
+
+    global_p = GEMINI_HOME / "config" / "mcp_config.json"
+    raw_obj: dict[str, Any] = {}
+    if global_p.is_file():
+        loaded = json.loads(global_p.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(loaded, dict):
+            raw_obj = loaded
+    servers = raw_obj.get("mcpServers")
+    if not isinstance(servers, dict) or sname not in servers:
+        raise FileNotFoundError(f"全局 mcp_config.json 中未找到 MCP 服务器：{sname}（插件内置 MCP 请直接开关对应插件）")
+
+    via = "config"
+    agy_bin = _discover_agy_binary()
+    if agy_bin:
+        action = "enable" if enabled else "disable"
+        try:
+            proc = subprocess.run(
+                [agy_bin, "mcp", action, sname],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                env=_clean_subproc_env(),
+            )
+            if proc.returncode == 0:
+                via = "agy-cli"
+        except Exception:
+            pass
+
+    if via == "config":
+        scfg = servers.get(sname)
+        if isinstance(scfg, dict):
+            scfg["disabled"] = not bool(enabled)
+            _atomic_write_json(global_p, raw_obj)
+
+    if logger:
+        logger.info("MCP 状态已更新 name=%s enabled=%s via=%s", sname, enabled, via)
+    return {"name": sname, "enabled": bool(enabled), "via": via, "servers": list_mcp_servers()}
+
+
+def _refresh_official_usage_worker() -> None:
+    try:
+        agy_bin = _discover_agy_binary()
+        if not agy_bin:
+            with _OFFICIAL_USAGE_LOCK:
+                _OFFICIAL_USAGE_CACHE["loading"] = False
+                _OFFICIAL_USAGE_CACHE["error"] = "未检测到 agy CLI"
+            return
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            env=_clean_subproc_env(),
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
+            with _OFFICIAL_USAGE_LOCK:
+                _OFFICIAL_USAGE_CACHE["loading"] = False
+                _OFFICIAL_USAGE_CACHE["error"] = err
+            return
+        raw_out = (proc.stdout or "").strip()
+        j_start = raw_out.find("{")
+        if j_start < 0:
+            raise ValueError("agy usage 未返回有效 JSON")
+        parsed = json.loads(raw_out[j_start:])
+        cmd_data = ((parsed.get("command") or {}).get("data")) if isinstance(parsed, dict) else None
+        raw_groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+        groups: list[dict[str, Any]] = []
+        if isinstance(raw_groups, list):
+            for g in raw_groups:
+                if not isinstance(g, dict):
+                    continue
+                buckets_out: list[dict[str, Any]] = []
+                for b in (g.get("buckets") or []):
+                    if not isinstance(b, dict):
+                        continue
+                    frac = b.get("remaining_fraction")
+                    pct = round(max(0.0, min(1.0, float(frac))) * 100.0, 1) if frac is not None else None
+                    rt = str(b.get("reset_time") or "")
+                    if rt.startswith("1970-01-01"):
+                        rt = ""
+                    buckets_out.append({
+                        "id": str(b.get("id") or ""),
+                        "name": str(b.get("name") or ""),
+                        "window": str(b.get("window") or ""),
+                        "remaining_pct": pct,
+                        "reset_time": rt,
+                        "description": str(b.get("description") or "")[:180],
+                    })
+                groups.append({
+                    "name": str(g.get("name") or ""),
+                    "description": str(g.get("description") or "")[:220],
+                    "buckets": buckets_out,
+                })
+        now_ts = time.time()
+        payload = {
+            "groups": groups,
+            "description": str((cmd_data or {}).get("description") or "")[:360],
+            "updated_at": round(now_ts, 3),
+        }
+        try:
+            _atomic_write_json(_OFFICIAL_USAGE_DISK, payload)
+        except OSError:
+            pass
+        with _OFFICIAL_USAGE_LOCK:
+            _OFFICIAL_USAGE_CACHE["ts"] = now_ts
+            _OFFICIAL_USAGE_CACHE["data"] = payload
+            _OFFICIAL_USAGE_CACHE["error"] = ""
+            _OFFICIAL_USAGE_CACHE["loading"] = False
+    except Exception as exc:
+        with _OFFICIAL_USAGE_LOCK:
+            _OFFICIAL_USAGE_CACHE["loading"] = False
+            _OFFICIAL_USAGE_CACHE["error"] = str(exc)[:180]
+
+
+def get_official_usage_quota(refresh: bool = False) -> dict[str, Any]:
+    """返回官方 `agy usage --json` 账号配额（5 分钟内存+磁盘缓存，后台线程刷新绝不阻塞 HTTP）。"""
+    agy_bin = _discover_agy_binary()
+    now = time.time()
+    need_spawn = False
+    with _OFFICIAL_USAGE_LOCK:
+        if _OFFICIAL_USAGE_CACHE["data"] is None and _OFFICIAL_USAGE_DISK.is_file():
+            try:
+                disk = json.loads(_OFFICIAL_USAGE_DISK.read_text(encoding="utf-8"))
+                if isinstance(disk, dict) and isinstance(disk.get("groups"), list):
+                    _OFFICIAL_USAGE_CACHE["data"] = disk
+                    _OFFICIAL_USAGE_CACHE["ts"] = float(disk.get("updated_at") or 0.0)
+            except Exception:
+                pass
+        age = now - float(_OFFICIAL_USAGE_CACHE["ts"] or 0.0)
+        if agy_bin and not _OFFICIAL_USAGE_CACHE["loading"] and (refresh or _OFFICIAL_USAGE_CACHE["data"] is None or age > 300.0):
+            _OFFICIAL_USAGE_CACHE["loading"] = True
+            need_spawn = True
+        snap_data = _OFFICIAL_USAGE_CACHE["data"]
+        snap_loading = bool(_OFFICIAL_USAGE_CACHE["loading"])
+        snap_err = str(_OFFICIAL_USAGE_CACHE["error"] or "")
+
+    if need_spawn:
+        threading.Thread(target=_refresh_official_usage_worker, name="agy-usage-refresh", daemon=True).start()
+
+    return {
+        "available": bool(agy_bin),
+        "loading": snap_loading,
+        "error": snap_err,
+        "groups": (snap_data or {}).get("groups") or [],
+        "description": (snap_data or {}).get("description") or "",
+        "updated_at": (snap_data or {}).get("updated_at") or 0,
+    }
+
+
+def list_system_sidecars_and_hooks() -> dict[str, Any]:
+    """只读读取本机 sidecars 与 hooks 配置及脱敏运行日志尾（绝不暴露环境变量值或 token）。"""
+    sidecars: list[dict[str, Any]] = []
+    sc_root = GEMINI_HOME / "config" / "sidecars"
+    sc_data_root = GEMINI_HOME / "antigravity" / "sidecar_data"
+    if sc_root.is_dir():
+        try:
+            dirs = sorted(sc_root.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            dirs = []
+        for d in dirs:
+            if not d.is_dir() or d.is_symlink():
+                continue
+            sj = d / "sidecar.json"
+            if not sj.is_file():
+                continue
+            try:
+                obj = json.loads(sj.read_text(encoding="utf-8", errors="replace"))
+                if not isinstance(obj, dict):
+                    continue
+            except Exception:
+                continue
+            sid = d.name
+            cmd_str = str(obj.get("builtin") or Path(str(obj.get("command") or "")).name or "")
+            args_list = obj.get("args") if isinstance(obj.get("args"), list) else []
+            env_keys = sorted(str(k) for k in obj["env"].keys())[:20] if isinstance(obj.get("env"), dict) else []
+            log_path = sc_data_root / sid / "logs" / "sidecar.log"
+            log_tail: list[str] = []
+            log_mtime = 0.0
+            if log_path.is_file() and not log_path.is_symlink():
+                try:
+                    st = log_path.stat()
+                    log_mtime = float(st.st_mtime)
+                    sz = st.st_size
+                    with open(log_path, "rb") as f:
+                        if sz > 12288:
+                            f.seek(sz - 12288)
+                        chunk = f.read().decode("utf-8", errors="replace")
+                    lines = chunk.splitlines()[-24:]
+                    log_tail = [_LOG_SECRET_RE.sub(r"\1[REDACTED]", ln)[:240] for ln in lines]
+                except OSError:
+                    pass
+            pid_alive: Optional[bool] = None
+            pid_file = sc_data_root / sid / "data" / "server.pid"
+            if pid_file.is_file():
+                try:
+                    prec = json.loads(pid_file.read_text(encoding="utf-8"))
+                    p_val = int(prec.get("pid") or 0)
+                    if p_val > 0:
+                        pid_alive = _is_pid_alive(p_val)
+                except Exception:
+                    pass
+            sidecars.append({
+                "id": sid,
+                "display_name": str(obj.get("display_name") or obj.get("displayName") or sid)[:80],
+                "description": str(obj.get("description") or "")[:220],
+                "kind": "schedule" if obj.get("builtin") == "schedule" else ("builtin" if obj.get("builtin") else "command"),
+                "command": cmd_str[:80],
+                "schedule": str(args_list[0])[:64] if obj.get("builtin") == "schedule" and args_list else "",
+                "restart_policy": str(obj.get("restart_policy") or "never")[:24],
+                "env_keys": env_keys,
+                "alive": pid_alive,
+                "log_mtime": log_mtime,
+                "log_tail": log_tail,
+            })
+
+    hooks: list[dict[str, Any]] = []
+    hk_path = GEMINI_HOME / "config" / "hooks.json"
+    if hk_path.is_file():
+        try:
+            raw = json.loads(hk_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                for hname, hcfg in sorted(raw.items(), key=lambda kv: str(kv[0]).lower()):
+                    if not isinstance(hcfg, dict):
+                        continue
+                    events: list[dict[str, Any]] = []
+                    for ev_name, ev_list in hcfg.items():
+                        if ev_name == "enabled" or not isinstance(ev_list, list):
+                            continue
+                        for item in ev_list:
+                            if isinstance(item, dict):
+                                events.append({
+                                    "event": str(ev_name)[:32],
+                                    "matcher": str(item.get("matcher") or "*")[:64],
+                                    "count": len(item.get("hooks") or []) if isinstance(item.get("hooks"), list) else 1,
+                                })
+                    hooks.append({
+                        "name": str(hname)[:80],
+                        "enabled": hcfg.get("enabled") is not False,
+                        "events": events,
+                    })
+        except Exception:
+            pass
+    return {"sidecars": sidecars, "hooks": hooks}
+
+
+_PERM_PRESET_MAP = {
+    "turbo": "AGENT_PERMISSION_PRESET_TURBO",
+    "auto": "AGENT_PERMISSION_PRESET_AUTO",
+    "accept-edits": "AGENT_PERMISSION_PRESET_ACCEPT_EDITS",
+    "ask": "AGENT_PERMISSION_PRESET_ASK",
+    "plan": "AGENT_PERMISSION_PRESET_PLAN",
+}
+
+
+def set_permission_settings(
+    preset: Optional[str] = None,
+    terminal_sandbox: Optional[bool] = None,
+    logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
+    """安全白名单更新 ~/.gemini/config/config.json 的 permissionPreset / enableTerminalSandbox。"""
+    global _HOST_META_CACHE
+    cfg_p = GEMINI_HOME / "config" / "config.json"
+    obj: dict[str, Any] = {}
+    if cfg_p.is_file():
+        raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(raw, dict):
+            obj = raw
+    us = obj.get("userSettings")
+    if not isinstance(us, dict):
+        us = {}
+        obj["userSettings"] = us
+
+    changed = False
+    if preset is not None:
+        pk = str(preset).strip().lower()
+        if pk not in _PERM_PRESET_MAP:
+            raise ValueError(f"不支持的权限预设：{pk}")
+        us["permissionPreset"] = _PERM_PRESET_MAP[pk]
+        changed = True
+    if terminal_sandbox is not None:
+        us["enableTerminalSandbox"] = bool(terminal_sandbox)
+        changed = True
+    if not changed:
+        raise ValueError("没有需要更新的权限项")
+
+    _atomic_write_json(cfg_p, obj)
+    _HOST_META_CACHE = (0.0, {})
+    meta = _read_host_ui_meta()
+    if logger:
+        logger.info("已更新权限配置 preset=%s sandbox=%s", meta["permission_preset"], meta["terminal_sandbox"])
+    return meta
+
+
+def _get_git_bin() -> Optional[str]:
+    return shutil.which("git")
+
+
+def _run_git(repo_root: Path, args: list[str], timeout: float = 6.0) -> subprocess.CompletedProcess[str]:
+    git_bin = _get_git_bin()
+    if not git_bin:
+        raise FileNotFoundError("本机未安装 git")
+    return subprocess.run(
+        [git_bin, "-c", "core.quotepath=false", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=_clean_subproc_env(),
+    )
+
+
+def _resolve_git_repo_for_request(project_id: str = "", hint_path: str = "", extra_shortcuts: str = "") -> Optional[Path]:
+    """严格在显式授权目录范围内解析目标项目或文件路径所属的 Git 仓库根目录。"""
+    candidates: list[Path] = []
+    pid = (project_id or "").strip()
+    if pid and pid != "outside-of-project":
+        for proj in load_projects():
+            if proj.get("id") == pid and proj.get("folder"):
+                try:
+                    candidates.append(_resolve_authorized_path(str(proj["folder"]), extra_shortcuts, must_be_dir=True))
+                except Exception:
+                    pass
+                break
+    hp = (hint_path or "").strip()
+    if hp:
+        try:
+            cp, _, _ = _parse_path_and_lines(hp)
+            rp = _resolve_authorized_path(cp, extra_shortcuts)
+            candidates.append(rp if rp.is_dir() else rp.parent)
+        except Exception:
+            pass
+
+    for base in candidates:
+        cur = base
+        for _ in range(8):
+            if (cur / ".git").exists():
+                try:
+                    return _resolve_authorized_path(str(cur), extra_shortcuts, must_be_dir=True)
+                except Exception:
+                    return None
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return None
+
+
+def get_project_git_status(project_id: str = "", hint_path: str = "", extra_shortcuts: str = "") -> dict[str, Any]:
+    """获取项目 Git 分支、未提交文件清单（含增删行统计）及最近提交记录。"""
+    if not _get_git_bin():
+        return {"is_git": False, "error": "本机未检测到 git"}
+    repo_root = _resolve_git_repo_for_request(project_id=project_id, hint_path=hint_path, extra_shortcuts=extra_shortcuts)
+    if repo_root is None:
+        return {"is_git": False, "repo_root": "", "branch": "", "files": [], "commits": [], "total_added": 0, "total_deleted": 0}
+
+    st_proc = _run_git(repo_root, ["status", "--porcelain=v1", "-b", "-uall"])
+    if st_proc.returncode != 0:
+        return {"is_git": False, "error": (st_proc.stderr or "git status 失败").strip()[:160]}
+
+    branch = ""
+    ahead = 0
+    behind = 0
+    raw_files: list[dict[str, Any]] = []
+    for idx, line in enumerate(st_proc.stdout.splitlines()):
+        if idx == 0 and line.startswith("## "):
+            hdr = line[3:].strip()
+            m_ab = re.search(r"\[([^\]]+)\]$", hdr)
+            if m_ab:
+                info = m_ab.group(1)
+                ma = re.search(r"ahead\s+(\d+)", info)
+                mb = re.search(r"behind\s+(\d+)", info)
+                if ma:
+                    ahead = int(ma.group(1))
+                if mb:
+                    behind = int(mb.group(1))
+                hdr = hdr[: m_ab.start()].strip()
+            branch = hdr.split("...", 1)[0].strip()
+            continue
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        rel = rel.strip('"').replace("\\", "/")
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            continue
+        abs_p = repo_root / rel
+        if _is_sensitive_file(abs_p):
+            continue
+        untracked = xy == "??"
+        staged = (xy[0] not in (" ", "?"))
+        code = "?" if untracked else (xy[1] if xy[1] != " " else xy[0])
+        raw_files.append({
+            "path": rel,
+            "name": Path(rel).name,
+            "abs_path": str(abs_p).replace("\\", "/"),
+            "status": code,
+            "xy": xy,
+            "staged": staged,
+            "untracked": untracked,
+            "added": 0,
+            "deleted": 0,
+        })
+        if len(raw_files) >= 160:
+            break
+
+    # 采集工作区与暂存区 numstat
+    stat_map: dict[str, list[int]] = {}
+    for diff_args in (["diff", "--numstat"], ["diff", "--cached", "--numstat"]):
+        dp = _run_git(repo_root, diff_args)
+        if dp.returncode == 0:
+            for ln in dp.stdout.splitlines():
+                parts = ln.split("\t")
+                if len(parts) < 3:
+                    continue
+                a_s, d_s, r_s = parts[0], parts[1], parts[-1].strip().replace("\\", "/")
+                a_n = int(a_s) if a_s.isdigit() else 0
+                d_n = int(d_s) if d_s.isdigit() else 0
+                pair = stat_map.setdefault(r_s, [0, 0])
+                pair[0] += a_n
+                pair[1] += d_n
+
+    tot_a = 0
+    tot_d = 0
+    for f in raw_files:
+        pair = stat_map.get(f["path"])
+        if pair:
+            f["added"], f["deleted"] = pair[0], pair[1]
+            tot_a += pair[0]
+            tot_d += pair[1]
+
+    commits: list[dict[str, str]] = []
+    lg = _run_git(repo_root, ["log", "-n", "8", "--pretty=format:%H\x1f%h\x1f%s\x1f%cr\x1f%an"])
+    if lg.returncode == 0:
+        for ln in lg.stdout.splitlines():
+            ps = ln.split("\x1f")
+            if len(ps) >= 5:
+                commits.append({
+                    "hash": ps[0],
+                    "short": ps[1],
+                    "subject": ps[2][:120],
+                    "rel_time": ps[3][:32],
+                    "author": ps[4][:40],
+                })
+
+    return {
+        "is_git": True,
+        "repo_root": str(repo_root).replace("\\", "/"),
+        "repo_name": repo_root.name,
+        "branch": branch or "HEAD",
+        "ahead": ahead,
+        "behind": behind,
+        "files": raw_files,
+        "total_added": tot_a,
+        "total_deleted": tot_d,
+        "commits": commits,
+    }
+
+
+def _safe_repo_rel_file(repo_root: Path, raw_file: str) -> tuple[str, Path]:
+    rf = (raw_file or "").strip().replace("\\", "/")
+    if not rf or "\x00" in rf or rf.startswith("-"):
+        raise ValueError("非法文件路径")
+    p_obj = Path(rf)
+    if p_obj.is_absolute():
+        abs_resolved = p_obj.resolve()
+        if not abs_resolved.is_relative_to(repo_root):
+            raise PermissionError("文件不在目标 Git 仓库内")
+        rel = abs_resolved.relative_to(repo_root).as_posix()
+    else:
+        if ".." in p_obj.parts:
+            raise PermissionError("拒绝路径穿越")
+        abs_resolved = (repo_root / p_obj).resolve()
+        if not abs_resolved.is_relative_to(repo_root):
+            raise PermissionError("文件越出 Git 仓库根目录")
+        rel = abs_resolved.relative_to(repo_root).as_posix()
+    if _is_sensitive_file(abs_resolved):
+        raise PermissionError("出于安全保护，禁止查看或操作敏感文件")
+    return rel, abs_resolved
+
+
+def get_project_git_diff(
+    project_id: str = "",
+    hint_path: str = "",
+    file_path: str = "",
+    staged: bool = False,
+    extra_shortcuts: str = "",
+) -> dict[str, Any]:
+    """返回指定文件或整仓的 Unified Diff（含未跟踪纯文本文件预览，严格过滤敏感文件与截断大 Diff）。"""
+    repo_root = _resolve_git_repo_for_request(
+        project_id=project_id, hint_path=hint_path or file_path, extra_shortcuts=extra_shortcuts
+    )
+    if repo_root is None:
+        raise FileNotFoundError("未找到已授权的 Git 仓库")
+
+    max_chars = 320_000
+    rel = ""
+    abs_p: Optional[Path] = None
+    if file_path:
+        rel, abs_p = _safe_repo_rel_file(repo_root, file_path)
+        args = ["diff", "--no-color", "-U3"]
+        if staged:
+            args.append("--cached")
+        else:
+            # 默认对比 HEAD（若存在），涵盖已暂存与未暂存变动
+            chk_head = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"])
+            if chk_head.returncode == 0:
+                args.append("HEAD")
+        args.extend(["--", rel])
+        dp = _run_git(repo_root, args, timeout=8.0)
+        diff_text = dp.stdout or ""
+        is_untracked = False
+        if not diff_text.strip() and abs_p.is_file() and not abs_p.is_symlink():
+            ut = _run_git(repo_root, ["ls-files", "--others", "--exclude-standard", "--", rel])
+            if ut.returncode == 0 and ut.stdout.strip():
+                is_untracked = True
+                raw_b = abs_p.read_bytes()[:160_000]
+                if b"\x00" in raw_b[:4096]:
+                    diff_text = f"Binary file {rel} (untracked)"
+                else:
+                    lines = raw_b.decode("utf-8", errors="replace").splitlines()[:500]
+                    hdr = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n"
+                    diff_text = hdr + "\n".join("+" + ln for ln in lines)
+        truncated = len(diff_text) > max_chars
+        if truncated:
+            diff_text = diff_text[:max_chars] + "\n... (Diff 过长已截断) ..."
+        return {
+            "repo_root": str(repo_root).replace("\\", "/"),
+            "file": rel,
+            "abs_path": str(abs_p).replace("\\", "/"),
+            "untracked": is_untracked,
+            "diff": diff_text,
+            "truncated": truncated,
+        }
+
+    args = ["diff", "--no-color", "-U3"]
+    if staged:
+        args.append("--cached")
+    dp = _run_git(repo_root, args, timeout=8.0)
+    diff_text = dp.stdout or ""
+    truncated = len(diff_text) > max_chars
+    if truncated:
+        diff_text = diff_text[:max_chars] + "\n... (Diff 过长已截断) ..."
+    return {"repo_root": str(repo_root).replace("\\", "/"), "file": "", "diff": diff_text, "truncated": truncated}
+
+
+def revert_project_git_file(
+    project_id: str,
+    file_path: str,
+    *,
+    hint_path: str = "",
+    extra_shortcuts: str = "",
+    logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
+    """安全撤销单个已跟踪文件的未提交改动（`git checkout -- <rel>`，绝不删除未跟踪新文件）。"""
+    repo_root = _resolve_git_repo_for_request(
+        project_id=project_id, hint_path=hint_path or file_path, extra_shortcuts=extra_shortcuts
+    )
+    if repo_root is None:
+        raise FileNotFoundError("未找到已授权的 Git 仓库")
+    rel, _ = _safe_repo_rel_file(repo_root, file_path)
+    chk = _run_git(repo_root, ["ls-files", "--error-unmatch", "--", rel])
+    if chk.returncode != 0:
+        raise ValueError("该文件尚未被 Git 跟踪（为防止误删新建文件，不支持在此直接删除）")
+    # 若已暂存则先 unstage 再恢复工作区
+    _run_git(repo_root, ["reset", "HEAD", "--", rel])
+    res = _run_git(repo_root, ["checkout", "--", rel])
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or "撤销文件失败").strip()[:200])
+    if logger:
+        logger.warning("已通过 Web Git 工作台撤销文件改动 repo=%s file=%s", repo_root.name, rel)
+    return {"ok": True, "file": rel}
+
+
+def get_conversations_disk_usage() -> dict[str, Any]:
+    """轻量统计 BRAIN_DIR 会话磁盘占用（Top 20 + 总大小，60s 缓存）。"""
+    global _DISK_USAGE_CACHE
+    now = time.time()
+    with _DISK_USAGE_LOCK:
+        ts_c, cached = _DISK_USAGE_CACHE
+        if cached is not None and (now - ts_c) < 60.0:
+            return cached
+
+    rows: list[dict[str, Any]] = []
+    total_bytes = 0
+    total_convs = 0
+    if BRAIN_DIR.is_dir():
+        try:
+            for cdir in BRAIN_DIR.iterdir():
+                if not cdir.is_dir() or cdir.is_symlink() or not UUID_RE.match(cdir.name):
+                    continue
+                total_convs += 1
+                cbytes = 0
+                has_backup = False
+                stack = [cdir]
+                while stack:
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as it:
+                            for ent in it:
+                                try:
+                                    if ent.is_symlink():
+                                        continue
+                                    if ent.is_dir(follow_symlinks=False):
+                                        stack.append(Path(ent.path))
+                                    elif ent.is_file(follow_symlinks=False):
+                                        cbytes += int(ent.stat(follow_symlinks=False).st_size)
+                                        if ".bak" in ent.name.lower() or "pre_compact" in ent.name.lower():
+                                            has_backup = True
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+                total_bytes += cbytes
+                with _LS_ITEM_LOCK:
+                    title = _CONV_TITLE_CACHE.get(cdir.name, "")
+                rows.append({
+                    "id": cdir.name,
+                    "title": title or cdir.name[:8],
+                    "bytes": cbytes,
+                    "has_backup": has_backup,
+                })
+        except OSError:
+            pass
+    rows.sort(key=lambda x: x["bytes"], reverse=True)
+    out = {
+        "total_bytes": total_bytes,
+        "total_conversations": total_convs,
+        "top": rows[:20],
+        "updated_at": round(now, 3),
+    }
+    with _DISK_USAGE_LOCK:
+        _DISK_USAGE_CACHE = (now, out)
+    return out
+
+
+def list_conversation_subagents(parent_cid: str) -> list[dict[str, Any]]:
+    """查询指定主会话派生的子代理会话（合并 LS parentConversationId 与 transcript 中的 invoke_subagent ID）。"""
+    if not UUID_RE.match(parent_cid):
+        raise ValueError("非法会话 ID")
+
+    found: dict[str, dict[str, Any]] = {}
+    ls_res = call_ls_service(
+        "ListConversations",
+        {"parentConversationId": parent_cid, "pageSize": 50, "includeArchived": True},
+        timeout=4.0,
+    )
+    if isinstance(ls_res, dict) and isinstance(ls_res.get("conversations"), list):
+        for it in ls_res["conversations"]:
+            if not isinstance(it, dict):
+                continue
+            sid = str(it.get("id") or "").strip()
+            if not UUID_RE.match(sid) or sid == parent_cid:
+                continue
+            ann = it.get("annotations") or {}
+            st = it.get("state") or {}
+            title = str(ann.get("title") or st.get("summary") or "").strip()
+            found[sid] = {
+                "id": sid,
+                "title": title or f"子代理 {sid[:8]}",
+                "role": "",
+                "run_state": str(st.get("runState") or "RUN_STATE_IDLE"),
+                "update_time": str(st.get("updateTime") or ""),
+            }
+
+    # 兜底：从主会话 transcript 中扫描 invoke_subagent 返回的 conversationId（带角色名）
+    tpath = resolve_transcript(parent_cid)
+    if tpath and tpath.is_file():
+        try:
+            text_tail = ""
+            sz = tpath.stat().st_size
+            with open(tpath, "rb") as f:
+                if sz > 1_500_000:
+                    f.seek(sz - 1_500_000)
+                text_tail = f.read().decode("utf-8", errors="replace")
+            for m in re.finditer(r'"conversationId"\s*:\s*"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"', text_tail):
+                sid = m.group(1)
+                if sid == parent_cid:
+                    continue
+                if not (BRAIN_DIR / sid).is_dir():
+                    continue
+                if sid not in found:
+                    found[sid] = {
+                        "id": sid,
+                        "title": f"子代理 {sid[:8]}",
+                        "role": "",
+                        "run_state": "RUN_STATE_IDLE",
+                        "update_time": "",
+                    }
+            # 顺手匹配 Role 标签
+            for m in re.finditer(r'"Role"\s*:\s*"([^"]{1,60})"', text_tail):
+                role_txt = m.group(1).strip()
+                window = text_tail[m.end() : m.end() + 900]
+                mc = re.search(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"', window)
+                if mc and mc.group(1) in found and not found[mc.group(1)]["role"]:
+                    found[mc.group(1)]["role"] = role_txt
+        except OSError:
+            pass
+
+    items: list[dict[str, Any]] = []
+    now_ts = time.time()
+    for sid, info in found.items():
+        sp = resolve_transcript(sid)
+        mtime = 0.0
+        msg_count = 0
+        preview = ""
+        if sp and sp.is_file():
+            try:
+                mtime = float(sp.stat().st_mtime)
+                parsed = _parse_transcript_raw(sid, sp)
+                msgs = parsed.get("messages") or []
+                msg_count = len(msgs)
+                for mm in reversed(msgs):
+                    if mm.get("role") == "assistant" and mm.get("content"):
+                        preview = re.sub(r"\s+", " ", str(mm["content"])).strip()[:160]
+                        break
+                if info["run_state"] == "RUN_STATE_IDLE" and (now_ts - mtime) < 4.5:
+                    info["run_state"] = "RUN_STATE_RUNNING"
+            except Exception:
+                pass
+        items.append({
+            "id": sid,
+            "short_id": sid[:8],
+            "title": info["role"] or info["title"],
+            "role": info["role"],
+            "run_state": info["run_state"],
+            "mtime": mtime,
+            "updated_text": datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M") if mtime > 0 else "",
+            "msg_count": msg_count,
+            "preview": preview,
+        })
+    items.sort(key=lambda x: (0 if x["run_state"] == "RUN_STATE_RUNNING" else 1, -x["mtime"]))
+    return items
+
+
+def export_conversation_markdown(cid: str) -> tuple[str, str]:
+    """将完整会话导出为易读 Markdown 文本，返回 (filename, markdown_text)。"""
+    if not UUID_RE.match(cid):
+        raise ValueError("非法会话 ID")
+    tpath = resolve_transcript(cid)
+    if not tpath or not tpath.is_file():
+        raise FileNotFoundError("会话日志不存在")
+    raw = _parse_transcript_raw(cid, tpath)
+    msgs = raw.get("messages") or []
+    with _LS_ITEM_LOCK:
+        title = _CONV_TITLE_CACHE.get(cid, "") or raw.get("fallback_title") or f"conversation-{cid[:8]}"
+    lines = [
+        f"# {title}",
+        "",
+        f"- **Conversation ID**: `{cid}`",
+        f"- **Exported At**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"- **Messages**: {len(msgs)}",
+        "",
+        "---",
+        "",
+    ]
+    for m in msgs:
+        role = m.get("role")
+        content = str(m.get("content") or "").strip()
+        ts = str(m.get("created_at") or "").replace("T", " ")[:19]
+        if role == "user":
+            if not content:
+                continue
+            lines.append(f"## User{f' ({ts})' if ts else ''}")
+            lines.append("")
+            lines.append(content)
+            lines.append("")
+        elif role == "assistant":
+            fc = m.get("files_changed")
+            if not content and not fc:
+                continue
+            hdr_tag = "Assistant (step)" if m.get("intermediate") else "Assistant"
+            lines.append(f"## {hdr_tag}{f' ({ts})' if ts else ''}")
+            lines.append("")
+            if content:
+                lines.append(content)
+                lines.append("")
+            if isinstance(fc, dict) and fc.get("files"):
+                f_names = ", ".join(f"`{f.get('name') or f.get('path')}`" for f in fc["files"][:20])
+                lines.append(f"> Files changed ({fc.get('count', len(fc['files']))}): {f_names}")
+                lines.append("")
+    safe_fn = re.sub(r'[\\/:*?"<>|\r\n]+', "-", title).strip(" .-")[:64] or f"conversation-{cid[:8]}"
+    return f"{safe_fn}.md", "\n".join(lines)
+
+
+def compact_conversation_by_id(cid: str, *, undo: bool = False, logger: Optional[logging.Logger] = None) -> dict[str, Any]:
+    """调用官方 `agy conversations compact -y [--undo] <id>` 原地压缩空闲会话或撤销压缩备份。"""
+    if not UUID_RE.match(cid):
+        raise ValueError("非法会话 ID")
+    agy_bin = _discover_agy_binary()
+    if not agy_bin:
+        raise FileNotFoundError("本机未检测到 agy CLI，无法执行压缩")
+    info = call_ls_service("GetConversation", {"conversationId": cid}, timeout=3.0)
+    if isinstance(info, dict):
+        st = (info.get("conversation") or info).get("state") or {}
+        if st.get("runState") == "RUN_STATE_RUNNING":
+            raise ValueError("会话正在运行中，请等待任务空闲后再压缩")
+    cmd = [agy_bin, "conversations", "compact", "-y"]
+    if undo:
+        cmd.append("--undo")
+    cmd.append(cid)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        env=_clean_subproc_env(),
+    )
+    out_txt = (proc.stdout or "").strip()
+    err_txt = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError((err_txt or out_txt or f"compact 失败 (exit {proc.returncode})")[:260])
+    with _DISK_USAGE_LOCK:
+        global _DISK_USAGE_CACHE
+        _DISK_USAGE_CACHE = (0.0, None)
+    if logger:
+        logger.info("会话压缩完成 cid=%s undo=%s", cid[:8], undo)
+    return {"ok": True, "undo": bool(undo), "output": (out_txt or err_txt or ("已从备份恢复会话" if undo else "已完成会话压缩"))[:400]}
 
 
 def _get_disabled_plugins() -> set[str]:
@@ -2401,7 +3791,13 @@ def extract_external_system_user_msg(raw: str) -> Optional[str]:
     """
     if not raw:
         return None
-    if "Reminder: work efficiently" in raw or "finished with result:" in raw or "was canceled with result:" in raw:
+    if (
+        "Reminder: work efficiently" in raw
+        or "finished with result:" in raw
+        or "was canceled with result:" in raw
+        or "[BROWSER_HOST_FACTS" in raw
+        or "[Notice] All your subagents" in raw
+    ):
         return None
     m = MSG_TAG_RE.search(raw)
     if m:
@@ -2623,8 +4019,7 @@ def load_projects() -> list[dict[str, Any]]:
             continue
         if not isinstance(obj, dict):
             continue
-        if obj.get("sidecar"):
-            continue
+        is_sidecar = bool(obj.get("sidecar"))
         pid = str(obj.get("id") or p.stem).strip()
         name = str(obj.get("name") or pid).strip()
         if not pid or pid == "outside-of-project":
@@ -2635,11 +4030,12 @@ def load_projects() -> list[dict[str, Any]]:
                 "id": pid,
                 "name": name,
                 "is_cli": pid == "default-cli-project",
+                "is_sidecar": is_sidecar,
                 "folder": str(lp) if lp else "",
             }
         )
-    # 常规项目按名称排序，CLI Project 固定置于项目列表末尾（对齐桌面端侧边栏）
-    items.sort(key=lambda x: (1 if x["is_cli"] else 0, x["name"].lower()))
+    # 常规项目按名称排序，CLI Project 随后，自动化 Sidecar 项目置于末尾（对齐官方侧边栏）
+    items.sort(key=lambda x: (2 if x["is_sidecar"] else (1 if x["is_cli"] else 0), x["name"].lower()))
     with _PROJECTS_CACHE_LOCK:
         _PROJECTS_CACHE = (now, cur_sig, items)
     return [dict(x) for x in items]
@@ -2886,6 +4282,68 @@ def create_project(
     }
 
 
+def _resolve_editable_project_file(project_id: str) -> tuple[Path, dict[str, Any]]:
+    pid = (project_id or "").strip()
+    if not pid or pid in ("default-cli-project", "outside-of-project") or not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", pid):
+        raise ValueError("该项目为内置系统项目，不支持修改或删除")
+    target = PROJECTS_DIR / f"{pid}.json"
+    if not target.is_file() or target.is_symlink():
+        raise FileNotFoundError("项目配置文件不存在")
+    if not target.resolve().is_relative_to(PROJECTS_DIR.resolve()):
+        raise PermissionError("非法项目路径")
+    obj = json.loads(target.read_text(encoding="utf-8-sig"))
+    if not isinstance(obj, dict):
+        raise ValueError("项目配置文件格式无效")
+    if obj.get("sidecar"):
+        raise ValueError("自动化 Sidecar 项目暂不支持在此修改或删除")
+    return target, obj
+
+
+def update_project(
+    project_id: str,
+    *,
+    name: Optional[str] = None,
+    folder_path: Optional[str] = None,
+    extra_shortcuts: str = "",
+    logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
+    """安全更新项目名称或绑定工作目录（原子写入，保留 permissionGrants / settings 等原有字段）。"""
+    target, obj = _resolve_editable_project_file(project_id)
+    if name is not None:
+        clean_name = re.sub(r"[\r\n\t]+", " ", str(name)).strip()
+        if not clean_name or len(clean_name) > 80:
+            raise ValueError("项目名称需为 1–80 个字符")
+        obj["name"] = clean_name
+    if folder_path is not None:
+        fp_s = str(folder_path).strip()
+        if not fp_s:
+            obj["projectResources"] = {}
+        else:
+            bound = _resolve_authorized_path(fp_s, extra_shortcuts, must_be_dir=True)
+            uri = _local_path_to_uri(bound)
+            if (bound / ".git").exists():
+                obj["projectResources"] = {"resources": [{"gitFolder": {"folderUri": uri}}]}
+            else:
+                obj["projectResources"] = {"resources": [{"folderUri": uri}]}
+    _atomic_write_json(target, obj)
+    _invalidate_projects_cache()
+    if logger:
+        logger.info("已更新项目 id=%s name=%s", project_id[:8], obj.get("name"))
+    lp = _extract_project_primary_folder(obj)
+    return {"id": project_id, "name": str(obj.get("name") or project_id), "folder": str(lp) if lp else ""}
+
+
+def delete_project(project_id: str, *, logger: Optional[logging.Logger] = None) -> dict[str, Any]:
+    """仅删除 ~/.gemini/config/projects/<id>.json 分组配置文件，绝不删除本机代码目录。"""
+    target, obj = _resolve_editable_project_file(project_id)
+    pname = str(obj.get("name") or project_id)
+    target.unlink()
+    _invalidate_projects_cache()
+    if logger:
+        logger.warning("已删除项目分组配置 id=%s name=%s（未删除代码目录）", project_id[:8], pname)
+    return {"ok": True, "id": project_id, "name": pname}
+
+
 def _compact_ls_item(item: dict[str, Any], include_run_state: bool = False) -> dict[str, Any]:
     """提取会话列表与项目分组所需的精简 LS 元数据字段，供内存快照与磁盘缓存使用。"""
     cid = str(item.get("id") or "").strip()
@@ -2897,12 +4355,16 @@ def _compact_ls_item(item: dict[str, Any], include_run_state: bool = False) -> d
         val = meta.get(k)
         if val not in (None, ""):
             compact_meta[k] = val
+    if isinstance(meta.get("tags"), list) and meta["tags"]:
+        compact_meta["tags"] = [str(t).strip()[:32] for t in meta["tags"][:12] if str(t).strip()]
     compact_ann: dict[str, Any] = {}
     if isinstance(ann.get("title"), str) and ann["title"].strip():
         compact_ann["title"] = ann["title"].strip()
     for k in ("pinned", "starred", "archived"):
         if k in ann:
             compact_ann[k] = bool(ann[k])
+    if isinstance(ann.get("tags"), list) and ann["tags"]:
+        compact_ann["tags"] = [str(t).strip()[:32] for t in ann["tags"][:12] if str(t).strip()]
     compact_st: dict[str, Any] = {}
     st_keys = ("summary", "updateTime", "runState") if include_run_state else ("summary", "updateTime")
     for k in st_keys:
@@ -3418,6 +4880,19 @@ def list_conversations_with_meta(
         elif not run_state and (now_run - mtime < 4.0):
             run_state = "RUN_STATE_RUNNING"
 
+        merged_tags: list[str] = []
+        raw_tag_sources = []
+        if isinstance(ann.get("tags"), list):
+            raw_tag_sources.extend(ann["tags"])
+        if is_known_main and isinstance((ls_item.get("metadata") or {}).get("tags"), list):
+            raw_tag_sources.extend((ls_item.get("metadata") or {})["tags"])
+        seen_t: set[str] = set()
+        for tg in raw_tag_sources:
+            ts_clean = str(tg).strip()[:32]
+            if ts_clean and ts_clean.lower() not in seen_t:
+                seen_t.add(ts_clean.lower())
+                merged_tags.append(ts_clean)
+
         result.append(
             {
                 "id": cid,
@@ -3428,6 +4903,7 @@ def list_conversations_with_meta(
                 "pinned": bool(ann.get("pinned", False)),
                 "starred": bool(ann.get("starred", False)),
                 "archived": bool(ann.get("archived", False)),
+                "tags": merged_tags[:12],
                 "run_state": run_state or "RUN_STATE_IDLE",
                 "mtime": mtime,
                 "updated_text": datetime.fromtimestamp(mtime).strftime("%m-%d %H:%M"),
@@ -6272,13 +7748,20 @@ def make_handler(
                 if not authed:
                     self._send_json(200, {"authenticated": False})
                     return
+                ui_meta = _read_host_ui_meta()
                 self._send_json(
                     200,
                     {
                         "authenticated": True,
                         "version": APP_VERSION,
                         "csrf_token": csrf_token,
-                        "hostname": socket.gethostname(),
+                        "hostname": ui_meta["hostname"],
+                        "system_hostname": ui_meta["system_hostname"],
+                        "remote_hostname": ui_meta["remote_hostname"],
+                        "permission_preset": ui_meta["permission_preset"],
+                        "permission_label": ui_meta["permission_label"],
+                        "terminal_sandbox": ui_meta["terminal_sandbox"],
+                        "greeting_name": ui_meta["greeting_name"],
                         "agentapi_ready": bool(get_agentapi_cmd()),
                         "ls_ready": bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")),
                         "sse_supported": sse_supported,
@@ -6502,6 +7985,10 @@ def make_handler(
                         _SSE_ACTIVE_COUNT = max(0, _SSE_ACTIVE_COUNT - 1)
                 return
 
+            if path == "/api/conversations/disk-usage":
+                self._send_json(200, get_conversations_disk_usage())
+                return
+
             m = re.fullmatch(r"/api/conversations/([^/]+)", path)
             if m:
                 cid = m.group(1)
@@ -6527,6 +8014,45 @@ def make_handler(
                         return
                 data = parse_conversation_messages(cid, tail=tail_n)
                 self._send_json(200, data)
+                return
+
+            m_sub = re.fullmatch(r"/api/conversations/([^/]+)/subagents", path)
+            if m_sub:
+                cid = m_sub.group(1)
+                if not UUID_RE.match(cid):
+                    self._send_json(400, {"error": "非法会话 ID"})
+                    return
+                try:
+                    self._send_json(200, {"subagents": list_conversation_subagents(cid)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            m_exp = re.fullmatch(r"/api/conversations/([^/]+)/export", path)
+            if m_exp:
+                cid = m_exp.group(1)
+                try:
+                    fn, md_text = export_conversation_markdown(cid)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                raw_md = md_text.encode("utf-8")
+                quoted_fn = urllib.parse.quote(fn, safe="")
+                self.send_response(200)
+                self._add_common_security_headers()
+                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quoted_fn}")
+                self.send_header("Content-Length", str(len(raw_md)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw_md)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.close_connection = True
                 return
 
             m_art = re.fullmatch(r"/api/conversations/([^/]+)/artifacts", path)
@@ -6555,6 +8081,25 @@ def make_handler(
                         except OSError:
                             continue
                 self._send_json(200, {"artifacts": artifacts, "meta_only": meta_only})
+                return
+
+            m_draft_get = re.fullmatch(r"/api/drafts/uploads/([^/]+)", path)
+            if m_draft_get:
+                fname = urllib.parse.unquote(m_draft_get.group(1))
+                if not fname or "/" in fname or "\\" in fname or ".." in fname or "\x00" in fname:
+                    self._send_json(400, {"error": "非法文件路径"})
+                    return
+                try:
+                    up_resolved = _resolve_draft_upload_dir()
+                    target = (up_resolved / fname).resolve(strict=True)
+                except (OSError, PermissionError):
+                    self._send_json(404, {"error": "附件不存在"})
+                    return
+                if target.parent != up_resolved or not target.is_file() or _is_sensitive_file(target):
+                    self._send_json(404, {"error": "附件不存在"})
+                    return
+                dl = (qs.get("download") or ["0"])[0] in ("1", "true")
+                self._send_file_safe(target, force_download=dl, max_size=50 * 1024 * 1024 if dl else 25 * 1024 * 1024)
                 return
 
             m_up_get = re.fullmatch(r"/api/conversations/([^/]+)/uploads/([^/]+)", path)
@@ -6607,8 +8152,84 @@ def make_handler(
                 self._send_json(200, {"commands": list_slash_commands(project_id=req_proj)})
                 return
 
+            if path == "/api/plugins":
+                force_p = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, {"plugins": list_installed_plugins(force=force_p)})
+                return
+
+            if path == "/api/fs/search":
+                q_kw = (qs.get("q") or [""])[0]
+                req_proj = (qs.get("project_id") or [""])[0].strip()
+                lim = self._parse_int_qs(qs, "limit", 20)
+                try:
+                    self._send_json(
+                        200,
+                        search_authorized_files(
+                            q_kw,
+                            project_id=req_proj,
+                            extra_shortcuts=extra_shortcuts,
+                            limit=lim,
+                        ),
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/usage/summary":
                 self._send_json(200, get_local_usage_summary())
+                return
+
+            if path == "/api/usage/official":
+                want_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, get_official_usage_quota(refresh=want_refresh))
+                return
+
+            if path == "/api/mcp":
+                self._send_json(200, {"servers": list_mcp_servers()})
+                return
+
+            if path == "/api/system/sidecars":
+                self._send_json(200, list_system_sidecars_and_hooks())
+                return
+
+            if path == "/api/git/status":
+                req_proj = (qs.get("project_id") or [""])[0].strip()
+                hint_p = (qs.get("path") or [""])[0].strip()
+                try:
+                    self._send_json(
+                        200,
+                        get_project_git_status(project_id=req_proj, hint_path=hint_p, extra_shortcuts=extra_shortcuts),
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/git/diff":
+                req_proj = (qs.get("project_id") or [""])[0].strip()
+                hint_p = (qs.get("path") or [""])[0].strip()
+                req_file = (qs.get("file") or [""])[0].strip()
+                want_staged = (qs.get("staged") or ["0"])[0] in ("1", "true", "yes")
+                try:
+                    self._send_json(
+                        200,
+                        get_project_git_diff(
+                            project_id=req_proj,
+                            hint_path=hint_p,
+                            file_path=req_file,
+                            staged=want_staged,
+                            extra_shortcuts=extra_shortcuts,
+                        ),
+                    )
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/push/config":
@@ -6861,6 +8482,71 @@ def make_handler(
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            # 新建会话草稿态原生二进制直传（支持主画布首轮直接附带图片/文档）
+            if path == "/api/drafts/upload-raw":
+                fname = urllib.parse.unquote(
+                    (qs.get("filename") or [self.headers.get("X-Filename") or "upload.bin"])[0]
+                )
+                up_enc = (self.headers.get("X-Upload-Encoding") or "").strip().lower()
+                t0 = time.monotonic()
+                try:
+                    try:
+                        self.connection.settimeout(120.0)
+                    except OSError:
+                        pass
+                    wire_bytes = self._read_exact_body(MAX_UPLOAD_FILE_BYTES)
+                except OverflowError:
+                    self._send_json(413, {"error": f"单个文件不能超过 {MAX_UPLOAD_FILE_BYTES // (1024 * 1024)} MB"}, close_conn=True)
+                    return
+                except (TimeoutError, socket.timeout):
+                    self._send_json(408, {"error": "上传超时，请检查网络后重试"}, close_conn=True)
+                    return
+                except (EOFError, OSError):
+                    self._send_json(400, {"error": "上传中断，文件不完整"}, close_conn=True)
+                    return
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)}, close_conn=True)
+                    return
+                finally:
+                    try:
+                        self.connection.settimeout(30.0)
+                    except OSError:
+                        pass
+                if not wire_bytes:
+                    self._send_json(400, {"error": "文件内容为空"})
+                    return
+                if up_enc == "gzip":
+                    try:
+                        raw_bytes = _gunzip_limited(wire_bytes, MAX_UPLOAD_FILE_BYTES)
+                    except OverflowError as exc:
+                        self._send_json(413, {"error": str(exc)}, close_conn=True)
+                        return
+                    except Exception:
+                        self._send_json(400, {"error": "压缩文件解码失败，请重试"})
+                        return
+                elif up_enc:
+                    self._send_json(415, {"error": f"不支持的上传压缩编码: {up_enc}"})
+                    return
+                else:
+                    raw_bytes = wire_bytes
+                try:
+                    saved = save_draft_uploaded_bytes(fname, raw_bytes)
+                    cost_ms = int((time.monotonic() - t0) * 1000)
+                    logger.info(
+                        "草稿上传附件 ok file=%s wire=%d saved=%d enc=%s ms=%d",
+                        saved.get("name", ""),
+                        len(wire_bytes),
+                        len(raw_bytes),
+                        up_enc or "raw",
+                        cost_ms,
+                    )
+                    self._send_json(200, {"ok": True, "file": saved})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             # 原生二进制极速直传（支持 chunked 流式接收、X-Upload-Encoding: gzip 限额解压与 120s 大文件超时）
             m_up_raw = re.fullmatch(r"/api/conversations/([^/]+)/upload-raw", path)
             if m_up_raw:
@@ -7003,6 +8689,117 @@ def make_handler(
                     self._send_json(500, {"error": "创建项目失败，请稍后重试"})
                 return
 
+            m_proj_upd = re.fullmatch(r"/api/projects/([^/]+)/update", path)
+            if m_proj_upd:
+                pid = urllib.parse.unquote(m_proj_upd.group(1))
+                try:
+                    updated = update_project(
+                        pid,
+                        name=body["name"] if "name" in body else None,
+                        folder_path=body["folder_path"] if "folder_path" in body else None,
+                        extra_shortcuts=extra_shortcuts,
+                        logger=logger,
+                    )
+                    self._send_json(200, {"ok": True, "project": updated, "projects": load_projects()})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("更新项目失败: %s", exc)
+                    self._send_json(500, {"error": "更新项目失败"})
+                return
+
+            m_proj_del = re.fullmatch(r"/api/projects/([^/]+)/delete", path)
+            if m_proj_del:
+                pid = urllib.parse.unquote(m_proj_del.group(1))
+                try:
+                    res_del = delete_project(pid, logger=logger)
+                    self._send_json(200, {**res_del, "projects": load_projects()})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("删除项目分组失败: %s", exc)
+                    self._send_json(500, {"error": "删除项目分组失败"})
+                return
+
+            if path == "/api/plugins/toggle":
+                try:
+                    out = toggle_installed_plugin(
+                        str(body.get("id") or ""),
+                        bool(body.get("enabled", True)),
+                        logger=logger,
+                    )
+                    self._send_json(200, {"ok": True, **out})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("切换插件失败: %s", exc)
+                    self._send_json(500, {"error": "切换插件状态失败"})
+                return
+
+            if path == "/api/mcp/toggle":
+                try:
+                    out = toggle_mcp_server(
+                        str(body.get("name") or ""),
+                        bool(body.get("enabled", True)),
+                        logger=logger,
+                    )
+                    self._send_json(200, {"ok": True, **out})
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("切换 MCP 失败: %s", exc)
+                    self._send_json(500, {"error": "切换 MCP 状态失败"})
+                return
+
+            if path == "/api/settings/permissions":
+                try:
+                    meta = set_permission_settings(
+                        preset=body["preset"] if "preset" in body else None,
+                        terminal_sandbox=body["terminal_sandbox"] if "terminal_sandbox" in body else None,
+                        logger=logger,
+                    )
+                    self._send_json(200, {"ok": True, **meta})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    logger.warning("更新权限设置失败: %s", exc)
+                    self._send_json(500, {"error": "更新权限设置失败"})
+                return
+
+            if path == "/api/git/revert":
+                try:
+                    out = revert_project_git_file(
+                        str(body.get("project_id") or ""),
+                        str(body.get("file") or ""),
+                        hint_path=str(body.get("path") or ""),
+                        extra_shortcuts=extra_shortcuts,
+                        logger=logger,
+                    )
+                    self._send_json(200, out)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/settings/question-bridge":
                 mode = str(body.get("mode") or "").strip().lower()
                 try:
@@ -7057,6 +8854,15 @@ def make_handler(
                         self._send_json(400, {"error": "会话标题不能为空"})
                         return
                     ann_patch["title"] = clean_title
+                if "tags" in body and isinstance(body["tags"], list):
+                    cleaned_tags: list[str] = []
+                    seen_tg: set[str] = set()
+                    for raw_t in body["tags"][:12]:
+                        t_s = re.sub(r"[\r\n\t]+", " ", str(raw_t or "")).strip()[:32]
+                        if t_s and t_s.lower() not in seen_tg:
+                            seen_tg.add(t_s.lower())
+                            cleaned_tags.append(t_s)
+                    ann_patch["tags"] = cleaned_tags
                 if not ann_patch:
                     self._send_json(400, {"error": "没有需要更新的字段"})
                     return
@@ -7093,6 +8899,49 @@ def make_handler(
                     _META_CACHE.pop(cid, None)
                 _BRAIN_HUB.notify(cid)
                 self._send_json(200, {"ok": True, "conversation": res, "title": ann_patch.get("title")})
+                return
+
+            m_del = re.fullmatch(r"/api/conversations/([^/]+)/delete", path)
+            if m_del:
+                cid = m_del.group(1)
+                if not UUID_RE.match(cid):
+                    self._send_json(400, {"error": "非法会话 ID"})
+                    return
+                res, code, err_msg = call_ls_service_detailed(
+                    "DeleteConversation",
+                    {"conversationId": cid},
+                    timeout=10.0,
+                )
+                if res is None:
+                    self._send_json(502 if code == 0 else code, {"error": err_msg or "桌面端 DeleteConversation 调用失败"})
+                    return
+                with _LS_ITEM_LOCK:
+                    _LS_ITEM_CACHE.pop(cid, None)
+                    _LS_LAST_GOOD_MAP.pop(cid, None)
+                    _CONV_TITLE_CACHE.pop(cid, None)
+                with _META_CACHE_LOCK:
+                    _META_CACHE.pop(cid, None)
+                with _DISK_USAGE_LOCK:
+                    global _DISK_USAGE_CACHE
+                    _DISK_USAGE_CACHE = (0.0, None)
+                _save_ls_meta_disk_cache(force=True)
+                logger.warning("已永久删除会话 cid=%s", cid[:8])
+                self._send_json(200, {"ok": True, "conversation_id": cid})
+                return
+
+            m_cmp = re.fullmatch(r"/api/conversations/([^/]+)/compact", path)
+            if m_cmp:
+                cid = m_cmp.group(1)
+                undo_flag = bool(body.get("undo", False))
+                try:
+                    out = compact_conversation_by_id(cid, undo=undo_flag, logger=logger)
+                    self._send_json(200, out)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             m_send = re.fullmatch(r"/api/conversations/([^/]+)/messages", path)
